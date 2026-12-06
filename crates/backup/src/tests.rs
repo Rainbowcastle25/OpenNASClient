@@ -1329,7 +1329,11 @@ async fn r2_2_live_engine_excludes_takeover_across_clock_jumps_then_releases_on_
         f.dav.clone(),
         ManualClock::new(OffsetDateTime::UNIX_EPOCH),
         ZeroJitter,
-        EngineConfig::default(),
+        EngineConfig {
+            device_id: Uuid::nil(),
+            device_label: "test".into(),
+            concurrency: 2,
+        },
     );
     assert!(reopened.start().await.unwrap().temp_paths.is_empty());
     assert_eq!(reopened.item(id).await.unwrap().state, Interrupted);

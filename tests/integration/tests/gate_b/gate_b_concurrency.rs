@@ -6,11 +6,11 @@ use uuid::Uuid;
 
 use crate::fault_proxy::{Action, FaultProxy, Pause, Rule};
 
-fn before_move(fixture: &Fixture, pause: &Arc<Pause>) -> Rule {
+fn before_move(fixture: &Fixture, occurrence: usize, pause: &Arc<Pause>) -> Rule {
     Rule::new(
         "MOVE",
         format!("/dav/test/{}/*.part", fixture.temp_folder()),
-        1,
+        occurrence,
         Action::PauseBeforeUpstream(Arc::clone(pause)),
     )
 }
@@ -21,11 +21,43 @@ async fn concurrent_stores_use_suffixes_and_neither_sweep_touches_the_other_live
     let b = Fixture::with_label(a.label.clone());
     assert_ne!(a.temp_folder(), b.temp_folder());
     assert_eq!(a.folder(), b.folder());
+    let first = [Arc::new(Pause::default()), Arc::new(Pause::default())];
+    let second = [Arc::new(Pause::default()), Arc::new(Pause::default())];
+    // Keep the same proxy URL across store reopens. In the first round A
+    // issues one MOVE and B issues two including the conflict retry.
+    let proxy = FaultProxy::start(
+        &a.env,
+        vec![
+            before_move(&a, 1, &first[0]),
+            before_move(&b, 1, &first[1]),
+            before_move(&b, 3, &second[0]),
+            before_move(&a, 2, &second[1]),
+        ],
+    )
+    .await;
     let mut expected = Snapshot::new();
     // Both pairs get as far as MOVE before either MOVE is allowed through.
     // Alternate which request proceeds first so both sweep against a live temp.
-    assert_conflict_round(&a, &b, "first.jpg", "first (2).jpg", &mut expected).await;
-    assert_conflict_round(&b, &a, "second.jpg", "second (2).jpg", &mut expected).await;
+    assert_conflict_round(
+        &a,
+        &b,
+        "first.jpg",
+        "first (2).jpg",
+        &mut expected,
+        &proxy,
+        &first,
+    )
+    .await;
+    assert_conflict_round(
+        &b,
+        &a,
+        "second.jpg",
+        "second (2).jpg",
+        &mut expected,
+        &proxy,
+        &second,
+    )
+    .await;
     assert_eq!(expected.len(), 4);
 }
 
@@ -35,18 +67,11 @@ async fn assert_conflict_round(
     name: &str,
     suffixed: &str,
     expected: &mut Snapshot,
+    proxy: &FaultProxy,
+    [winner_pause, follower_pause]: &[Arc<Pause>; 2],
 ) {
     let raw = winner.env.raw();
-    let winner_pause = Arc::new(Pause::default());
-    let follower_pause = Arc::new(Pause::default());
-    let proxy = FaultProxy::start(
-        &winner.env,
-        vec![
-            before_move(winner, &winner_pause),
-            before_move(follower, &follower_pause),
-        ],
-    )
-    .await;
+    let hit_offset = proxy.hits().len();
     let first_engine = winner.engine_to(proxy.url(), false);
     let second_engine = follower.engine_to(proxy.url(), false);
     first_engine.start().await.unwrap();
@@ -118,7 +143,7 @@ async fn assert_conflict_round(
         ),
         (0, 0)
     );
-    let hits = proxy.hits();
+    let hits = &proxy.hits()[hit_offset..];
     assert_eq!(hits.len(), 2);
     assert!(
         hits[0]
@@ -142,7 +167,7 @@ async fn assert_conflict_round(
 async fn foreign_destination_created_after_put_survives_move_and_forces_suffix() {
     let fixture = Fixture::new("foreign-move");
     let gate = Arc::new(Pause::default());
-    let proxy = FaultProxy::start(&fixture.env, vec![before_move(&fixture, &gate)]).await;
+    let proxy = FaultProxy::start(&fixture.env, vec![before_move(&fixture, 1, &gate)]).await;
     let engine = fixture.engine_to(proxy.url(), false);
     engine.start().await.unwrap();
     let name = "photo.jpg";

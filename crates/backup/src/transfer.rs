@@ -425,19 +425,19 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         item: &ItemRecord,
         moved: bool,
     ) -> Result<BackupState, BackupError> {
-        if let Some(path) = item.quarantine_intent_path.as_ref() {
-            if item.quarantine_path.as_ref() != Some(path) {
-                let retain = match self.should_retain_quarantine(item, path, moved).await {
-                    Ok(retain) => retain,
-                    Err(error) => return self.verification_error(item, error.kind()).await,
-                };
-                if retain {
-                    let snapshot = item.clone();
-                    let path = path.clone();
-                    let now = self.clock.now();
-                    self.db(move |store| store.retain_quarantine(&snapshot, now, &path))
-                        .await?;
-                }
+        if let Some(path) = item.quarantine_intent_path.as_ref()
+            && item.quarantine_path.as_ref() != Some(path)
+        {
+            let retain = match self.should_retain_quarantine(item, path, moved).await {
+                Ok(retain) => retain,
+                Err(error) => return self.verification_error(item, error.kind()).await,
+            };
+            if retain {
+                let snapshot = item.clone();
+                let path = path.clone();
+                let now = self.clock.now();
+                self.db(move |store| store.retain_quarantine(&snapshot, now, &path))
+                    .await?;
             }
         }
         self.finish_integrity_attempt(item, None).await
