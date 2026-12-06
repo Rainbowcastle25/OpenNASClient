@@ -4,4 +4,23 @@
 
 #![forbid(unsafe_code)]
 
+pub mod config;
+pub mod error;
+pub mod hash;
+pub mod path;
+pub mod retry;
+pub mod secret;
 pub mod state;
+pub mod time;
+
+pub use config::{ConfigError, ServerConfig, TrustConfig};
+pub use error::ErrorKind;
+#[cfg(feature = "tokio")]
+pub use hash::hash_async_reader;
+pub use hash::{ContentHash, ContentHashError, StreamingHasher, hash_reader};
+pub use path::{PathError, PathSegment, RemotePath};
+pub use retry::{JitterRng, RandomJitter, RetryPolicy, ZeroJitter};
+pub use secret::{Credentials, Secret};
+#[cfg(feature = "test-util")]
+pub use time::ManualClock;
+pub use time::{Clock, SystemClock};

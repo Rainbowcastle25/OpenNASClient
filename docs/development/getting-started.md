@@ -19,6 +19,10 @@ scripts/webdav-test-env.sh down
 
 `cargo test --locked` runs the default workspace members. The WebDAV integration suite lives in a separate workspace member and requires the fixture below.
 
+Run `cargo test --locked -p opennas-core --all-features` to also exercise async streaming hashing and the manual test clock.
+
+Validate `ServerConfig` before passing its `base_url` to `RemotePath::to_url`. Pass the original server href to `RemotePath::from_href`, which checks its path segments before URL parsing can normalize them. It returns `Ok(None)` for the base collection.
+
 ## WebDAV fixture
 
 `scripts/webdav-test-env.sh test` starts Apache httpd over HTTPS on `127.0.0.1:8443`, waits for a verified TLS connection to return the Basic auth challenge, and runs the smoke tests. It leaves the service up for inspection. Run `scripts/webdav-test-env.sh down` when finished.
