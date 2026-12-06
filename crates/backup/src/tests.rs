@@ -207,7 +207,8 @@ async fn lost_move_response_cleans_old_temp_then_verifies_existing_bytes() {
     let interrupted = f.engine.item(id).await.unwrap();
     assert_eq!(interrupted.state, Interrupted);
     let old_temp = interrupted.temp_path.unwrap();
-    f.dav.seed(&old_temp, b"partial".as_slice());
+    // Keep the same bytes and validator when modeling a leftover temp.
+    f.dav.seed(&old_temp, ORIGINAL);
     f.engine.clock.advance(Duration::seconds(2));
     f.run().await;
     let item = f.engine.item(id).await.unwrap();
@@ -233,7 +234,7 @@ async fn crash_recovery_deletes_temp_and_replans_against_different_final() {
     f.dav.seed(&temp, b"partial".as_slice());
     f.dav.seed(&original, DIFFERENT);
     let restarted = f.another_engine();
-    restarted.clock.advance(Duration::minutes(3));
+    drop(f.engine);
     let recovery = restarted.start().await.unwrap();
     assert_eq!(recovery.temp_paths, std::slice::from_ref(&temp));
     assert!(f.dav.bytes(&temp).is_none());
@@ -241,7 +242,7 @@ async fn crash_recovery_deletes_temp_and_replans_against_different_final() {
         .run_until_idle(CancellationToken::new())
         .await
         .unwrap();
-    let item = f.engine.item(id).await.unwrap();
+    let item = restarted.item(id).await.unwrap();
     assert_eq!(item.state, Verified);
     assert_eq!(
         item.remote_path.unwrap(),
@@ -809,7 +810,7 @@ async fn timed_out_external_job_replans_a_foreign_destination_before_retrying() 
 }
 
 #[tokio::test]
-async fn f1_replacement_keeps_its_path_with_or_without_a_write_validator() {
+async fn r2_9_f1_replacement_during_validator_capture_keeps_its_path() {
     for strong in [false, true] {
         let transport = FakeTransport::default();
         let f = Fixture::with_transport(if strong {
@@ -821,17 +822,22 @@ async fn f1_replacement_keeps_its_path_with_or_without_a_write_validator() {
         let id = f.enqueue("photo.jpg", ORIGINAL).await;
         let path = f.path(id).await;
         let cancel = CancellationToken::new();
-        let gate = Arc::new(Gate::default());
-        f.dav.inject(Operation::Get, 1, Fault::Block(gate.clone()));
+        let stat = Arc::new(Gate::default());
+        let get = Arc::new(Gate::default());
+        f.dav
+            .inject(Operation::Stat, 2, Fault::BlockStatResponse(stat.clone()));
+        f.dav.inject(Operation::Get, 1, Fault::Block(get.clone()));
         let run = f.start(cancel.clone());
-        gate.reached().await;
+        stat.reached().await;
+        f.dav.seed(&path, DIFFERENT);
+        stat.release();
+        get.reached().await;
         assert_eq!(
             f.engine.item(id).await.unwrap().final_etag.is_some(),
             strong
         );
         cancel.cancel();
         run.await.unwrap();
-        f.dav.seed(&path, DIFFERENT);
         f.run().await;
         assert_eq!(f.dav.bytes(&path).as_deref(), Some(DIFFERENT));
         assert_eq!(f.path(id).await, path.with_conflict_suffix(2).unwrap());
@@ -876,13 +882,14 @@ async fn f2_second_store_preserves_live_temp_from_first_store() {
 }
 
 #[tokio::test]
-async fn f3_late_worker_cannot_commit_against_reclaimed_item() {
+async fn r2_9_f3_old_claim_cannot_commit_after_lock_handoff() {
     let f = Fixture::new().await;
     let id = f.enqueue("photo.jpg", ORIGINAL).await;
-    let competing = f.another_engine();
+    let sibling = f.another_engine();
+    sibling.clock.advance(Duration::minutes(3));
     assert!(matches!(
-        competing.start().await,
-        Err(BackupError::Store(StoreError::LeaseBusy))
+        sibling.start().await,
+        Err(BackupError::EngineBusy)
     ));
     let first = f
         .engine
@@ -894,8 +901,7 @@ async fn f3_late_worker_cannot_commit_against_reclaimed_item() {
         })
         .await
         .unwrap();
-    let sibling = f.another_engine();
-    sibling.clock.advance(Duration::minutes(3));
+    drop(f.engine);
     let now = sibling.clock.now();
     assert_eq!(sibling.start().await.unwrap().temp_paths.len(), 1);
     let interrupted = sibling.item(id).await.unwrap();
@@ -911,7 +917,7 @@ async fn f3_late_worker_cannot_commit_against_reclaimed_item() {
         .unwrap();
     let patch = opennas_storage::TransitionPatch::new(now);
     assert!(matches!(
-        f.engine.change(&first, Uploaded, patch).await,
+        sibling.change(&first, Uploaded, patch).await,
         Err(BackupError::Store(StoreError::Conflict { .. }))
     ));
     assert_eq!(sibling.item(id).await.unwrap(), second);
@@ -981,7 +987,7 @@ async fn f5_recovery_checks_final_write_intent_before_exhausting_attempts() {
     assert_eq!(f.engine.item(id).await.unwrap().state, Transferring);
 
     let next = f.another_engine();
-    next.clock.advance(Duration::minutes(3));
+    drop(f.engine);
     next.start().await.unwrap();
     next.run_until_idle(CancellationToken::new()).await.unwrap();
     let item = next.item(id).await.unwrap();
@@ -1016,7 +1022,7 @@ async fn f7_mtime_only_change_refreshes_and_requeues_same_item() {
 }
 
 #[tokio::test]
-async fn f9_failed_temp_cleanup_backs_off_and_other_items_progress() {
+async fn r2_9_f9_second_cleanup_retry_succeeds_while_other_items_finish() {
     let f = Fixture::new().await;
     let id = f.enqueue("first.jpg", ORIGINAL).await;
     f.dav
@@ -1027,13 +1033,24 @@ async fn f9_failed_temp_cleanup_backs_off_and_other_items_progress() {
     let other = f.enqueue("second.jpg", DIFFERENT).await;
     f.dav
         .inject(Operation::Delete, 1, Fault::Error(ErrorKind::Transient));
+    f.dav
+        .inject(Operation::Delete, 2, Fault::Error(ErrorKind::Transient));
     f.engine.clock.advance(Duration::seconds(2));
     f.run().await;
     let interrupted = f.engine.item(id).await.unwrap();
     assert_eq!(interrupted.state, Interrupted);
-    assert_eq!(interrupted.temp_path, Some(temp));
+    assert_eq!(interrupted.temp_path, Some(temp.clone()));
     assert!(interrupted.next_attempt_at.unwrap() > f.engine.clock.now());
     assert_eq!(f.engine.item(other).await.unwrap().state, Verified);
+    f.engine.clock.advance(Duration::seconds(2));
+    f.run().await;
+    assert_eq!(f.dav.calls(Operation::Delete).len(), 2);
+    assert_eq!(f.dav.bytes(&temp).as_deref(), Some(ORIGINAL));
+    f.engine.clock.advance(Duration::seconds(4));
+    f.run().await;
+    assert_eq!(f.dav.calls(Operation::Delete).len(), 3);
+    assert!(f.dav.bytes(&temp).is_none());
+    assert_eq!(f.engine.item(id).await.unwrap().state, Verified);
 }
 
 #[tokio::test]
@@ -1057,19 +1074,23 @@ async fn f10_integrity_attempt_is_durable_before_quarantine_move() {
 }
 
 #[tokio::test]
-async fn f6_reconciles_missing_jobs_and_only_accepts_current_generation() {
+async fn r2_9_f6_reconciles_only_the_job_generations_in_the_snapshot() {
     let f = Fixture::new().await;
     let missing = f.enqueue("missing.jpg", ORIGINAL).await;
     let active = f.enqueue("active.jpg", ORIGINAL).await;
+    let newer = f.enqueue("newer.jpg", ORIGINAL).await;
     let old = f.engine.plan_external(missing, "missing").await.unwrap();
     let plan = f.engine.plan_external(active, "active").await.unwrap();
+    let snapshot = f.engine.external_candidates().await.unwrap();
+    f.engine.plan_external(newer, "newer").await.unwrap();
     assert_eq!(
         f.engine
-            .reconcile_external(&["active".to_owned()])
+            .reconcile_external(&snapshot, &["active".to_owned()])
             .await
             .unwrap(),
         1
     );
+    assert_eq!(f.engine.item(newer).await.unwrap().state, Transferring);
     let extension = f.another_engine();
     extension
         .report_external_outcome("missing", old.claim_generation, 201, None)
@@ -1108,7 +1129,7 @@ async fn f7_startup_replans_a_durable_rescan_obligation() {
     assert!(failed.needs_rescan);
 
     let next = f.another_engine();
-    next.clock.advance(Duration::minutes(3));
+    drop(f.engine);
     next.start().await.unwrap();
     assert!(!next.item(id).await.unwrap().needs_rescan);
     assert_eq!(
@@ -1122,7 +1143,7 @@ async fn f7_startup_replans_a_durable_rescan_obligation() {
 }
 
 #[tokio::test]
-async fn f8_directory_restore_refuses_a_truncated_listing() {
+async fn r2_9_f8_directory_restore_distinguishes_truncation_from_missing_hashes() {
     let f = Fixture::new().await;
     let dir = RemotePath::parse("Photos").unwrap();
     f.dav
@@ -1131,21 +1152,32 @@ async fn f8_directory_restore_refuses_a_truncated_listing() {
         .seed(&RemotePath::parse("Photos/b.jpg").unwrap(), ORIGINAL);
     f.dav.inject(Operation::List, 1, Fault::ListingLimit(1));
     let dest = tempdir().unwrap();
-    let result = f
-        .engine
-        .restore(
-            RestoreRequest {
-                dest_root: dest.path().to_owned(),
-                selection: RestoreSelection::RemoteDirectory {
-                    directory: dir,
-                    hashes_by_href: HashMap::new(),
-                },
-            },
-            CancellationToken::new(),
-        )
-        .await;
+    let hash = hash_reader(ORIGINAL, 32).unwrap().0;
+    let hashes_by_href = ["a.jpg", "b.jpg"]
+        .map(|name| (format!("/dav/test/Photos/{name}"), hash))
+        .into();
+    let request = || RestoreRequest {
+        dest_root: dest.path().to_owned(),
+        selection: RestoreSelection::RemoteDirectory {
+            directory: dir.clone(),
+            hashes_by_href: HashMap::clone(&hashes_by_href),
+        },
+    };
+    let result = f.engine.restore(request(), CancellationToken::new()).await;
     assert!(matches!(result, Err(BackupError::ListingTruncated)));
     assert!(dest.path().read_dir().unwrap().next().is_none());
+    let restored = f
+        .engine
+        .restore(request(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(restored.restored, 2);
+    for name in ["a.jpg", "b.jpg"] {
+        assert_eq!(
+            fs::read(dest.path().join("Photos").join(name)).unwrap(),
+            ORIGINAL
+        );
+    }
 }
 
 #[tokio::test]
@@ -1165,11 +1197,334 @@ async fn f10_lost_quarantine_response_does_not_charge_twice() {
     let quarantined = pending.quarantine_path.unwrap();
     assert_eq!(f.dav.bytes(&quarantined).as_deref(), Some(DIFFERENT));
     let next = f.another_engine();
-    next.clock.advance(Duration::minutes(3));
+    drop(f.engine);
     next.start().await.unwrap();
+    next.clock.advance(Duration::minutes(3));
     next.run_until_idle(CancellationToken::new()).await.unwrap();
     let verified = next.item(id).await.unwrap();
     assert_eq!((verified.state, verified.attempt), (Verified, 1));
     assert_eq!(verified.quarantine_path, None);
     assert_eq!(f.dav.calls(Operation::Quarantine).len(), 1);
+}
+
+#[tokio::test]
+async fn r2_1_delayed_external_callback_preserves_the_foreign_replacement() {
+    let original = format!("\"{}\"", hash_reader(ORIGINAL, 32).unwrap().0);
+    let weak = format!("W/{original}");
+    for response_tag in [Some(original.as_str()), Some(weak.as_str()), None] {
+        let f = Fixture::new().await;
+        let id = f.enqueue("photo.jpg", ORIGINAL).await;
+        let path = f.path(id).await;
+        let plan = f.engine.plan_external(id, "job").await.unwrap();
+        f.dav.seed(&path, ORIGINAL);
+        f.dav.seed(&path, DIFFERENT);
+        let extension = f.another_engine();
+        extension
+            .report_external_outcome(
+                "job",
+                plan.claim_generation,
+                201,
+                response_tag.map(str::to_owned),
+            )
+            .await
+            .unwrap();
+        let stats = f.dav.calls(Operation::Stat);
+        let expected_tag = response_tag.filter(|tag| !tag.starts_with("W/"));
+        let uploaded = f.engine.item(id).await.unwrap();
+        f.run().await;
+        assert_eq!(f.dav.bytes(&path).as_deref(), Some(DIFFERENT));
+        assert!(stats.is_empty());
+        assert_eq!(uploaded.final_etag.as_deref(), expected_tag);
+        assert_eq!(f.path(id).await, path.with_conflict_suffix(2).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn r2_2_cleanup_preserves_a_replacement_of_the_validated_temp() {
+    let f = Fixture::new().await;
+    let id = f.enqueue("photo.jpg", ORIGINAL).await;
+    let gate = Arc::new(Gate::default());
+    f.dav.inject(Operation::Move, 1, Fault::Block(gate.clone()));
+    let cancel = CancellationToken::new();
+    let run = f.start(cancel.clone());
+    gate.reached().await;
+    let temp = f.engine.item(id).await.unwrap().temp_path.unwrap();
+    f.dav.seed(&temp, DIFFERENT);
+    cancel.cancel();
+    run.await.unwrap();
+    f.run().await;
+    assert_eq!(f.dav.bytes(&temp).as_deref(), Some(DIFFERENT));
+    assert_eq!(f.engine.item(id).await.unwrap().temp_path, Some(temp));
+}
+
+#[tokio::test]
+async fn r2_2_live_engine_excludes_takeover_across_clock_jumps_then_releases_on_drop() {
+    let f = Fixture::new().await;
+    let id = f.enqueue("photo.jpg", ORIGINAL).await;
+    let claimed = f
+        .engine
+        .db(|store| store.claim_engine_files(OffsetDateTime::UNIX_EPOCH, 1))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let temp = claimed.temp_path.unwrap();
+    f.dav.seed(&temp, ORIGINAL);
+    let competing = f.another_engine();
+    competing.clock.advance(Duration::days(1));
+    assert!(matches!(
+        competing.start().await,
+        Err(BackupError::EngineBusy)
+    ));
+    assert!(f.dav.calls(Operation::Delete).is_empty());
+    drop(f.engine);
+    assert_eq!(
+        competing.start().await.unwrap().temp_paths,
+        vec![temp.clone()]
+    );
+    assert!(f.dav.bytes(&temp).is_none());
+    assert_eq!(competing.item(id).await.unwrap().state, Interrupted);
+
+    drop(competing);
+    let reopened = Engine::new(
+        Store::open(f.database.path().join("state.sqlite")).unwrap(),
+        f.dav.clone(),
+        ManualClock::new(OffsetDateTime::UNIX_EPOCH),
+        ZeroJitter,
+        EngineConfig::default(),
+    );
+    assert!(reopened.start().await.unwrap().temp_paths.is_empty());
+    assert_eq!(reopened.item(id).await.unwrap().state, Interrupted);
+}
+
+#[tokio::test]
+async fn r2_3_duplicate_verifies_while_temp_cleanup_retries_across_restart() {
+    let f = Fixture::new().await;
+    let id = f.enqueue("photo.jpg", ORIGINAL).await;
+    let now = f.engine.clock.now();
+    let claimed = f
+        .engine
+        .db(move |store| store.claim_engine_files(now, 1))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    f.dav.inject(
+        Operation::Move,
+        1,
+        Fault::OccupyDestination(Bytes::from_static(ORIGINAL)),
+    );
+    f.dav
+        .inject(Operation::Delete, 1, Fault::Error(ErrorKind::AuthRequired));
+    f.dav
+        .inject(Operation::Delete, 2, Fault::Error(ErrorKind::Transient));
+    let temp = claimed.temp_path.clone().unwrap();
+    f.engine
+        .run_claim(claimed, &CancellationToken::new())
+        .await
+        .unwrap();
+    let other = f.enqueue("other.jpg", DIFFERENT).await;
+    f.run().await;
+    let duplicate = f.engine.item(id).await.unwrap();
+    assert_eq!((duplicate.state, duplicate.owned_remote), (Verified, false));
+    assert_eq!(f.engine.item(other).await.unwrap().state, Verified);
+    assert_eq!(f.engine.status().await.unwrap().paused_reason, None);
+    let path = f.dav.calls(Operation::Delete)[0].href.clone();
+    let next = f.another_engine();
+    drop(f.engine);
+    next.start().await.unwrap();
+    assert_eq!(next.sweep_temp().await.unwrap(), 0);
+    assert_eq!(f.dav.calls(Operation::Delete).len(), 1);
+    next.clock.advance(Duration::seconds(2));
+    next.run_until_idle(CancellationToken::new()).await.unwrap();
+    assert_eq!(f.dav.calls(Operation::Delete).len(), 2);
+    next.clock.advance(Duration::seconds(4));
+    next.run_until_idle(CancellationToken::new()).await.unwrap();
+    let calls = f.dav.calls(Operation::Delete);
+    assert_eq!(calls.len(), 3);
+    assert!(calls.iter().all(|call| call.href == path));
+    assert!(f.dav.bytes(&temp).is_none());
+    assert_eq!(next.sweep_temp().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn r2_4_rescan_refreshes_historical_failed_hash_and_preserves_cancellation() {
+    for historical_state in [Failed, Cancelled] {
+        let f = Fixture::new().await;
+        let historical = f.enqueue("photo.jpg", ORIGINAL).await;
+        let now = f.engine.clock.now();
+        if historical_state == Failed {
+            let claim = f
+                .engine
+                .db(move |store| store.claim_engine_files(now, 1))
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            f.engine.fail(&claim, ErrorKind::Permanent).await.unwrap();
+        } else {
+            f.engine.cancel_item(historical).await.unwrap();
+        }
+        let changed = f.enqueue("photo.jpg", DIFFERENT).await;
+        let file = f.source.path().join("photo.jpg");
+        fs::write(&file, ORIGINAL).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        f.run().await;
+        let current = f.engine.item(historical).await.unwrap();
+        let obligation = f.engine.item(changed).await.unwrap();
+        if historical_state == Failed {
+            assert_eq!(
+                (current.state, current.source_mtime),
+                (Verified, OffsetDateTime::UNIX_EPOCH)
+            );
+            assert!(!obligation.needs_rescan);
+        } else {
+            assert_eq!(current.state, Cancelled);
+            assert!(obligation.needs_rescan);
+        }
+    }
+}
+
+#[tokio::test]
+async fn r2_5_twelve_source_changes_back_off_and_each_scheduler_run_terminates() {
+    let f = Fixture::new().await;
+    f.enqueue("photo.jpg", ORIGINAL).await;
+    let path = f.source.path().join("photo.jpg");
+    let mut changes = 0;
+    let mut runs = 0;
+    while changes < 12 {
+        let mut gate = Arc::new(Gate::default());
+        f.dav
+            .inject(Operation::Put, changes + 1, Fault::Block(gate.clone()));
+        let mut run = f.start(CancellationToken::new());
+        loop {
+            tokio::select! {
+                () = gate.reached() => {
+                    changes += 1;
+                    let bytes = format!("{changes:014}");
+                    fs::write(&path, bytes).unwrap();
+                    fs::File::options().write(true).open(&path).unwrap()
+                        .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(changes as u64))
+                        .unwrap();
+                    let next = Arc::new(Gate::default());
+                    if changes < 12 {
+                        f.dav.inject(Operation::Put, changes + 1, Fault::Block(next.clone()));
+                    }
+                    gate.release();
+                    if changes == 12 {
+                        run.await.unwrap();
+                        break;
+                    }
+                    gate = next;
+                }
+                result = &mut run => {
+                    result.unwrap();
+                    break;
+                }
+            }
+        }
+        runs += 1;
+        if changes < 12 {
+            assert!(
+                runs <= changes,
+                "the scheduler never reached the next source version"
+            );
+            f.engine.clock.advance(Duration::minutes(15));
+        }
+    }
+    assert!(runs > 1, "one run chased all twelve mutations");
+    let hash = hash_reader(b"00000000000011".as_slice(), 32).unwrap().0;
+    let pending = f
+        .engine
+        .db(move |store| {
+            Ok(store
+                .list_by_state(
+                    Failed,
+                    opennas_storage::Page {
+                        limit: 32,
+                        offset: 0,
+                    },
+                )?
+                .into_iter()
+                .find(|item| item.local_sha256 == Some(hash))
+                .unwrap())
+        })
+        .await
+        .unwrap();
+    assert!(pending.needs_rescan);
+    assert!(pending.rescan_due_at.unwrap() > f.engine.clock.now());
+}
+
+#[tokio::test]
+async fn r2_6_reconcile_does_not_expire_jobs_planned_after_the_snapshot() {
+    let f = Fixture::new().await;
+    let older = f.enqueue("old.jpg", ORIGINAL).await;
+    let newer = f.enqueue("new.jpg", DIFFERENT).await;
+    f.engine.plan_external(older, "old").await.unwrap();
+    let candidates = f.engine.external_candidates().await.unwrap();
+    assert_eq!(candidates.len(), 1);
+    f.engine.plan_external(newer, "new").await.unwrap();
+    assert_eq!(
+        f.engine.reconcile_external(&candidates, &[]).await.unwrap(),
+        1
+    );
+    assert_eq!(f.engine.item(older).await.unwrap().state, Interrupted);
+    assert_eq!(f.engine.item(newer).await.unwrap().state, Transferring);
+}
+
+#[tokio::test]
+async fn r2_7_corrupt_placements_without_a_validator_exhaust_the_integrity_budget() {
+    let f = Fixture::with_transport(FakeTransport::default().without_etags()).await;
+    let id = f.enqueue("photo.jpg", ORIGINAL).await;
+    for index in 1..=crate::engine::MAX_ATTEMPTS as usize {
+        f.dav.inject(
+            Operation::Move,
+            index,
+            Fault::CorruptMovedObject(Bytes::from_static(DIFFERENT)),
+        );
+    }
+    f.run().await;
+    let item = f.engine.item(id).await.unwrap();
+    assert_eq!(
+        (item.state, item.attempt, item.last_error_kind),
+        (
+            Failed,
+            crate::engine::MAX_ATTEMPTS,
+            Some(ErrorKind::Integrity)
+        )
+    );
+    assert_eq!(
+        f.dav.calls(Operation::Move).len(),
+        crate::engine::MAX_ATTEMPTS as usize
+    );
+    assert!(f.dav.calls(Operation::Quarantine).is_empty());
+    let last_path = item.remote_path.unwrap();
+    assert_eq!(item.orphaned_corrupt_path.as_ref(), Some(&last_path));
+    assert_eq!(f.dav.bytes(&last_path).as_deref(), Some(DIFFERENT));
+}
+
+#[tokio::test]
+async fn r2_3_lost_move_duplicate_verifies_despite_failed_temp_cleanup() {
+    let f = Fixture::new().await;
+    let id = f.enqueue("photo.jpg", ORIGINAL).await;
+    f.dav.inject(Operation::Move, 1, Fault::LoseMoveResponse);
+    f.run().await;
+    let temp = f.engine.item(id).await.unwrap().temp_path.unwrap();
+    f.dav.seed(&temp, ORIGINAL);
+    f.dav
+        .inject(Operation::Delete, 1, Fault::Error(ErrorKind::StorageFull));
+    f.engine.clock.advance(Duration::seconds(2));
+    f.run().await;
+    let item = f.engine.item(id).await.unwrap();
+    assert_eq!((item.state, item.owned_remote), (Verified, false));
+    assert_eq!(f.dav.bytes(&temp).as_deref(), Some(ORIGINAL));
+    assert_eq!(f.engine.status().await.unwrap().paused_reason, None);
+    f.engine.clock.advance(Duration::seconds(2));
+    f.run().await;
+    assert!(f.dav.bytes(&temp).is_none());
 }

@@ -384,6 +384,7 @@ fn claim_is_atomic_across_connections_and_claims_each_ready_item_once() {
 #[test]
 fn claims_obey_due_time_age_order_limit_and_queue_pause() {
     let mut store = Store::open_in_memory().unwrap();
+    store.acquire_engine_lease(Uuid::nil()).unwrap();
     let mut items = Vec::new();
     for (n, (created, due)) in [
         (NOW, None),
@@ -479,6 +480,7 @@ fn reclaims_use_fresh_temp_paths_and_only_retryable_attempts_increment_the_count
 #[test]
 fn external_claim_binds_the_os_job_to_its_planned_item() {
     let mut store = Store::open_in_memory().unwrap();
+    store.acquire_engine_lease(Uuid::nil()).unwrap();
     let first = seed(&mut store, 1, Queued);
     let second = seed(&mut store, 2, Queued);
     let claim = ClaimExecutor::External {
@@ -499,7 +501,7 @@ fn external_claim_binds_the_os_job_to_its_planned_item() {
 #[test]
 fn crash_recovery_handles_all_states_and_respects_external_timeout_boundary() {
     let mut store = Store::open_in_memory().unwrap();
-    store.acquire_engine_lease(Uuid::nil(), NOW).unwrap();
+    store.acquire_engine_lease(Uuid::nil()).unwrap();
     let items = BackupState::ALL
         .into_iter()
         .enumerate()
@@ -568,7 +570,7 @@ fn crash_recovery_handles_all_states_and_respects_external_timeout_boundary() {
 #[test]
 fn audit_failure_rolls_back_every_recovery_update_and_event() {
     let mut store = Store::open_in_memory().unwrap();
-    store.acquire_engine_lease(Uuid::nil(), NOW).unwrap();
+    store.acquire_engine_lease(Uuid::nil()).unwrap();
     let engine = seed(&mut store, 1, Transferring);
     let verifying = seed(&mut store, 2, Verifying);
     store
@@ -588,7 +590,7 @@ fn audit_failure_rolls_back_every_recovery_update_and_event() {
 #[test]
 fn invalid_temp_paths_cannot_be_persisted_or_returned_for_cleanup() {
     let mut store = Store::open_in_memory().unwrap();
-    store.acquire_engine_lease(Uuid::nil(), NOW).unwrap();
+    store.acquire_engine_lease(Uuid::nil()).unwrap();
     let queued = seed(&mut store, 1, Queued);
     let mut patch = patch_for(&queued, Transferring, NOW);
     patch.temp_path = Some(path(".opennas/tmp/foreign.part"));
@@ -883,6 +885,7 @@ fn v1_migration_preserves_paths_and_retires_ambiguous_external_job_ids() {
 #[test]
 fn stale_job_cannot_commit_an_outcome_against_a_new_transferring_claim() {
     let mut store = Store::open_in_memory().unwrap();
+    store.acquire_engine_lease(Uuid::nil()).unwrap();
     let queued = seed(&mut store, 1, Queued);
     let claim = |job_id| ClaimExecutor::External {
         item_id: queued.id,
@@ -906,13 +909,19 @@ fn stale_job_cannot_commit_an_outcome_against_a_new_transferring_claim() {
         .pop()
         .unwrap();
     assert!(matches!(
-        store.transition_guarded(&old, Uploaded, TransitionPatch::new(NOW),),
+        store.report_external_outcome(&old, ExternalOutcome::Uploaded(TransitionPatch::new(NOW))),
         Err(StoreError::Conflict {
             actual: Some(Transferring)
         })
     ));
     assert!(matches!(
-        store.accept_duplicate(&old, NOW, None),
+        store.report_external_outcome(
+            &old,
+            ExternalOutcome::Duplicate {
+                at: NOW,
+                etag: None
+            }
+        ),
         Err(StoreError::Conflict { .. })
     ));
     assert_eq!(store.get(queued.id).unwrap(), Some(current));
@@ -942,7 +951,7 @@ fn f2_f3_v2_migration_persists_identity_and_initializes_claim_facts() {
             .query_row("SELECT version FROM schema_version", [], |row| row
                 .get::<_, i64>(0))
             .unwrap(),
-        3
+        crate::schema::SCHEMA_VERSION
     );
     let read_identity = |store: &Store| {
         store
@@ -983,7 +992,7 @@ fn f2_f3_v2_migration_persists_identity_and_initializes_claim_facts() {
 }
 
 #[test]
-fn f3_heartbeat_extends_the_lease_and_previous_owner_cannot_renew_after_takeover() {
+fn r2_2_engine_lock_requires_ownership_and_persists_diagnostic_generation() {
     let db = TestDb::new();
     let mut first = Store::open(db.path()).unwrap();
     let mut next = Store::open(db.path()).unwrap();
@@ -991,20 +1000,159 @@ fn f3_heartbeat_extends_the_lease_and_previous_owner_cannot_renew_after_takeover
         next.recover_after_crash(NOW),
         Err(StoreError::LeaseLost)
     ));
-    first.acquire_engine_lease(Uuid::from_u128(1), NOW).unwrap();
-    first
-        .renew_engine_lease(NOW + Duration::seconds(30))
-        .unwrap();
+    let first_owner = Uuid::from_u128(1);
+    let next_owner = Uuid::from_u128(2);
+    first.acquire_engine_lease(first_owner).unwrap();
+    first.acquire_engine_lease(first_owner).unwrap();
     assert!(matches!(
-        next.acquire_engine_lease(Uuid::from_u128(2), NOW + Duration::seconds(150)),
+        next.acquire_engine_lease(next_owner),
         Err(StoreError::LeaseBusy)
     ));
-    next.acquire_engine_lease(Uuid::from_u128(2), NOW + Duration::seconds(151))
+    drop(first);
+    next.acquire_engine_lease(next_owner).unwrap();
+    next.ensure_engine_lease().unwrap();
+    let diagnostic: (String, i64) = next
+        .conn
+        .query_row(
+            "SELECT owner_id, generation FROM engine_lease WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(diagnostic, (next_owner.to_string(), 2));
+}
+
+#[test]
+fn r2_2_non_holder_can_only_report_external_outcomes() {
+    let db = TestDb::new();
+    let mut holder = Store::open(db.path()).unwrap();
+    let mut extension = Store::open(db.path()).unwrap();
+    holder.acquire_engine_lease(Uuid::nil()).unwrap();
+    let item = seed(&mut holder, 1, Queued);
+    let claim = holder
+        .claim_next(
+            ClaimExecutor::External {
+                item_id: item.id,
+                job_id: "os-job",
+            },
+            NOW,
+            1,
+        )
+        .unwrap()
+        .pop()
         .unwrap();
     assert!(matches!(
-        first.renew_engine_lease(NOW + Duration::seconds(152)),
+        extension.transition_guarded(&claim, Cancelled, TransitionPatch::new(NOW)),
         Err(StoreError::LeaseLost)
     ));
-    first.release_engine_lease().unwrap();
-    next.ensure_engine_lease().unwrap();
+    assert!(matches!(
+        extension.accept_duplicate(&claim, NOW, None),
+        Err(StoreError::LeaseLost)
+    ));
+    let candidates = vec![("os-job".to_owned(), claim.claim_generation)];
+    assert!(matches!(
+        extension.reconcile_external(NOW, &candidates, &[]),
+        Err(StoreError::LeaseLost)
+    ));
+    assert!(matches!(
+        extension.expire_external(NOW + Duration::days(8)),
+        Err(StoreError::LeaseLost)
+    ));
+    let other = seed(&mut holder, 2, Queued);
+    assert!(matches!(
+        extension.claim_next(
+            ClaimExecutor::External {
+                item_id: other.id,
+                job_id: "new-job"
+            },
+            NOW,
+            1
+        ),
+        Err(StoreError::LeaseLost)
+    ));
+    assert_eq!(holder.get(item.id).unwrap(), Some(claim.clone()));
+    extension
+        .report_external_outcome(&claim, ExternalOutcome::Uploaded(TransitionPatch::new(NOW)))
+        .unwrap();
+    assert_eq!(holder.get(item.id).unwrap().unwrap().state, Uploaded);
+}
+
+#[test]
+fn r2_4_r2_5_v3_upgrade_preserves_pending_rescans_and_engine_generation() {
+    let db = TestDb::new();
+    let raw = Connection::open(db.path()).unwrap();
+    raw.execute_batch(include_str!("schema_v1.sql")).unwrap();
+    raw.execute_batch(include_str!("schema_v2.sql")).unwrap();
+    raw.execute_batch(include_str!("schema_v3.sql")).unwrap();
+    raw.execute("INSERT INTO schema_version VALUES (3)", [])
+        .unwrap();
+    let owner = Uuid::from_u128(10).to_string();
+    let device = Uuid::from_u128(11);
+    raw.execute(
+        "INSERT INTO store_identity VALUES (1, ?1)",
+        [device.to_string()],
+    )
+    .unwrap();
+    let at = timestamp(NOW).unwrap();
+    raw.execute(
+        "UPDATE engine_lease SET owner_id = ?1, generation = 9, heartbeat_at = ?2",
+        params![owner, at],
+    )
+    .unwrap();
+    let id = Uuid::from_u128(12);
+    raw.execute(
+        "INSERT INTO items (id, source_kind, source_id, source_size, source_mtime, state,
+              local_sha256, remote_path, last_error_kind, last_error_message, needs_rescan,
+              claim_generation, created_at, updated_at)
+         VALUES (?1, 'file', ?1, 1, ?2, 'failed', ?3, 'device/file', 'source_changed',
+              'Source changed', 1, 3, ?2, ?2)",
+        params![id.to_string(), at, HASH.to_string()],
+    )
+    .unwrap();
+    let external = Uuid::from_u128(13);
+    raw.execute(
+        "INSERT INTO items (id, source_kind, source_id, source_size, source_mtime, state,
+              local_sha256, remote_path, executor, external_job_id, uploaded_at, created_at,
+              updated_at, owned_remote, final_etag)
+         VALUES (?1, 'file', ?1, 1, ?2, 'uploaded', ?3, 'device/external', 'external',
+              'old-os-job', ?2, ?2, ?2, 1, ?4)",
+        params![
+            external.to_string(),
+            at,
+            HASH.to_string(),
+            "\"v3-final-validator\""
+        ],
+    )
+    .unwrap();
+    drop(raw);
+    let store = Store::open(db.path()).unwrap();
+    assert_eq!(store.device_id(), device);
+    let (pending, due, failures, temp_etag): (bool, String, u32, Option<String>) = store.conn.query_row(
+        "SELECT needs_rescan, rescan_due_at, rescan_failures, temp_etag FROM items WHERE id = ?1",
+        [id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).unwrap();
+    assert_eq!((pending, due, failures, temp_etag), (true, at, 1, None));
+    assert_eq!(store.get(id).unwrap().unwrap().claim_generation, 3);
+    let external = store.get(external).unwrap().unwrap();
+    assert_eq!(external.state, Uploaded);
+    assert!(external.owned_remote);
+    assert!(external.final_etag.is_none());
+    let diagnostic: (String, i64) = store
+        .conn
+        .query_row(
+            "SELECT owner_id, generation FROM engine_lease WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(diagnostic, (owner, 9));
+    let heartbeat: u32 = store
+        .conn
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('engine_lease') WHERE name = 'heartbeat_at'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(heartbeat, 0);
 }

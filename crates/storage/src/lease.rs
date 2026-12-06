@@ -1,73 +1,67 @@
-use rusqlite::{Connection, OptionalExtension, params};
-use time::{Duration, OffsetDateTime};
+use std::fs::{File, OpenOptions, TryLockError};
+
+use rusqlite::{Connection, params};
 use uuid::Uuid;
 
-use crate::{Store, StoreError, item::timestamp};
+use crate::{Store, StoreError};
 
-const LEASE_TIMEOUT: Duration = Duration::minutes(2);
-
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(crate) struct Lease {
     owner: Uuid,
     generation: i64,
+    // In-memory databases have a single private connection.
+    _lock: Option<File>,
 }
 
 impl Store {
-    pub fn acquire_engine_lease(
-        &mut self,
-        owner: Uuid,
-        now: OffsetDateTime,
-    ) -> Result<(), StoreError> {
-        let generation = self
-            .conn
-            .query_row(
-                "UPDATE engine_lease
-             SET owner_id = ?1, generation = generation + 1, heartbeat_at = ?2
-             WHERE id = 1 AND (owner_id IS NULL OR heartbeat_at < ?3)
-             RETURNING generation",
-                params![
-                    owner.to_string(),
-                    timestamp(now)?,
-                    timestamp(now - LEASE_TIMEOUT)?
-                ],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or(StoreError::LeaseBusy)?;
-        self.lease = Some(Lease { owner, generation });
-        Ok(())
-    }
-
-    pub fn renew_engine_lease(&self, now: OffsetDateTime) -> Result<(), StoreError> {
-        let lease = self.lease.ok_or(StoreError::LeaseLost)?;
-        let changed = self.conn.execute(
-            "UPDATE engine_lease SET heartbeat_at = max(heartbeat_at, ?3)
-             WHERE id = 1 AND owner_id = ?1 AND generation = ?2",
-            params![lease.owner.to_string(), lease.generation, timestamp(now)?],
-        )?;
-        if changed != 1 {
-            return Err(StoreError::LeaseLost);
+    pub fn acquire_engine_lease(&mut self, owner: Uuid) -> Result<(), StoreError> {
+        if let Some(lease) = &self.lease {
+            if lease.owner == owner {
+                return check_lease(&self.conn, Some(lease));
+            }
+            return Err(StoreError::LeaseBusy);
         }
+        let lock = if let Some(path) = &self.database_path {
+            let mut lock_path = path.as_os_str().to_owned();
+            lock_path.push(".engine.lock");
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_path)
+                .map_err(|error| StoreError::LeaseFile(error.kind()))?;
+            match file.try_lock() {
+                Ok(()) => Some(file),
+                Err(TryLockError::WouldBlock) => return Err(StoreError::LeaseBusy),
+                Err(TryLockError::Error(error)) => return Err(StoreError::LeaseFile(error.kind())),
+            }
+        } else {
+            None
+        };
+        let generation = self.conn.query_row(
+            "UPDATE engine_lease SET owner_id = ?1, generation = generation + 1
+             WHERE id = 1 RETURNING generation",
+            [owner.to_string()],
+            |row| row.get(0),
+        )?;
+        self.lease = Some(Lease {
+            owner,
+            generation,
+            _lock: lock,
+        });
         Ok(())
     }
 
     pub fn ensure_engine_lease(&self) -> Result<(), StoreError> {
-        check_lease(&self.conn, Some(self.lease.ok_or(StoreError::LeaseLost)?))
-    }
-
-    pub fn release_engine_lease(&mut self) -> Result<(), StoreError> {
-        if let Some(lease) = self.lease.take() {
-            self.conn.execute(
-                "UPDATE engine_lease SET owner_id = NULL, heartbeat_at = NULL
-                 WHERE id = 1 AND owner_id = ?1 AND generation = ?2",
-                params![lease.owner.to_string(), lease.generation],
-            )?;
-        }
-        Ok(())
+        check_lease(
+            &self.conn,
+            Some(self.lease.as_ref().ok_or(StoreError::LeaseLost)?),
+        )
     }
 }
 
-pub(crate) fn check_lease(conn: &Connection, lease: Option<Lease>) -> Result<(), StoreError> {
+pub(crate) fn check_lease(conn: &Connection, lease: Option<&Lease>) -> Result<(), StoreError> {
     if let Some(lease) = lease {
         let current: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM engine_lease WHERE id = 1 AND owner_id = ?1 AND generation = ?2)",

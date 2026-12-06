@@ -129,6 +129,17 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                 PutCondition::IfNoneMatch,
             )
             .await;
+        if let Some(etag) = put
+            .as_ref()
+            .ok()
+            .and_then(|outcome| outcome.etag.as_deref())
+            .and_then(strong_etag)
+        {
+            let snapshot = item.clone();
+            let now = self.clock.now();
+            self.db(move |store| store.record_temp_etag(&snapshot, now, &etag))
+                .await?;
+        }
         // A rejected request can stop consuming its body. Give its status precedence
         // unless the local source itself changed.
         blocking(move || open_unchanged(&source, expected_facts)).await?;
@@ -149,16 +160,13 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                 final_etag: self.capture_final_etag(path).await,
             }),
             MoveOutcome::DestinationExists => match self.destination(item).await? {
-                Destination::Equal(entry) => {
-                    self.clean_temp(Some(temp)).await?;
-                    Ok(TransferOutcome::Duplicate(entry))
-                }
+                Destination::Equal(entry) => Ok(TransferOutcome::Duplicate(entry)),
                 Destination::Vacant | Destination::Occupied => Ok(TransferOutcome::Conflict),
             },
         }
     }
 
-    pub(crate) async fn capture_final_etag(&self, path: &RemotePath) -> Option<String> {
+    async fn capture_final_etag(&self, path: &RemotePath) -> Option<String> {
         match self.transport.stat(path).await {
             Ok(Some(entry)) if !entry.is_dir => entry.etag.as_deref().and_then(strong_etag),
             Ok(_) => None,
@@ -206,6 +214,26 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         item: &ItemRecord,
         kind: ErrorKind,
     ) -> Result<BackupState, BackupError> {
+        let final_write_pending = kind == ErrorKind::Transient
+            && item.attempt.saturating_add(1) >= MAX_ATTEMPTS
+            && self.item(item.id).await?.final_write_pending;
+        let patch = self.transfer_error_patch(item, kind, final_write_pending);
+        if patch.next_attempt_at.is_some() {
+            self.change(item, Interrupted, patch).await?;
+            Ok(Interrupted)
+        } else {
+            let failed = self.change(item, Failed, patch).await?;
+            self.clean_after_failure(&failed).await?;
+            Ok(Failed)
+        }
+    }
+
+    pub(crate) fn transfer_error_patch(
+        &self,
+        item: &ItemRecord,
+        kind: ErrorKind,
+        final_write_pending: bool,
+    ) -> TransitionPatch {
         let now = self.clock.now();
         let mut patch = error_patch(now, kind);
         let delay = match kind {
@@ -216,8 +244,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                 Some(Duration::ZERO)
             }
             ErrorKind::Transient
-                if item.attempt.saturating_add(1) >= MAX_ATTEMPTS
-                    && self.item(item.id).await?.final_write_pending =>
+                if item.attempt.saturating_add(1) >= MAX_ATTEMPTS && final_write_pending =>
             {
                 Some(Duration::ZERO)
             }
@@ -227,15 +254,8 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                 .and_then(|delay| Duration::try_from(delay).ok()),
             _ => None,
         };
-        if let Some(delay) = delay {
-            patch.next_attempt_at = Some(now + delay);
-            self.change(item, Interrupted, patch).await?;
-            Ok(Interrupted)
-        } else {
-            let failed = self.change(item, Failed, patch).await?;
-            self.clean_after_failure(&failed).await?;
-            Ok(Failed)
-        }
+        patch.next_attempt_at = delay.map(|delay| now + delay);
+        patch
     }
 
     pub(crate) async fn drain_verification(
@@ -391,22 +411,30 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
     }
 
     async fn orphan_corrupt(&self, item: &ItemRecord) -> Result<BackupState, BackupError> {
-        let mut patch = error_patch(self.clock.now(), ErrorKind::Integrity);
-        patch.orphaned_corrupt_path = Some(required_path(item)?.clone());
-        if item.attempt >= MAX_ATTEMPTS {
-            return Ok(self.change(item, Failed, patch).await?.state);
-        }
-        self.requeue_with_patch(item, true, patch).await
+        self.finish_integrity_attempt(item, Some(required_path(item)?.clone()))
+            .await
     }
 
     async fn integrity_retry(&self, item: &ItemRecord) -> Result<BackupState, BackupError> {
-        let attempt = item.attempt + u32::from(item.quarantine_path.is_none());
+        self.finish_integrity_attempt(item, None).await
+    }
+
+    async fn finish_integrity_attempt(
+        &self,
+        item: &ItemRecord,
+        orphaned_path: Option<RemotePath>,
+    ) -> Result<BackupState, BackupError> {
+        let mut patch = error_patch(self.clock.now(), ErrorKind::Integrity);
+        patch.charge_integrity_attempt = item.quarantine_path.is_none();
+        let attempt = item
+            .attempt
+            .saturating_add(u32::from(patch.charge_integrity_attempt));
+        let advance = orphaned_path.is_some();
+        patch.orphaned_corrupt_path = orphaned_path;
         if attempt >= MAX_ATTEMPTS {
-            self.fail(item, ErrorKind::Integrity).await?;
-            Ok(Failed)
-        } else {
-            self.requeue(item, false).await
+            return Ok(self.change(item, Failed, patch).await?.state);
         }
+        self.requeue_with_patch(item, advance, patch).await
     }
 
     async fn verification_error(

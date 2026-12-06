@@ -8,6 +8,13 @@ UPDATE items SET
         WHEN :to = 'failed' AND :last_error_kind = 'source_changed' AND source_kind = 'file' THEN 1
         WHEN :to = 'queued' THEN 0 ELSE needs_rescan
     END,
+    rescan_due_at = CASE
+        WHEN :to = 'failed' AND :last_error_kind = 'source_changed' AND source_kind = 'file'
+            THEN coalesce(:rescan_due_at, :at)
+        WHEN :to IN ('queued', 'cancelled') THEN NULL ELSE rescan_due_at
+    END,
+    rescan_failures = CASE WHEN :to = 'verified' THEN 0
+        ELSE coalesce(:rescan_failures, rescan_failures) END,
     final_write_pending = CASE
         WHEN :to IN ('queued', 'uploaded', 'failed', 'cancelled') OR :last_error_kind = 'conflict' THEN 0
         ELSE final_write_pending
@@ -20,7 +27,7 @@ UPDATE items SET
     conflict_index = CASE WHEN :to = 'queued' THEN coalesce(:conflict_index, conflict_index) ELSE conflict_index END,
     executor = CASE :to WHEN 'queued' THEN NULL WHEN 'transferring' THEN :executor ELSE executor END,
     attempt = CASE
-        WHEN :preserve_attempt THEN attempt
+        WHEN :charge_integrity_attempt THEN attempt + 1
         WHEN :to = 'queued' AND :from = 'failed' THEN 0
         WHEN :to = 'queued' AND (
             (:from = 'verifying' AND quarantine_path IS NULL AND :last_error_kind IS NOT 'conflict') OR (
@@ -31,6 +38,7 @@ UPDATE items SET
         ELSE attempt
     END,
     temp_path = CASE :to WHEN 'queued' THEN NULL WHEN 'transferring' THEN :temp_path ELSE temp_path END,
+    temp_etag = CASE WHEN :to IN ('queued', 'transferring') THEN NULL ELSE temp_etag END,
     external_job_id = CASE :to
         WHEN 'queued' THEN NULL WHEN 'transferring' THEN :external_job_id ELSE external_job_id
     END,

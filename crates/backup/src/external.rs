@@ -1,11 +1,11 @@
 use opennas_core::{Clock, ErrorKind, JitterRng, ServerConfig, TrustConfig, state::BackupState::*};
 use opennas_protocol::{Transport, parse_etag};
-use opennas_storage::{ClaimExecutor, ItemRecord, StoreError, TransitionPatch};
+use opennas_storage::{ClaimExecutor, ExternalOutcome, ItemRecord, StoreError, TransitionPatch};
 use url::Url;
 
 use crate::{
     BackupError, CancellationToken, Engine, ItemId,
-    engine::{require_recovery, required_path},
+    engine::{MAX_CONFLICTS, conflict_path, require_recovery, required_path},
     transfer::Destination,
 };
 
@@ -25,7 +25,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         job_id: &str,
     ) -> Result<TransferPlan, BackupError> {
         let recovered = self.lifecycle.lock().await;
-        require_recovery(recovered.is_some())?;
+        require_recovery(*recovered)?;
         self.ensure_lease().await?;
         self.expire_external().await?;
         let mut base = ServerConfig {
@@ -132,22 +132,42 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             tracing::debug!("Ignored a completion for an unknown or stale external job");
             return Ok(());
         };
-        let result = match status {
+        let now = self.clock.now();
+        let outcome = match status {
             200..=299 => {
-                let mut patch = TransitionPatch::new(self.clock.now());
+                let mut patch = TransitionPatch::new(now);
                 patch.etag = etag
                     .as_deref()
                     .filter(|tag| tag.len() <= 1024)
                     .and_then(parse_etag);
-                patch.final_etag = self.capture_final_etag(required_path(&item)?).await;
-                self.change(&item, Uploaded, patch).await.map(|_| ())
+                patch.final_etag = patch.etag.clone().filter(|tag| !tag.starts_with("W/"));
+                ExternalOutcome::Uploaded(patch)
             }
-            412 => self.handle_external_conflict(&item).await,
-            _ => self
-                .transfer_error(&item, ErrorKind::from_http_status(status))
-                .await
-                .map(|_| ()),
+            412 => match self.destination(&item).await {
+                Ok(Destination::Equal(entry)) => ExternalOutcome::Duplicate {
+                    at: now,
+                    etag: entry.etag,
+                },
+                Ok(Destination::Occupied | Destination::Vacant) => {
+                    let original = item
+                        .original_remote_path
+                        .as_ref()
+                        .unwrap_or(required_path(&item)?);
+                    let conflict_paths = (item.conflict_index + 1..=MAX_CONFLICTS)
+                        .map_while(|index| conflict_path(original, index).map(|path| (index, path)))
+                        .collect();
+                    ExternalOutcome::Error {
+                        patch: self.transfer_error_patch(&item, ErrorKind::Conflict, false),
+                        conflict_paths: Some(conflict_paths),
+                    }
+                }
+                Err(error) => self.external_error(&item, error.kind()),
+            },
+            _ => self.external_error(&item, ErrorKind::from_http_status(status)),
         };
+        let result = self
+            .db(move |store| store.report_external_outcome(&item, outcome))
+            .await;
         if matches!(result, Err(BackupError::Store(StoreError::Conflict { .. }))) {
             tracing::debug!("Ignored a completion after the external claim changed");
             return Ok(());
@@ -155,27 +175,11 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         result
     }
 
-    async fn handle_external_conflict(&self, item: &ItemRecord) -> Result<(), BackupError> {
-        match self.destination(item).await {
-            Ok(Destination::Equal(entry)) => {
-                self.accept_duplicate(item, entry.etag).await?;
-            }
-            Ok(Destination::Occupied | Destination::Vacant) => {
-                if self.transfer_error(item, ErrorKind::Conflict).await? == Interrupted {
-                    let interrupted = self.item(item.id).await?;
-                    if interrupted.state == Interrupted
-                        && interrupted.external_job_id == item.external_job_id
-                        && interrupted.claim_generation == item.claim_generation
-                    {
-                        self.requeue(&interrupted, true).await?;
-                    }
-                }
-            }
-            Err(error) => {
-                self.transfer_error(item, error.kind()).await?;
-            }
+    fn external_error(&self, item: &ItemRecord, kind: ErrorKind) -> ExternalOutcome {
+        ExternalOutcome::Error {
+            patch: self.transfer_error_patch(item, kind, false),
+            conflict_paths: None,
         }
-        Ok(())
     }
 
     pub(crate) async fn expire_external(&self) -> Result<usize, BackupError> {
@@ -183,16 +187,23 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         self.db(move |store| store.expire_external(now)).await
     }
 
+    pub async fn external_candidates(&self) -> Result<Vec<(String, i64)>, BackupError> {
+        self.ensure_lease().await?;
+        self.db(|store| store.external_candidates()).await
+    }
+
     pub async fn reconcile_external(
         &self,
+        candidates: &[(String, i64)],
         active_job_ids: &[String],
     ) -> Result<usize, BackupError> {
         let recovered = self.lifecycle.lock().await;
-        require_recovery(recovered.is_some())?;
+        require_recovery(*recovered)?;
         self.ensure_lease().await?;
         let now = self.clock.now();
+        let candidates = candidates.to_vec();
         let active_job_ids = active_job_ids.to_vec();
-        self.db(move |store| store.reconcile_external(now, &active_job_ids))
+        self.db(move |store| store.reconcile_external(now, &candidates, &active_job_ids))
             .await
     }
 

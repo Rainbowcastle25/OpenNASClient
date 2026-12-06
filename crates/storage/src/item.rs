@@ -10,7 +10,8 @@ pub(crate) const ITEM_COLUMNS: &str = "id, source_kind, source_id, source_size, 
     owned_remote, etag, last_error_kind, last_error_message, next_attempt_at, claimed_at,
     uploaded_at, verified_at, verified_sha256, created_at, updated_at,
     original_remote_path, conflict_index, final_etag, orphaned_corrupt_path,
-    claim_generation, final_write_pending, needs_rescan, quarantine_path, cleanup_failures";
+    claim_generation, final_write_pending, needs_rescan, quarantine_path, cleanup_failures,
+    temp_etag, rescan_due_at, rescan_failures";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Executor {
@@ -45,6 +46,20 @@ pub enum ClaimExecutor<'a> {
     },
 }
 
+/// A job-scoped outcome reported by the OS executor.
+#[derive(Debug)]
+pub enum ExternalOutcome {
+    Uploaded(TransitionPatch),
+    Duplicate {
+        at: OffsetDateTime,
+        etag: Option<String>,
+    },
+    Error {
+        patch: TransitionPatch,
+        conflict_paths: Option<Vec<(u32, RemotePath)>>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewItem {
     pub id: Uuid,
@@ -70,6 +85,7 @@ pub struct ItemRecord {
     pub executor: Option<Executor>,
     pub attempt: u32,
     pub temp_path: Option<RemotePath>,
+    pub temp_etag: Option<String>,
     pub external_job_id: Option<String>,
     pub owned_remote: bool,
     pub etag: Option<String>,
@@ -78,6 +94,8 @@ pub struct ItemRecord {
     pub claim_generation: i64,
     pub final_write_pending: bool,
     pub needs_rescan: bool,
+    pub rescan_due_at: Option<OffsetDateTime>,
+    pub rescan_failures: u32,
     pub quarantine_path: Option<RemotePath>,
     pub cleanup_failures: u32,
     pub last_error_kind: Option<ErrorKind>,
@@ -107,6 +125,7 @@ impl ItemRecord {
             executor: optional(row, "executor", Executor::parse)?,
             attempt: row.get("attempt")?,
             temp_path: optional(row, "temp_path", |s| parse_path(s).filter(is_temp_path))?,
+            temp_etag: row.get("temp_etag")?,
             external_job_id: row.get("external_job_id")?,
             owned_remote: row.get("owned_remote")?,
             etag: row.get("etag")?,
@@ -115,6 +134,8 @@ impl ItemRecord {
             claim_generation: row.get("claim_generation")?,
             final_write_pending: row.get("final_write_pending")?,
             needs_rescan: row.get("needs_rescan")?,
+            rescan_due_at: optional(row, "rescan_due_at", parse_time)?,
+            rescan_failures: row.get("rescan_failures")?,
             quarantine_path: optional(row, "quarantine_path", parse_path)?,
             cleanup_failures: row.get("cleanup_failures")?,
             last_error_kind: optional(row, "last_error_kind", parse_error_kind)?,
@@ -151,7 +172,9 @@ pub struct TransitionPatch {
     pub final_etag: Option<String>,
     pub orphaned_corrupt_path: Option<RemotePath>,
     pub refreshed_source: Option<(u64, OffsetDateTime)>,
-    pub preserve_attempt: bool,
+    pub charge_integrity_attempt: bool,
+    pub rescan_due_at: Option<OffsetDateTime>,
+    pub rescan_failures: Option<u32>,
     pub last_error_kind: Option<ErrorKind>,
     pub last_error_message: Option<SanitizedErrorMessage>,
     pub next_attempt_at: Option<OffsetDateTime>,
@@ -173,7 +196,9 @@ impl TransitionPatch {
             final_etag: None,
             orphaned_corrupt_path: None,
             refreshed_source: None,
-            preserve_attempt: false,
+            charge_integrity_attempt: false,
+            rescan_due_at: None,
+            rescan_failures: None,
             last_error_kind: None,
             last_error_message: None,
             next_attempt_at: None,
@@ -208,6 +233,23 @@ impl SanitizedErrorMessage {
 pub struct Page {
     pub limit: u32,
     pub offset: u32,
+}
+
+#[derive(Debug)]
+pub struct TempCleanup {
+    pub path: RemotePath,
+    pub etag: Option<String>,
+    pub failures: u32,
+}
+
+impl TempCleanup {
+    pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            path: required(row, "path", |s| parse_path(s).filter(is_temp_path))?,
+            etag: row.get("etag")?,
+            failures: row.get("failures")?,
+        })
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]

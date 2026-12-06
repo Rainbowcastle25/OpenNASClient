@@ -9,7 +9,9 @@ pub enum StoreError {
     Conflict { actual: Option<BackupState> },
     #[error("another backup engine holds the store lease")]
     LeaseBusy,
-    #[error("the backup engine no longer holds the store lease")]
+    #[error("the backup engine lock file could not be opened or locked ({0:?})")]
+    LeaseFile(std::io::ErrorKind),
+    #[error("the backup engine does not hold the store lock")]
     LeaseLost,
     #[error("a live item already targets that remote path")]
     RemotePathConflict,

@@ -61,6 +61,7 @@ pub enum Fault {
     ListingLimit(usize),
     LoseMoveResponse,
     BlockMoveResponse(Arc<Gate>),
+    BlockStatResponse(Arc<Gate>),
 }
 
 #[derive(Debug, Clone)]
@@ -186,23 +187,27 @@ impl FakeTransport {
         if let Object::File(bytes) = object {
             entry.len = Some(bytes.len() as u64);
             if self.strong_etags {
-                let mut hash = StreamingHasher::new();
-                hash.update(bytes);
-                entry.etag = Some(format!("\"{}\"", hash.finalize().0));
+                entry.etag = Some(content_etag(bytes));
             }
         }
         Ok(entry)
     }
 
     async fn stat_href(&self, href: &str) -> Result<Option<RemoteEntry>, TransportError> {
-        self.operation(Operation::Stat, href, None).await?;
-        self.state
+        let fault = self.operation(Operation::Stat, href, None).await?;
+        let entry = self
+            .state
             .lock()
             .unwrap()
             .objects
             .get(href)
             .map(|object| self.entry(href, object))
-            .transpose()
+            .transpose()?;
+        if let Some(Fault::BlockStatResponse(gate)) = fault {
+            gate.reached.notify_one();
+            gate.proceed.notified().await;
+        }
+        Ok(entry)
     }
 
     async fn list_href(&self, href: &str, limit: usize) -> Result<ListOutcome, TransportError> {
@@ -333,8 +338,9 @@ impl Transport for FakeTransport {
         if state.objects.contains_key(&href) {
             return Err(error(ErrorKind::Conflict, Some(412)));
         }
+        let etag = self.strong_etags.then(|| content_etag(&bytes));
         state.objects.insert(href, Object::File(bytes.into()));
-        Ok(PutOutcome { etag: None })
+        Ok(PutOutcome { etag })
     }
 
     async fn get_stream(
@@ -400,9 +406,22 @@ impl Transport for FakeTransport {
         self.operation(Operation::Delete, &href, None).await?;
         let mut state = self.state.lock().unwrap();
         assert!(!matches!(state.objects.get(&href), Some(Object::Directory)));
+        if let Some(obj) = state.objects.get(&href)
+            && object
+                .temp_etag()
+                .is_some_and(|etag| self.entry(&href, obj).unwrap().etag.as_deref() != Some(etag))
+        {
+            return Err(error(ErrorKind::Conflict, Some(412)));
+        }
         state.objects.remove(&href);
         Ok(())
     }
+}
+
+fn content_etag(bytes: &[u8]) -> String {
+    let mut hash = StreamingHasher::new();
+    hash.update(bytes);
+    format!("\"{}\"", hash.finalize().0)
 }
 
 fn error(kind: ErrorKind, status: Option<u16>) -> TransportError {

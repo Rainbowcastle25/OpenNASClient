@@ -280,7 +280,7 @@ async fn quarantine_move_requires_unchanged_source_and_preserves_the_destination
 }
 
 #[tokio::test]
-async fn f1_docker_preserves_replacement_with_or_without_a_recorded_validator() {
+async fn r2_9_f1_docker_preserves_replacement_before_the_external_callback() {
     use bytes::Bytes;
     use futures_util::stream;
     use opennas_protocol::PutCondition;
@@ -321,8 +321,17 @@ async fn f1_docker_preserves_replacement_with_or_without_a_recorded_validator() 
             !entry.etag.as_deref().unwrap().starts_with("W/"),
             record_validator
         );
+        let moved = path.with_conflict_suffix(99).unwrap();
+        assert_eq!(
+            f.transport.move_no_overwrite(&path, &moved).await.unwrap(),
+            opennas_protocol::MoveOutcome::Moved
+        );
+        put(b"independent fixture contents").await.unwrap();
+        // Simulate both forms of PUT response validator from the first object.
+        // Make the replacement's metadata strong before the delayed callback.
+        set_dav_fixture_mtime(&path, "200101010000.00");
         engine
-            .report_external_outcome("fixture-job", plan.claim_generation, 201, None)
+            .report_external_outcome("fixture-job", plan.claim_generation, 201, entry.etag)
             .await
             .unwrap();
         assert_eq!(
@@ -334,12 +343,6 @@ async fn f1_docker_preserves_replacement_with_or_without_a_recorded_validator() 
                 .is_some(),
             record_validator
         );
-        let moved = path.with_conflict_suffix(99).unwrap();
-        assert_eq!(
-            f.transport.move_no_overwrite(&path, &moved).await.unwrap(),
-            opennas_protocol::MoveOutcome::Moved
-        );
-        put(b"independent fixture contents").await.unwrap();
         engine
             .run_until_idle(CancellationToken::new())
             .await

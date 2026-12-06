@@ -64,6 +64,8 @@ pub enum BackupError {
     Local(io::ErrorKind),
     #[error("a blocking backup operation stopped unexpectedly")]
     BlockingTask,
+    #[error("another backup engine holds the store lock")]
+    EngineBusy,
     #[error("backup recovery must run before starting work")]
     RecoveryRequired,
     #[error("the backup item is unavailable in the required state")]
@@ -92,7 +94,7 @@ impl BackupError {
             Self::Local(io::ErrorKind::NotFound) | Self::ItemUnavailable => ErrorKind::NotFound,
             Self::SourceChanged => ErrorKind::SourceChanged,
             Self::Integrity => ErrorKind::Integrity,
-            Self::ConflictLimit => ErrorKind::Conflict,
+            Self::ConflictLimit | Self::EngineBusy => ErrorKind::Conflict,
             Self::Cancelled => ErrorKind::Cancelled,
             _ => ErrorKind::Permanent,
         }
