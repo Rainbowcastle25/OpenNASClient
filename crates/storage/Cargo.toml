@@ -9,6 +9,11 @@ repository.workspace = true
 
 [dependencies]
 opennas-core = { path = "../core" }
+rusqlite.workspace = true
+thiserror.workspace = true
+time = { workspace = true, features = ["formatting", "macros", "parsing"] }
+tracing.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

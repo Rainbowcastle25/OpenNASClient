@@ -1,0 +1,828 @@
+#![allow(clippy::unwrap_used)]
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Barrier,
+    thread,
+};
+
+use time::macros::datetime;
+
+use super::*;
+
+const NOW: OffsetDateTime = datetime!(2026-12-06 12:00 UTC);
+const HASH: ContentHash = ContentHash::from_bytes([1; 32]);
+const OTHER_HASH: ContentHash = ContentHash::from_bytes([2; 32]);
+
+struct TestDb(PathBuf);
+
+impl TestDb {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("opennas-storage-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.join("state.sqlite")
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open(path: impl AsRef<Path>) -> Store {
+    Store::open(path).unwrap()
+}
+
+fn new_item(n: u128, created_at: OffsetDateTime) -> NewItem {
+    NewItem {
+        id: Uuid::from_u128(n),
+        source_kind: "file".into(),
+        source_id: format!("file-{n}"),
+        source_size: 1234,
+        source_mtime: datetime!(1968-09-14 14:27:30.123456789 -04:00),
+        created_at,
+    }
+}
+
+fn discovered(store: &Store, n: u128, created_at: OffsetDateTime) -> ItemRecord {
+    store.insert_discovered(new_item(n, created_at)).unwrap()
+}
+
+fn path(name: &str) -> RemotePath {
+    RemotePath::parse(name).unwrap()
+}
+
+fn temp_path(id: Uuid) -> RemotePath {
+    path(&format!(".opennas/tmp/{id}.part"))
+}
+
+fn patch_for(item: &ItemRecord, to: BackupState, at: OffsetDateTime) -> TransitionPatch {
+    let mut patch = TransitionPatch::new(at);
+    match to {
+        Queued => {
+            patch.local_sha256 = Some(HASH);
+            patch.remote_path = Some(path(&format!("device/{}", item.source_id)));
+        }
+        Transferring => {
+            patch.executor = Some(Executor::Engine);
+            patch.temp_path = Some(temp_path(item.id));
+        }
+        Interrupted => {
+            patch.last_error_kind = Some(ErrorKind::Transient);
+            patch.next_attempt_at = Some(at);
+        }
+        Failed => {
+            patch.last_error_kind = Some(ErrorKind::Permanent);
+            patch.last_error_message =
+                Some(SanitizedErrorMessage::from_safe_text("Source unavailable"));
+        }
+        Verified => patch.verified_sha256 = Some(HASH),
+        _ => {}
+    }
+    patch
+}
+
+fn step(store: &mut Store, item: ItemRecord, to: BackupState, at: OffsetDateTime) -> ItemRecord {
+    let patch = patch_for(&item, to, at);
+    store.transition(item.id, item.state, to, patch).unwrap()
+}
+
+fn seed(store: &mut Store, n: u128, to: BackupState) -> ItemRecord {
+    let mut item = discovered(store, n, NOW);
+    let steps: &[BackupState] = match to {
+        Discovered => &[],
+        Queued => &[Queued],
+        Transferring => &[Queued, Transferring],
+        Interrupted => &[Queued, Transferring, Interrupted],
+        Uploaded => &[Queued, Transferring, Uploaded],
+        Verifying => &[Queued, Transferring, Uploaded, Verifying],
+        Verified => &[Queued, Transferring, Uploaded, Verifying, Verified],
+        Failed => &[Failed],
+        Cancelled => &[Cancelled],
+    };
+    for &step_to in steps {
+        item = step(store, item, step_to, NOW);
+    }
+    item
+}
+
+fn event_count(store: &Store, id: Uuid) -> i64 {
+    store
+        .conn
+        .query_row(
+            "SELECT count(*) FROM item_events WHERE item_id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn all_twenty_valid_transitions_update_the_item_and_append_one_event() {
+    let valid = [
+        (Discovered, Queued),
+        (Discovered, Failed),
+        (Discovered, Cancelled),
+        (Queued, Transferring),
+        (Queued, Verifying),
+        (Queued, Cancelled),
+        (Transferring, Uploaded),
+        (Transferring, Interrupted),
+        (Transferring, Failed),
+        (Transferring, Cancelled),
+        (Interrupted, Queued),
+        (Interrupted, Failed),
+        (Interrupted, Cancelled),
+        (Uploaded, Verifying),
+        (Verifying, Verified),
+        (Verifying, Uploaded),
+        (Verifying, Queued),
+        (Verifying, Failed),
+        (Failed, Queued),
+        (Cancelled, Queued),
+    ];
+    let mut store = Store::open_in_memory().unwrap();
+    let at = NOW + Duration::nanoseconds(1);
+    for (i, (from, to)) in valid.into_iter().enumerate() {
+        let original = seed(&mut store, i as u128, from);
+        let count = event_count(&store, original.id);
+        let result = step(&mut store, original, to, at);
+        assert_eq!(result.state, to, "{from:?} -> {to:?}");
+        assert_eq!(result.updated_at, at);
+        assert_eq!(store.get(result.id).unwrap(), Some(result.clone()));
+        assert_eq!(event_count(&store, result.id), count + 1);
+        let event: (String, String, String, Option<String>) = store
+            .conn
+            .query_row(
+                "SELECT from_state, to_state, at, error_kind
+             FROM item_events WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
+                [result.id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(event.0, from.as_str());
+        assert_eq!(event.1, to.as_str());
+        assert_eq!(event.2, timestamp(at).unwrap());
+        assert_eq!(
+            event.3.as_deref(),
+            result
+                .last_error_kind
+                .map(error_kind_name)
+                .transpose()
+                .unwrap(),
+        );
+    }
+}
+
+#[test]
+fn all_sixty_one_invalid_transitions_return_before_acquiring_a_writer_lock() {
+    let db = TestDb::new();
+    let mut blocker = open(db.path());
+    let mut store = open(db.path());
+    store.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let _lock = blocker
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let mut invalid = 0;
+    for from in BackupState::ALL {
+        for to in BackupState::ALL {
+            if !from.can_transition_to(to) {
+                invalid += 1;
+                assert!(matches!(
+                    store.transition(Uuid::nil(), from, to, TransitionPatch::new(NOW)),
+                    Err(StoreError::InvalidTransition { from: f, to: t }) if f == from && t == to
+                ));
+            }
+        }
+    }
+    assert_eq!(invalid, 61);
+    assert!(matches!(
+        store.transition(Uuid::nil(), Discovered, Queued, TransitionPatch::new(NOW)),
+        Err(StoreError::Database(rusqlite::ErrorCode::DatabaseBusy))
+    ));
+}
+
+#[test]
+fn stale_or_missing_item_reports_actual_state_without_an_event() {
+    let mut store = Store::open_in_memory().unwrap();
+    let item = seed(&mut store, 1, Queued);
+    assert!(matches!(
+        store.transition(item.id, Discovered, Queued, TransitionPatch::new(NOW)),
+        Err(StoreError::Conflict {
+            actual: Some(Queued)
+        })
+    ));
+    assert!(matches!(
+        store.transition(Uuid::nil(), Discovered, Queued, TransitionPatch::new(NOW)),
+        Err(StoreError::Conflict { actual: None })
+    ));
+    assert_eq!(event_count(&store, item.id), 1);
+    assert_eq!(store.get(item.id).unwrap(), Some(item));
+}
+
+#[test]
+fn required_state_facts_are_enforced_and_failed_updates_leave_no_event() {
+    let mut store = Store::open_in_memory().unwrap();
+    let item = seed(&mut store, 1, Discovered);
+    let mut patch = TransitionPatch::new(NOW);
+    assert!(matches!(
+        store.transition(item.id, Discovered, Queued, patch.clone()),
+        Err(StoreError::MissingFact("local_sha256"))
+    ));
+    patch.local_sha256 = Some(HASH);
+    assert!(matches!(
+        store.transition(item.id, Discovered, Queued, patch),
+        Err(StoreError::MissingFact("remote_path"))
+    ));
+    assert_eq!(event_count(&store, item.id), 0);
+
+    let queued = step(&mut store, item, Queued, NOW);
+    assert!(matches!(
+        store.transition(queued.id, Queued, Transferring, TransitionPatch::new(NOW)),
+        Err(StoreError::MissingFact("executor"))
+    ));
+    for (executor, missing) in [
+        (Executor::Engine, "temp_path"),
+        (Executor::External, "external_job_id"),
+    ] {
+        let mut patch = TransitionPatch::new(NOW);
+        patch.executor = Some(executor);
+        assert!(matches!(
+            store.transition(queued.id, Queued, Transferring, patch),
+            Err(StoreError::MissingFact(fact)) if fact == missing
+        ));
+    }
+
+    let transferring = step(&mut store, queued, Transferring, NOW);
+    let mut patch = TransitionPatch::new(NOW);
+    assert!(matches!(
+        store.transition(transferring.id, Transferring, Interrupted, patch.clone()),
+        Err(StoreError::MissingFact("last_error_kind"))
+    ));
+    patch.last_error_kind = Some(ErrorKind::Transient);
+    assert!(matches!(
+        store.transition(transferring.id, Transferring, Interrupted, patch.clone()),
+        Err(StoreError::MissingFact("next_attempt_at"))
+    ));
+    assert!(matches!(
+        store.transition(transferring.id, Transferring, Failed, patch),
+        Err(StoreError::MissingFact("last_error_message"))
+    ));
+    assert_eq!(event_count(&store, transferring.id), 2);
+    assert_eq!(store.get(transferring.id).unwrap(), Some(transferring));
+}
+
+#[test]
+fn verified_requires_matching_hashes_in_sql_and_cannot_be_rewritten() {
+    let mut store = Store::open_in_memory().unwrap();
+    let item = seed(&mut store, 1, Verifying);
+    let mut patch = TransitionPatch::new(NOW);
+    assert!(matches!(
+        store.transition(item.id, Verifying, Verified, patch.clone()),
+        Err(StoreError::MissingFact("verified_sha256"))
+    ));
+    patch.verified_sha256 = Some(OTHER_HASH);
+    assert!(matches!(
+        store.transition(item.id, Verifying, Verified, patch),
+        Err(StoreError::HashMismatch)
+    ));
+    assert_eq!(event_count(&store, item.id), 4);
+    let raw = store.conn.execute(
+        "UPDATE items SET state = 'verified', verified_at = ?1, verified_sha256 = ?2 WHERE id = ?3",
+        params![
+            timestamp(NOW).unwrap(),
+            OTHER_HASH.to_string(),
+            item.id.to_string()
+        ],
+    );
+    assert!(matches!(
+        raw.map_err(StoreError::from),
+        Err(StoreError::HashMismatch)
+    ));
+    assert_eq!(store.get(item.id).unwrap(), Some(item.clone()));
+    let item = step(&mut store, item, Verified, NOW);
+    assert!(item.state.is_backed_up());
+    assert_eq!(item.verified_sha256, item.local_sha256);
+    assert_eq!(item.verified_at, Some(NOW));
+    assert!(matches!(
+        store.transition(item.id, Verified, Queued, TransitionPatch::new(NOW)),
+        Err(StoreError::InvalidTransition { .. })
+    ));
+}
+
+#[test]
+fn only_acknowledged_writes_confer_ownership_and_replanning_clears_it() {
+    let mut store = Store::open_in_memory().unwrap();
+    let engine = seed(&mut store, 1, Verifying);
+    assert!(engine.owned_remote);
+    let engine = step(&mut store, engine, Queued, NOW);
+    assert!(!engine.owned_remote);
+    assert_eq!(engine.attempt, 1);
+    assert_eq!(engine.temp_path, None);
+    assert_eq!(engine.uploaded_at, None);
+
+    let queued = seed(&mut store, 2, Queued);
+    let candidate = step(&mut store, queued, Verifying, NOW);
+    assert!(!candidate.owned_remote);
+    let verify_retry = step(&mut store, candidate, Uploaded, NOW + Duration::seconds(1));
+    assert!(!verify_retry.owned_remote);
+    assert_eq!(verify_retry.uploaded_at, Some(NOW));
+}
+
+#[test]
+fn claim_is_atomic_across_connections_and_claims_each_ready_item_once() {
+    for count in [1, 12] {
+        let db = TestDb::new();
+        let mut seed_store = open(db.path());
+        for n in 1..=count {
+            seed(&mut seed_store, n, Queued);
+        }
+        let one = open(db.path());
+        let two = open(db.path());
+        let barrier = Barrier::new(2);
+        let (one, two) = thread::scope(|scope| {
+            let race = |mut store: Store| {
+                barrier.wait();
+                store.claim_next(ClaimExecutor::Engine, NOW, 7).unwrap()
+            };
+            let one = scope.spawn(move || race(one));
+            let two = scope.spawn(move || race(two));
+            (one.join().unwrap(), two.join().unwrap())
+        });
+
+        if count == 1 {
+            assert_eq!(one.is_empty(), !two.is_empty());
+        }
+        let mut ids = one
+            .iter()
+            .chain(&two)
+            .map(|item| item.id)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=count).map(Uuid::from_u128).collect::<Vec<_>>());
+        for item in one.iter().chain(&two) {
+            assert_eq!(item.state, Transferring);
+            assert_eq!(item.executor, Some(Executor::Engine));
+            assert_eq!(item.claimed_at, Some(NOW));
+            assert!(is_temp_path(item.temp_path.as_ref().unwrap()));
+            assert_eq!(event_count(&seed_store, item.id), 2);
+        }
+    }
+}
+
+#[test]
+fn claims_obey_due_time_age_order_limit_and_queue_pause() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut items = Vec::new();
+    for (n, (created, due)) in [
+        (NOW, None),
+        (
+            NOW - Duration::nanoseconds(2),
+            Some(NOW + Duration::nanoseconds(1)),
+        ),
+        (NOW - Duration::nanoseconds(1), Some(NOW)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let item = discovered(&store, n as u128, created);
+        let mut patch = patch_for(&item, Queued, created);
+        patch.next_attempt_at = due;
+        items.push(
+            store
+                .transition(item.id, Discovered, Queued, patch)
+                .unwrap(),
+        );
+    }
+    store
+        .set_paused_reason(Some(ErrorKind::AuthRequired))
+        .unwrap();
+    assert_eq!(
+        store.paused_reason().unwrap(),
+        Some(ErrorKind::AuthRequired)
+    );
+    assert!(
+        store
+            .claim_next(ClaimExecutor::Engine, NOW, 3)
+            .unwrap()
+            .is_empty()
+    );
+    store.set_paused_reason(None).unwrap();
+    assert_eq!(store.paused_reason().unwrap(), None);
+    let first = store.claim_next(ClaimExecutor::Engine, NOW, 1).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].id, items[2].id);
+    let second = store.claim_next(ClaimExecutor::Engine, NOW, 3).unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].id, items[0].id);
+    let third = store
+        .claim_next(ClaimExecutor::Engine, NOW + Duration::nanoseconds(1), 3)
+        .unwrap();
+    assert_eq!(third.len(), 1);
+    assert_eq!(third[0].id, items[1].id);
+}
+
+#[test]
+fn reclaims_use_fresh_temp_paths_and_only_retryable_attempts_increment_the_counter() {
+    for (kind, attempts) in [
+        (ErrorKind::Transient, 1),
+        (ErrorKind::AuthRequired, 0),
+        (ErrorKind::StorageFull, 0),
+        (ErrorKind::Conflict, 0),
+    ] {
+        let mut store = Store::open_in_memory().unwrap();
+        let queued = seed(&mut store, 1, Queued);
+        store.new_transfer_id = || Uuid::from_u128(100);
+        let mut first = store.claim_next(ClaimExecutor::Engine, NOW, 1).unwrap();
+        assert_eq!(
+            first.pop().unwrap().temp_path,
+            Some(temp_path(Uuid::from_u128(100)))
+        );
+
+        let mut patch = TransitionPatch::new(NOW);
+        patch.last_error_kind = Some(kind);
+        patch.next_attempt_at = Some(NOW);
+        let interrupted = store
+            .transition(queued.id, Transferring, Interrupted, patch)
+            .unwrap();
+        let queued = step(&mut store, interrupted, Queued, NOW);
+        assert_eq!(queued.attempt, attempts);
+
+        store.new_transfer_id = || Uuid::from_u128(101);
+        let mut second = store.claim_next(ClaimExecutor::Engine, NOW, 1).unwrap();
+        assert_eq!(
+            second.pop().unwrap().temp_path,
+            Some(temp_path(Uuid::from_u128(101)))
+        );
+    }
+}
+
+#[test]
+fn external_claim_binds_the_os_job_to_its_planned_item() {
+    let mut store = Store::open_in_memory().unwrap();
+    let first = seed(&mut store, 1, Queued);
+    let second = seed(&mut store, 2, Queued);
+    let claim = ClaimExecutor::External {
+        item_id: second.id,
+        job_id: "job-2",
+    };
+    let result = store.claim_next(claim, NOW, 1).unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].id, second.id);
+    assert_eq!(result[0].external_job_id.as_deref(), Some("job-2"));
+    assert_eq!(result[0].executor, Some(Executor::External));
+    assert_eq!(result[0].temp_path, None);
+    assert_eq!(store.get(first.id).unwrap(), Some(first));
+    assert_eq!(store.pending_external().unwrap(), result);
+    assert!(store.claim_next(claim, NOW, 1).unwrap().is_empty());
+}
+
+#[test]
+fn crash_recovery_handles_all_states_and_respects_external_timeout_boundary() {
+    let mut store = Store::open_in_memory().unwrap();
+    let items = BackupState::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(i, state)| seed(&mut store, i as u128, state))
+        .collect::<Vec<_>>();
+    let engine = items
+        .iter()
+        .find(|item| item.state == Transferring)
+        .unwrap();
+    let remote_candidate = seed(&mut store, 12, Queued);
+    let remote_candidate = step(&mut store, remote_candidate, Verifying, NOW);
+    let mut externals = Vec::new();
+    for (n, claimed_at) in [
+        (30, NOW - EXTERNAL_TIMEOUT - Duration::nanoseconds(1)),
+        (31, NOW - EXTERNAL_TIMEOUT),
+        (32, NOW),
+    ] {
+        let item = seed(&mut store, n, Queued);
+        let mut patch = TransitionPatch::new(claimed_at);
+        patch.executor = Some(Executor::External);
+        patch.external_job_id = Some(format!("job-{n}"));
+        externals.push(
+            store
+                .transition(item.id, Queued, Transferring, patch)
+                .unwrap(),
+        );
+    }
+
+    let report = store.recover_after_crash(NOW).unwrap();
+    assert_eq!(report.temp_paths, vec![engine.temp_path.clone().unwrap()]);
+    assert_eq!(report.external_interrupted, 1);
+    assert_eq!(report.verification_reset, 2);
+    for item in items {
+        let recovered = store.get(item.id).unwrap().unwrap();
+        match item.state {
+            Transferring => {
+                assert_eq!(recovered.state, Interrupted);
+                assert_eq!(recovered.last_error_kind, Some(ErrorKind::CrashRecovery));
+                assert_eq!(recovered.next_attempt_at, Some(NOW));
+                assert_eq!(recovered.temp_path, item.temp_path);
+                assert_eq!(event_count(&store, item.id), 3);
+            }
+            Verifying => {
+                assert_eq!(recovered.state, Uploaded);
+                assert_eq!(recovered.uploaded_at, item.uploaded_at);
+                assert!(recovered.owned_remote);
+                assert_eq!(event_count(&store, item.id), 5);
+            }
+            _ => assert_eq!(recovered, item),
+        }
+    }
+    let candidate = store.get(remote_candidate.id).unwrap().unwrap();
+    assert_eq!(candidate.state, Uploaded);
+    assert!(!candidate.owned_remote);
+    let expired = store.get(externals[0].id).unwrap().unwrap();
+    assert_eq!(expired.state, Interrupted);
+    assert_eq!(expired.last_error_kind, Some(ErrorKind::CrashRecovery));
+    assert_eq!(expired.next_attempt_at, Some(NOW));
+    assert_eq!(store.pending_external().unwrap(), externals[1..]);
+    assert_eq!(
+        store.recover_after_crash(NOW).unwrap(),
+        RecoveryReport::default()
+    );
+}
+
+#[test]
+fn audit_failure_rolls_back_every_recovery_update_and_event() {
+    let mut store = Store::open_in_memory().unwrap();
+    let engine = seed(&mut store, 1, Transferring);
+    let verifying = seed(&mut store, 2, Verifying);
+    store
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON item_events WHEN NEW.to_state = 'uploaded'
+         BEGIN SELECT RAISE(ABORT, 'injected event failure'); END;",
+        )
+        .unwrap();
+    assert!(store.recover_after_crash(NOW).is_err());
+    assert_eq!(event_count(&store, engine.id), 2);
+    assert_eq!(event_count(&store, verifying.id), 4);
+    assert_eq!(store.get(engine.id).unwrap(), Some(engine));
+    assert_eq!(store.get(verifying.id).unwrap(), Some(verifying));
+}
+
+#[test]
+fn invalid_temp_paths_cannot_be_persisted_or_returned_for_cleanup() {
+    let mut store = Store::open_in_memory().unwrap();
+    let queued = seed(&mut store, 1, Queued);
+    let mut patch = patch_for(&queued, Transferring, NOW);
+    patch.temp_path = Some(path(".opennas/tmp/foreign.part"));
+    assert!(matches!(
+        store.transition(queued.id, Queued, Transferring, patch),
+        Err(StoreError::InvalidInput(_))
+    ));
+    let transferring = step(&mut store, queued, Transferring, NOW);
+    store
+        .conn
+        .execute(
+            "UPDATE items SET temp_path = 'device/foreign.jpg' WHERE id = ?1",
+            [transferring.id.to_string()],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.recover_after_crash(NOW),
+        Err(StoreError::Corrupt)
+    ));
+    assert_eq!(event_count(&store, transferring.id), 2);
+}
+
+#[test]
+fn live_paths_are_unique_and_terminal_failures_release_the_reservation() {
+    for released in [Failed, Cancelled] {
+        let mut store = Store::open_in_memory().unwrap();
+        let first = seed(&mut store, 1, Transferring);
+        let second = seed(&mut store, 2, Discovered);
+        let mut patch = patch_for(&second, Queued, NOW);
+        patch.remote_path = first.remote_path.clone();
+        assert!(matches!(
+            store.transition(second.id, Discovered, Queued, patch.clone()),
+            Err(StoreError::RemotePathConflict)
+        ));
+        assert_eq!(event_count(&store, second.id), 0);
+        let first = step(&mut store, first, released, NOW);
+        let second = store
+            .transition(second.id, Discovered, Queued, patch)
+            .unwrap();
+        assert_eq!(second.remote_path, first.remote_path);
+        assert!(matches!(
+            store.transition(first.id, released, Queued, TransitionPatch::new(NOW)),
+            Err(StoreError::RemotePathConflict)
+        ));
+    }
+}
+
+#[test]
+fn source_content_is_deduped_and_state_queries_are_paginated() {
+    let mut store = Store::open_in_memory().unwrap();
+    let input = new_item(1, NOW);
+    let item = store.insert_discovered(input.clone()).unwrap();
+    assert_eq!(item.source_size, input.source_size);
+    assert_eq!(item.source_mtime, input.source_mtime);
+    let first = step(&mut store, item, Queued, NOW);
+    let second = store
+        .insert_discovered(NewItem {
+            id: Uuid::from_u128(2),
+            ..input
+        })
+        .unwrap();
+    let mut patch = TransitionPatch::new(NOW);
+    patch.local_sha256 = Some(HASH);
+    patch.remote_path = Some(path("device/new-version.jpg"));
+    assert!(matches!(
+        store.transition(second.id, Discovered, Queued, patch.clone()),
+        Err(StoreError::DuplicateItem)
+    ));
+    patch.local_sha256 = Some(OTHER_HASH);
+    let second = store
+        .transition(second.id, Discovered, Queued, patch)
+        .unwrap();
+    assert_eq!(
+        store
+            .find_by_source("file", &first.source_id, HASH)
+            .unwrap(),
+        Some(first.clone())
+    );
+    assert_eq!(
+        store
+            .find_by_source("file", &first.source_id, OTHER_HASH)
+            .unwrap(),
+        Some(second.clone())
+    );
+    assert_eq!(store.counts_by_state().unwrap()[&Queued], 2);
+    assert_eq!(store.counts_by_state().unwrap()[&Verified], 0);
+    assert_eq!(
+        store
+            .list_by_state(
+                Queued,
+                Page {
+                    limit: 1,
+                    offset: 0
+                }
+            )
+            .unwrap(),
+        vec![first]
+    );
+    assert_eq!(
+        store
+            .list_by_state(
+                Queued,
+                Page {
+                    limit: 1,
+                    offset: 1
+                }
+            )
+            .unwrap(),
+        vec![second]
+    );
+}
+
+#[test]
+fn failed_error_messages_are_sanitized_and_capped_at_512_unicode_characters() {
+    let mut store = Store::open_in_memory().unwrap();
+    let item = seed(&mut store, 1, Discovered);
+    let mut patch = patch_for(&item, Failed, NOW);
+    let message = "é\n\0".repeat(600);
+    patch.last_error_message = Some(SanitizedErrorMessage::from_safe_text(&message));
+    let failed = store
+        .transition(item.id, Discovered, Failed, patch)
+        .unwrap();
+    assert_eq!(failed.last_error_message.unwrap().as_str(), "é".repeat(512));
+    let stored: String = store
+        .conn
+        .query_row(
+            "SELECT last_error_message FROM items WHERE id = ?1",
+            [item.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, "é".repeat(512));
+}
+
+#[test]
+fn migrations_are_idempotent_and_file_pragmas_apply_on_each_open() {
+    let db = TestDb::new();
+    let mut store = open(db.path());
+    let item = seed(&mut store, 1, Uploaded);
+    for _ in 0..2 {
+        drop(store);
+        store = open(db.path());
+        assert_eq!(store.get(item.id).unwrap(), Some(item.clone()));
+        assert_eq!(event_count(&store, item.id), 3);
+        let conn = &store.conn;
+        assert_eq!(
+            conn.query_row("SELECT version FROM schema_version", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
+                .unwrap(),
+            "wal"
+        );
+        for (pragma, value) in [
+            ("synchronous", 2),
+            ("foreign_keys", 1),
+            ("busy_timeout", 5_000),
+        ] {
+            assert_eq!(
+                conn.pragma_query_value(None, pragma, |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                value
+            );
+        }
+    }
+}
+
+#[test]
+fn newer_schema_fails_closed_without_migrating_it() {
+    let db = TestDb::new();
+    let raw = Connection::open(db.path()).unwrap();
+    raw.execute_batch(
+        "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+                       INSERT INTO schema_version VALUES (2);",
+    )
+    .unwrap();
+    assert!(matches!(
+        Store::open(db.path()),
+        Err(StoreError::NewerSchema {
+            found: 2,
+            supported: 1
+        })
+    ));
+    assert_eq!(
+        raw.query_row("SELECT version FROM schema_version", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        raw.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name = 'items'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        raw.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
+            .unwrap(),
+        "delete"
+    );
+}
+
+#[test]
+fn corrupt_db_and_incomplete_schema_fail_closed() {
+    let db = TestDb::new();
+    let store = open(db.path());
+    let item = discovered(&store, 1, NOW);
+    store
+        .conn
+        .execute_batch("PRAGMA ignore_check_constraints = ON;")
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE items SET source_size = -1 WHERE id = ?1",
+            [item.id.to_string()],
+        )
+        .unwrap();
+    drop(store);
+    assert!(matches!(Store::open(db.path()), Err(StoreError::Corrupt)));
+
+    let db = TestDb::new();
+    let store = open(db.path());
+    store
+        .conn
+        .execute_batch("DROP INDEX items_live_remote_path")
+        .unwrap();
+    drop(store);
+    assert!(matches!(
+        Store::open(db.path()),
+        Err(StoreError::InvalidSchema)
+    ));
+}
+
+#[test]
+fn existing_item_events_are_append_only() {
+    let mut store = Store::open_in_memory().unwrap();
+    let item = seed(&mut store, 1, Queued);
+    for sql in [
+        "UPDATE item_events SET to_state = 'verified'",
+        "DELETE FROM item_events",
+        "INSERT OR REPLACE INTO item_events SELECT * FROM item_events",
+    ] {
+        assert!(store.conn.execute(sql, []).is_err());
+    }
+    assert_eq!(event_count(&store, item.id), 1);
+}
