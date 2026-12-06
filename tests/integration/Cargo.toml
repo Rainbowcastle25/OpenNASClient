@@ -7,18 +7,28 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
-[dev-dependencies]
+[dependencies]
 bytes.workspace = true
 futures-util.workspace = true
 opennas-backup = { path = "../../crates/backup" }
-opennas-core = { path = "../../crates/core" }
+opennas-core = { path = "../../crates/core", features = ["test-util"] }
 opennas-protocol = { path = "../../crates/protocol" }
 opennas-storage = { path = "../../crates/storage" }
+percent-encoding.workspace = true
+quick-xml = { workspace = true, features = ["serialize"] }
 reqwest.workspace = true
-rustls.workspace = true
+serde = { workspace = true, features = ["derive"] }
 tempfile = "3"
-tokio = { workspace = true, features = ["sync"] }
+time.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "process", "sync", "time"] }
 uuid.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rustls.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [lints]
 workspace = true
