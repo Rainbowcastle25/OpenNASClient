@@ -25,7 +25,7 @@ Validate `ServerConfig` before passing its `base_url` to `RemotePath::to_url`. P
 
 ## WebDAV fixture
 
-`scripts/webdav-test-env.sh test` starts Apache httpd over HTTPS on `127.0.0.1:8443`, waits for a verified TLS connection to return the Basic auth challenge, and runs the smoke tests. It leaves the service up for inspection. Run `scripts/webdav-test-env.sh down` when finished.
+`scripts/webdav-test-env.sh test` starts Apache httpd over HTTPS on `127.0.0.1:8443`, waits for a verified TLS connection to return the Basic auth challenge, and runs the transport, backup and Gate B tests. It leaves the service up for inspection. Run `scripts/webdav-test-env.sh down` when finished. [Gate B test map](gate-b.md)
 
 The fixture reads its development CA and server certificates from `target/webdav-test/tls/`. The script generates these files locally when they are missing or expired. The server certificate covers both `localhost` and `127.0.0.1`. The smoke tests use the generated CA directly. Keep it out of the system trust store.
 

@@ -163,3 +163,25 @@ Schema v4 preserves diagnostic engine and item claim generations, removes the he
 ## 2026-12-06: P1-6 verification (Opus)
 - Re-ran on 8879532: clippy `-D warnings` clean; unit tests 50 backup + 29 core + 10 protocol + 26 storage + 1 doctest passed; integration 6 backup + 8 smoke + 5 transport passed; 0 ignored. The engine lock uses `File::try_lock` (storage/src/lease.rs).
 - Review round 3 is deferred to the Gate B sign-off review, which covers the engine and the Gate B suite together. P2-1 delegated.
+
+## 2026-12-06 P2-1 Gate B integration suite (Sol)
+
+The suite covers every Gate B item with independent raw GET and recursive remote snapshots, persistent SQLite assertions, real tmpfs exhaustion and pipe-signalled child-process crashes. See the [Gate B test map](docs/development/gate-b.md).
+
+| Command | Result |
+| --- | --- |
+| `mise x rust@1.100.0 -- cargo fmt --all --check` | Passed. |
+| `mise x rust@1.100.0 -- cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed without warnings. |
+| `mise x rust@1.100.0 -- cargo test --locked` | 115 unit tests and 1 compile-fail doctest passed. 0 failed, 0 ignored. |
+| `mise x rust@1.100.0 -- cargo deny check` | Advisories, bans, licenses and sources passed. Warnings for duplicate base64, getrandom, io-lifetimes, syn and windows-sys versions and the unused BSD-2-Clause allowance. |
+| `scripts/webdav-test-env.sh test`, run 1 | 42 passed, 0 failed, 0 ignored, 0 filtered out. Wall time 75.157 s. |
+| `scripts/webdav-test-env.sh test`, run 2 | 42 passed, 0 failed, 0 ignored, 0 filtered out. Wall time 68.212 s. |
+| `scripts/webdav-test-env.sh down` | Passed. The fixture container and network were removed. |
+
+Each integration run included 23 new tests and the 19 existing tests. Wall times include fixture startup.
+
+The source traversal regression initially failed with `assertion left == right failed: left: Permanent, right: InvalidInput`. The engine already refused the path. The fix maps local invalid-input errors to `InvalidInput`.
+
+Apache returned a weak ETag immediately after a fresh MOVE, causing both initial corruption tests to report `Elapsed(())` while waiting for quarantine. The tests now backdate their fixture temp objects before MOVE so Apache emits the strong ETag required by the contract. The initial MOVE recovery assertions expected zero attempts and reported `left: 1, right: 0`. Both now assert the documented one-attempt charge on Interrupted → Queued and independently assert zero re-uploads and exactly one remote copy.
+
+The concurrent test stages both real uploads before controlling delivery order of the two final MOVE requests. The child recovery tests use actual SIGKILL at all three requested points on Linux. Gate B sign-off remains with Opus. Hosted CI remains unverified.
