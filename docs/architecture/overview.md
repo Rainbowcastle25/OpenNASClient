@@ -78,7 +78,7 @@ Filenames are preserved where possible. When a name collides with an existing re
 ## Concurrency model
 
 - SQLite is accessed through `rusqlite` on a dedicated blocking thread/connection pool (WAL mode, `synchronous=FULL` for state tables). Every state change is a single transaction that checks the expected prior state (compare-and-set), so two workers can never both claim a record.
-- Network I/O runs on Tokio. Transfer concurrency is bounded (default 2, max 8) with a semaphore.
+- Network I/O runs on Tokio. The scheduler claims and drains bounded batches (default 2, max 8).
 - Cancellation uses `tokio_util::sync::CancellationToken`. A cancelled transfer becomes `Interrupted` (retryable) or `Cancelled` (user intent). It is never left in `Transferring`.
 
 ## What lives in native layers

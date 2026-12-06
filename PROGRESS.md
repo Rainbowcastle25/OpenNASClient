@@ -75,3 +75,24 @@ The two seeded path properties each ran 512 cases. Adversarial unit cases cover 
 - Reviewed the pinned-leaf verifier (constant-time fingerprint check, validity dates, TLS 1.2/1.3 handshake signatures verified via ring provider algorithms), redirects disabled, multistatus body cap, exact-href preservation, `OwnedRemoteObject` restriction.
 - Merged p1-3-protocol (resolved Cargo.toml conflict, regenerated lockfile). Verification on the merged tree: fmt ok; clippy `-D warnings` clean; unit tests 28 core + 9 protocol + 20 storage + 1 doctest passed; `cargo deny check`: advisories/bans/licenses/sources ok; `scripts/webdav-test-env.sh test`: 8 smoke + 5 transport passed, 0 ignored (507 storage-full confirmed).
 - **Phase 1 foundations complete.** P1-4 (backup engine) delegated.
+
+## 2026-12-06: P1-4 backup engine implementation (Sol)
+
+Local verification used Rust 1.100.0 through mise, cargo-deny 0.22.3, and the loopback Apache 2.4.71 Docker fixture.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` and `git diff --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed without warnings, including a second run with `--all-features`. |
+| `cargo test --locked` | 86 unit tests passed (26 backup, 29 core, 9 protocol, 22 storage) and 1 compile-fail doctest passed. 0 failed, 0 ignored. |
+| `cargo deny check` and `cargo deny --all-features check` | Advisories, bans, licenses and sources passed. Warnings covered duplicate `base64`, `getrandom`, `io-lifetimes`, `syn`, and `windows-sys` versions and the unused `BSD-2-Clause` allowance. |
+| `scripts/webdav-test-env.sh test` | 18 passed (5 backup, 8 smoke, 5 protocol), 0 failed, 0 ignored. The backup suite verified byte equality after restoring 5 MiB, distinct destinations, identical-file deduplication, bad-credential pause, and the quarantine source precondition. |
+| `scripts/webdav-test-env.sh down` | Passed. Removed the test container and network. |
+
+The expanded Docker suite initially exposed Apache returning 403 for two concurrent MKCOLs when the second filesystem create hit EEXIST. The transport now confirms the collection with PROPFIND after that response. The full suite passed after the fix.
+
+Storage v2 persists the original destination and conflict index, remembers used external job IDs, and commits duplicate resolution through the allowed state edges in one transaction. A migration regression exercises v1 records, including ambiguous legacy job IDs. Quarantine requires durable ownership, uses the exact href, and sends a source precondition when a strong ETag is available.
+
+Restore uses a directory-relative no-clobber hard link after hash verification. The destination filesystem must support hard links. Local source paths are UTF-8. A directory restore needs a trusted manifest hash or a verified SQLite hash for each file. The temp sweep uses the coordinating store's live references. Verification here was on Linux. Windows, actual NAS behavior, and Gate B sign-off remain pending.
+
+`cap-std` and `cap-fs-ext` provide no-follow filesystem operations with directory handles. `tokio-util` supplies cancellation tokens and streaming reads. `tempfile` is a development dependency for isolated local fixtures. The cargo-deny exception is scoped to the Windows dependency `winx` and its Apache-2.0 license with LLVM exception.

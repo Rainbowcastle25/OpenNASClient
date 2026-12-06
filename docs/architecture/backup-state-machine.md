@@ -74,3 +74,5 @@ This rule is enforced by a type in `opennas-protocol` (`OwnedRemoteObject`) that
 - `AuthRequired` and `StorageFull` **pause the whole queue** (a queue-level `PausedReason`) instead of burning per-item attempts. Items go back to `Interrupted` with the attempt count unchanged.
 - `Conflict` triggers re-planning (a new name) without counting as an attempt. It is capped at 100 suffixes, after which the item goes to `Failed`.
 - Time comes from an injectable `Clock` trait so tests are deterministic.
+
+Transient readback errors retain `Uploaded` and schedule the next verification using the same attempt budget. A cancellation token interrupts a transfer without consuming an attempt. An explicit per-item cancellation leaves any recorded temp eligible for cleanup by the sweep.
