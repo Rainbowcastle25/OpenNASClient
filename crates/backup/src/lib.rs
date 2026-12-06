@@ -74,6 +74,8 @@ pub enum BackupError {
     SourceChanged,
     #[error("the object does not match the expected content hash")]
     Integrity,
+    #[error("the WebDAV directory listing is incomplete")]
+    ListingTruncated,
     #[error("all 100 conflict suffixes are occupied")]
     ConflictLimit,
     #[error("the backup operation was cancelled")]

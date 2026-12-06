@@ -132,8 +132,22 @@ impl WebDavTransport {
         if response.status() != StatusCode::MULTI_STATUS {
             return Err(TransportError::status(response.status()));
         }
-        let body = read_metadata(response).await?;
-        let outcome = parse_listing(&self.base, &url, limit, &body)?;
+        let outcome = match read_metadata(response).await {
+            Ok(body) => parse_listing(&self.base, &url, limit, &body),
+            Err(error) => Err(error),
+        };
+        let outcome = match outcome {
+            Err(error)
+                if error == multistatus::body_limit_error()
+                    || error == multistatus::response_limit_error() =>
+            {
+                return Ok(ListOutcome {
+                    truncated: true,
+                    ..ListOutcome::default()
+                });
+            }
+            result => result?,
+        };
         if outcome.skipped_invalid != 0 {
             tracing::warn!(
                 skipped_invalid = outcome.skipped_invalid,
@@ -428,12 +442,15 @@ fn parse_listing(
         if !same_path(parent, dir.path()) {
             outcome.skipped_invalid += 1;
         } else if let Some(path) = path
-            && outcome.entries.len() < limit
             && response.status.is_none_or(|status| status.is_success())
         {
-            outcome
-                .entries
-                .push(response.metadata.into_entry(path, raw_href));
+            if outcome.entries.len() < limit {
+                outcome
+                    .entries
+                    .push(response.metadata.into_entry(path, raw_href));
+            } else {
+                outcome.truncated = true;
+            }
         }
         Ok(())
     })?;
@@ -444,6 +461,17 @@ fn parse_listing(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f8_listing_indicates_that_valid_children_exceed_the_limit() {
+        let body = br#"<multistatus xmlns="DAV:">
+          <response><href>/dav/first</href></response>
+          <response><href>/dav/second</href></response>
+        </multistatus>"#;
+        let base = Url::parse("https://nas.test/dav/").unwrap();
+        assert!(parse_listing(&base, &base, 1, body).unwrap().truncated);
+        assert!(!parse_listing(&base, &base, 2, body).unwrap().truncated);
+    }
 
     #[test]
     fn listing_keeps_exact_hrefs_and_counts_invalid_entries_even_after_limit() {

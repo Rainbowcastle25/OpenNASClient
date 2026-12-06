@@ -5,7 +5,8 @@ use std::{
     sync::Arc,
 };
 
-use cap_std::fs::{Dir, OpenOptions};
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, DirBuilder, File, Metadata, OpenOptions};
 use futures_util::StreamExt;
 use opennas_core::{
     Clock, ContentHash, JitterRng, RemotePath, StreamingHasher, hash_reader,
@@ -91,6 +92,9 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                             }
                         } => result?,
                     };
+                    if listing.truncated {
+                        return Err(BackupError::ListingTruncated);
+                    }
                     for entry in listing.entries {
                         if entry.path.parent().as_ref() != Some(&path) {
                             return Err(BackupError::InvalidRecord);
@@ -140,8 +144,8 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         let relative = path.to_local_relative()?;
         let root = Arc::clone(root);
         let (temp, file) = blocking(move || {
-            let (dir, _) = parent_and_name(root.try_clone()?, &relative, true)?;
-            RestoreTemp::new(dir)
+            let (destination, _) = parent_and_name(root.try_clone()?, &relative, true)?;
+            RestoreTemp::new(root, destination)
         })
         .await?;
 
@@ -177,19 +181,64 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
 }
 
 struct RestoreTemp {
-    dir: Dir,
-    name: PathBuf,
+    root: Arc<Dir>,
+    destination: Dir,
+    staging: Option<Dir>,
+    staging_name: PathBuf,
+    verified_file: Option<File>,
 }
 
+const STAGED_FILE: &str = "content";
+
 impl RestoreTemp {
-    fn new(dir: Dir) -> Result<(Self, std::fs::File), BackupError> {
-        let name = PathBuf::from(format!(".opennas-restore-{}.part", Uuid::new_v4()));
+    fn new(root: Arc<Dir>, destination: Dir) -> Result<(Self, std::fs::File), BackupError> {
+        let staging_name = PathBuf::from(format!(".opennas-restore-{}", Uuid::new_v4()));
+        let builder = DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            let mut builder = builder;
+            cap_std::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder
+        };
+        root.create_dir_with(&staging_name, &builder)?;
+        let staging = root.open_dir_nofollow(&staging_name)?;
+        let mut stage = Self {
+            root,
+            destination,
+            staging: Some(staging),
+            staging_name,
+            verified_file: None,
+        };
         let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
+        options
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No);
         #[cfg(unix)]
         cap_std::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = dir.open_with(&name, &options)?.into_std();
-        Ok((Self { dir, name }, file))
+        let file = stage.staging()?.open_with(STAGED_FILE, &options)?;
+        stage.verified_file = Some(file.try_clone()?);
+        Ok((stage, file.into_std()))
+    }
+
+    fn staging(&self) -> Result<&Dir, BackupError> {
+        self.staging.as_ref().ok_or(BackupError::InvalidRecord)
+    }
+
+    fn check_identity(&self) -> Result<(), BackupError> {
+        let staging = self.staging()?;
+        let named_dir = self.root.open_dir_nofollow(&self.staging_name)?;
+        let named_file = open_regular(staging, Path::new(STAGED_FILE))?;
+        let verified = self
+            .verified_file
+            .as_ref()
+            .ok_or(BackupError::InvalidRecord)?;
+        if !same_file(&named_dir.dir_metadata()?, &staging.dir_metadata()?)
+            || !same_file(&named_file.metadata()?, &verified.metadata()?)
+        {
+            return Err(BackupError::Integrity);
+        }
+        Ok(())
     }
 
     fn persist_noclobber(
@@ -209,7 +258,11 @@ impl RestoreTemp {
             let name = local.file_name().ok_or(BackupError::InvalidRecord)?;
             // Link the verified file in the open directory. The operation fails
             // atomically if the destination exists, including if it is a symlink.
-            match self.dir.hard_link(&self.name, &self.dir, name) {
+            self.check_identity()?;
+            match self
+                .staging()?
+                .hard_link(STAGED_FILE, &self.destination, name)
+            {
                 Ok(()) => return Ok(true),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                     match self.existing_hash(Path::new(name)) {
@@ -226,15 +279,57 @@ impl RestoreTemp {
     }
 
     fn existing_hash(&self, name: &Path) -> io::Result<ContentHash> {
-        let file = open_regular(&self.dir, name)?;
+        let file = open_regular(&self.destination, name)?;
         Ok(hash_reader(file, CHUNK_SIZE)?.0)
     }
 }
 
+fn same_file(a: &Metadata, b: &Metadata) -> bool {
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
 impl Drop for RestoreTemp {
     fn drop(&mut self) {
-        if let Err(error) = self.dir.remove_file(&self.name) {
-            tracing::warn!(kind = ?error.kind(), "Could not remove the restore temp file");
+        self.verified_file.take();
+        if let Some(dir) = self.staging.take()
+            && let Err(error) = dir.remove_open_dir_all()
+        {
+            tracing::warn!(kind = ?error.kind(), "Could not remove the restore staging directory");
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[test]
+    fn f4_staging_entry_must_still_name_the_verified_file() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = open_root(root.path()).unwrap();
+        let (stage, mut file) =
+            RestoreTemp::new(Arc::new(destination.try_clone().unwrap()), destination).unwrap();
+        let staging = stage.staging().unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            cap_std::fs::PermissionsExt::mode(&staging.dir_metadata().unwrap().permissions())
+                & 0o777,
+            0o700
+        );
+        file.write_all(b"verified").unwrap();
+        let expected = hash_reader(b"verified".as_slice(), CHUNK_SIZE).unwrap().0;
+        staging.rename(STAGED_FILE, staging, "previous").unwrap();
+        staging.write(STAGED_FILE, b"other").unwrap();
+        drop(file);
+        let path = RemotePath::parse("photo.jpg").unwrap();
+        assert!(
+            stage
+                .persist_noclobber(&path, expected, &CancellationToken::new())
+                .is_err()
+        );
+        assert!(root.path().read_dir().unwrap().next().is_none());
     }
 }

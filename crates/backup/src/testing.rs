@@ -195,19 +195,16 @@ impl FakeTransport {
         self.operation(Operation::List, href, None).await?;
         let state = self.state.lock().unwrap();
         let dir = href.trim_end_matches('/');
-        let entries = state
-            .objects
-            .iter()
-            .filter(|(path, _)| {
-                path.rsplit_once('/')
-                    .is_some_and(|(parent, _)| parent == dir)
-            })
-            .take(limit)
-            .map(|(href, object)| self.entry(href, object))
-            .collect::<Result<_, _>>()?;
+        let entries = state.objects.iter().filter(|(path, _)| {
+            path.rsplit_once('/')
+                .is_some_and(|(parent, _)| parent == dir)
+        });
+        let mut entries = entries.map(|(href, object)| self.entry(href, object));
+        let page = entries.by_ref().take(limit).collect::<Result<_, _>>()?;
         Ok(ListOutcome {
-            entries,
+            entries: page,
             skipped_invalid: 0,
+            truncated: entries.next().is_some(),
         })
     }
 

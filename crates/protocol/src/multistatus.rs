@@ -79,6 +79,13 @@ pub(crate) fn body_limit_error() -> TransportError {
     )
 }
 
+pub(crate) fn response_limit_error() -> TransportError {
+    TransportError::new(
+        opennas_core::ErrorKind::Permanent,
+        "WebDAV multistatus exceeds 10000 responses",
+    )
+}
+
 pub(crate) fn parse(
     body: &[u8],
     mut consume: impl FnMut(DavResponse) -> Result<(), TransportError>,
@@ -177,10 +184,7 @@ impl Parser {
             Tag::Response => {
                 self.count += 1;
                 if self.count > MAX_RESPONSES {
-                    return Err(TransportError::new(
-                        opennas_core::ErrorKind::Permanent,
-                        "WebDAV multistatus exceeds 10000 responses",
-                    ));
+                    return Err(response_limit_error());
                 }
             }
             Tag::ResourceType => self.propstat.is_dir = Some(false),

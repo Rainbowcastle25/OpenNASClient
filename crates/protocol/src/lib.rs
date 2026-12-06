@@ -27,6 +27,7 @@ pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, TransportError>> +
 pub struct ListOutcome {
     pub entries: Vec<RemoteEntry>,
     pub skipped_invalid: usize,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
