@@ -234,6 +234,38 @@ Update `backup-state-machine.md` and `engine-contracts.md` wherever behaviour ch
 
 ---
 
+## P2-1: Gate B integration suite (status: todo; starts after P1-5 review round 2 is clean)
+
+**Goal:** the Gate B suite from the project brief, run as one command (`scripts/webdav-test-env.sh test`). It must be 100% green, with no ignored or skipped tests, no `allow-failure`, and no retries-until-green. Opus signs off Gate B only on this suite's real output.
+
+**Layout:** `tests/integration/tests/gate_b_*.rs` (one file per area below). Shared helpers go in `tests/integration/src/lib.rs`: env loading (panic if missing), an engine factory with a temp SQLite store, a deterministic file generator (seeded ChaCha or xorshift, sizes 0 B, 1 B, 255 KiB, 256 KiB+1, 5 MiB, 20 MiB), and a recursive remote snapshot of (path → sha256) taken with an independent raw reqwest client, **not** the engine's transport.
+
+**Fault-injection proxy** (`tests/integration/src/fault_proxy.rs`): an in-process TLS-terminating proxy on 127.0.0.1 with an ephemeral port. It uses its own cert signed by the per-run test CA (read `target/webdav-test/tls/ca.key`) and forwards to the Docker server, trusting the test CA. Scriptable rules match on method + path glob + nth occurrence. Actions: `ResetAfterRequestBodyBytes(n)` (the upload is cut mid-stream), `DropResponseAfterUpstreamCompletes` (the request succeeded but the response is lost), `CorruptResponseBody { offset }` (flip a byte on GET), `CorruptRequestBody { offset }` (flip a byte on PUT, so the server stores corrupt bytes), and `Status(u16)`. Deterministic: no timing-based faults. Use hyper + tokio-rustls (dev-only deps for the integration crate; justify them).
+
+**Required tests (map 1:1 to the brief):**
+1. The server starts. A test asserts the health PROPFIND succeeds.
+2. Deterministic synthetic files: the generator's output hashes are pinned in the test as constants.
+3. Authenticate, queue, upload and verify a set of files covering every size above, plus a nested directory tree and Unicode NFC/NFD names. All end up `Verified`.
+4. The persisted state survives: drop the engine, reopen the store, and `status()` shows every item `Verified` with the hashes intact.
+5. Restore into a fresh directory: byte-for-byte equality **and** SHA-256 equality for every file. Restoring into a directory that already has the same file skips it. A differing file gets ` (2)`.
+6. Unrelated files are untouched: before the run, seed other files under `/dav/test/unrelated/` and in the other user's root, using the raw client. Snapshot before and after; the snapshots must be identical.
+7. Failure and edge cases, each as its own test:
+   a. Duplicate filenames with different content: distinct remote names, both verified, nothing overwritten (raw snapshot check).
+   b. Identical files (same content, different source paths, and the same file enqueued twice): no duplicate remote bytes beyond the documented layout, and all items are `Verified`.
+   c. Invalid credentials: the queue pauses with `AuthRequired`, no attempts are burned, and after a fix and `resume()` everything completes.
+   d. Interrupted upload: proxy `ResetAfterRequestBodyBytes`, followed by a retry that verifies, with no orphan temp files after a sweep.
+   e. Corrupted transfers: (i) `CorruptRequestBody` → verification mismatch → quarantine (strong ETag available on Apache) → re-upload → `Verified`, and the quarantined object exists; (ii) `CorruptResponseBody` on the verify GET → a mismatch, but the remote is actually fine. The documented behaviour must hold, and it must never result in the loss of a good copy.
+   f. Crash recovery: run the engine in a **child process** (a small test-only bin target in the integration crate) and kill it (`SIGKILL`) at deterministic points signalled over a pipe: after the temp PUT, after the MOVE before the DB commit, and during verify. Restart in-process and assert all items reach `Verified`, no duplicates, no orphan temp objects after a sweep, and the attempt counts are as documented. Also `DropResponseAfterUpstreamCompletes` on the MOVE.
+   g. Storage exhaustion: fill the tmpfs, which gives 507. The queue pauses with `StorageFull`, the partial temp object is cleaned up, existing verified files are intact, and after space is freed and `resume()` the backup completes.
+   h. Path traversal attempts: (i) the proxy rewrites the PROPFIND response to inject hrefs with `..`, `%2e%2e`, `%2F`, absolute other-user paths and other hosts; none appear in listings or restores, and nothing is written outside the restore root. (ii) Restoring into a destination with a pre-planted symlink is refused. (iii) Source enqueue of `../` and symlinks is refused.
+   i. Concurrent transfer conflicts: two engines (separate stores, separate device ids) back up to the **same** device folder name simultaneously, with conflicting names. Both sets verify, there are no overwrites, and each engine's sweep leaves the other's temp objects alone. Plus a raw client creating the destination between the engine's PUT and MOVE gives a suffix re-plan.
+
+**CI:** the existing `integration` job runs this. Keep the total runtime under 10 minutes on ubuntu-24.04.
+**Docs:** add `docs/development/gate-b.md`, which maps each brief item → its test name.
+**Verification:** full fmt, clippy, unit, deny, then `scripts/webdav-test-env.sh test` twice in a row (to show determinism), then `down`. Report the counts from both runs.
+
+---
+
 ## Upcoming (specs written by Opus after Gate A review)
 - **P1-1** `opennas-core`: `RemotePath`, `ContentHash` + `StreamingHasher`, `Secret<T>`, `ErrorKind`, `Clock`/`Rng`, config validation (https-only).
 - **P1-2** `opennas-storage`: schema v1, migrations, compare-and-set transitions, recovery query.
