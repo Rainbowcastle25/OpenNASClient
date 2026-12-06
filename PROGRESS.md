@@ -5,7 +5,7 @@ Record **actual** command output summaries. Never record expected results as act
 ## Environment and verification status
 | Item | Status |
 | --- | --- |
-| Local Linux build/tests | see latest entry |
+| Local Linux build/tests | Gate B suite passing (46/46, 2 consecutive runs, 2026-12-06) |
 | Hosted GitHub Actions CI | **Unverified**. Nothing pushed (pushing needs owner authorization) |
 | iOS simulator | Not started (Phase 3) |
 | Physical device / real NAS | Not started (Gate D) |
@@ -211,3 +211,9 @@ Both DELETE mutations were reverted. Schema v5 adds destination binding for lega
 | `scripts/webdav-test-env.sh test`, final run 1 | 46 passed, 0 failed, 0 ignored and 0 filtered out. Wall time 74.347 s. |
 | `scripts/webdav-test-env.sh test`, final run 2 | 46 passed, 0 failed, 0 ignored and 0 filtered out. Wall time 69.837 s. |
 | `scripts/webdav-test-env.sh down` | Passed after the consecutive runs. Docker removed the fixture container and network. |
+
+## 2026-12-06: **Gate B: PASSED locally** (Opus sign-off)
+- HEAD ca70c7f. Independent Opus run: `cargo fmt --check` ok; clippy `--all-features -D warnings` clean; `cargo test --locked` gave 51 backup + 30 core + 10 protocol + 28 storage + 1 doctest = 120 passed, 0 ignored; `cargo deny check`: advisories, bans, licenses and sources ok; `scripts/webdav-test-env.sh test` **run 1: 46 passed / 0 failed / 0 ignored; run 2: 46 passed / 0 failed / 0 ignored**. No `#[ignore]`, `continue-on-error` or TLS bypass anywhere.
+- Review history: 3 independent Sol High rounds (10 + 8 + 5 confirmed findings, all fixed with regression tests that failed first). ADR-0009 and its amendment were written along the way.
+- Every Gate B item 1–7i is mapped in `docs/development/gate-b.md`.
+- **Unverified:** hosted GitHub Actions (nothing pushed; TD-1), Windows runtime behaviour, and real UGREEN WebDAV behaviour (Gate D).

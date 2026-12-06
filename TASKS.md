@@ -285,7 +285,7 @@ Update the docs (state machine, engine contracts, ADR-0009 cross-references) whe
 
 ---
 
-## P2-2: Review round 3 fixes, the last blocker for Gate B (status: in-progress (Sol))
+## P2-2: Review round 3 fixes, the last blocker for Gate B (status: done ca70c7f; Opus re-verified)
 
 These come from the round-3 review of `dfa90d6`. Each item needs a regression test that fails on the current code (named `r3_<n>_...`). Items 2 and 5 also strengthen the Gate B tests 7g and 7d.
 
