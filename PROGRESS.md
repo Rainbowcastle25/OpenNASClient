@@ -35,3 +35,9 @@ Local verification used Rust 1.100.0 through mise and Docker Compose 5.8.1.
 Apache returned HTTP 412 for `MOVE` with `Overwrite: F` and for `PUT` with `If-None-Match: *` when the target already existed. GET verified the original destination bytes after both requests and the original source bytes after MOVE. The second user could access its own DAV root and Apache returned 401 for `opennas-test` on that root. OpenSSL verified the server certificate for both `localhost` and `127.0.0.1`.
 
 CI prints Apache logs on every integration failure. In keeping with ADR-0008, only manual runs upload them as a three-day artifact. Hosted Linux and Windows jobs and Gate A sign-off are pending.
+
+## 2026-12-06: Gate A sign-off (Opus review)
+- Reviewed GA-1 commits dd064c5..d012f58. All four action SHAs match their tags through the GitHub API. No TLS bypass and no ignored tests.
+- Re-ran independently: clippy `-D warnings` was clean. `cargo test --locked`: 6 passed. `scripts/webdav-test-env.sh test`: 8 passed, 0 ignored.
+- **Gate A: PASSED locally.** Hosted CI is still unverified (TD-1).
+- P1-1 (core domain types) delegated to Sol.

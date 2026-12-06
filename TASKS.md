@@ -6,7 +6,7 @@ Before starting any task, read `AGENTS.md`.
 
 ---
 
-## GA-1: Gate A Rust infrastructure (status: in-progress (Sol))
+## GA-1: Gate A Rust infrastructure (status: done, reviewed by Opus 2026-12-06)
 
 **Goal:** a clean, compiling Cargo workspace with lint, test and dependency-scan tooling, an isolated HTTPS WebDAV test server, a smoke integration test, and CI. This is infrastructure only. The one piece of domain logic is the `BackupState` transition table, which is fully specified below so the unit-test harness has real tests.
 
@@ -114,6 +114,25 @@ git status --short   # clean after commits
 
 ### Out of scope
 WebDAV client implementation, SQLite, hashing, and any app or UI code. Don't create `crates/mobile-bindings`, `apps/`, Android or macOS folders.
+
+---
+
+## P1-1: opennas-core domain types (status: in-progress (Sol))
+
+**Spec:** `docs/architecture/engine-contracts.md`, section "P1-1 `opennas-core`". It's binding: implement every item and every invariant listed there.
+
+**Files:** `crates/core/src/{path.rs,hash.rs,secret.rs,error.rs,time.rs,retry.rs,config.rs}`, plus re-exports in `lib.rs`. Add workspace deps only as needed (`sha2`, `hex` or hand-rolled hex, `zeroize`, `url`, `percent-encoding`, `unicode-normalization`, `time`, `rand`, `tokio` (optional, `io-util` only, behind the `tokio` feature), and `proptest` as a dev-dep). Justify each one in the commit message.
+
+**Invariants to test explicitly:**
+- No `RemotePath` can be constructed, by any constructor, that contains `..`, `.`, an empty segment, `\`, NUL or control characters.
+- `from_href` rejects hrefs outside the base, including `%2e%2e`, `%2F` inside segments, `//` (double slashes), a different host or scheme, and a prefix-sibling base (base `/dav/test`, href `/dav/test2/x`).
+- `Secret` never appears in `Debug` or `Display` output (a test formats `Credentials`).
+- `ServerConfig::validate` rejects `http://`, userinfo, query and fragment.
+- `RetryPolicy` is deterministic with `ZeroJitter`: delays are 2, 4, 8, ... seconds, capped at 15 min, and it returns `None` after 8 attempts.
+- `ErrorKind::from_http_status` follows the table in `backup-state-machine.md`. 507 maps to StorageFull, 401 to AuthRequired, and 412 and 409 to Conflict.
+
+**Verification:** fmt, clippy `-D warnings`, `cargo test --locked`, `cargo deny check`. Report the test counts.
+**Out of scope:** storage, protocol and backup crates.
 
 ---
 
