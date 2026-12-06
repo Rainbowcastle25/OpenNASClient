@@ -722,7 +722,7 @@ fn migrations_are_idempotent_and_file_pragmas_apply_on_each_open() {
             conn.query_row("SELECT version FROM schema_version", [], |row| row
                 .get::<_, i64>(0))
                 .unwrap(),
-            1
+            crate::schema::SCHEMA_VERSION
         );
         assert_eq!(
             conn.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
@@ -747,23 +747,23 @@ fn migrations_are_idempotent_and_file_pragmas_apply_on_each_open() {
 fn newer_schema_fails_closed_without_migrating_it() {
     let db = TestDb::new();
     let raw = Connection::open(db.path()).unwrap();
-    raw.execute_batch(
-        "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
-                       INSERT INTO schema_version VALUES (2);",
-    )
-    .unwrap();
+    raw.execute_batch("CREATE TABLE schema_version (version INTEGER PRIMARY KEY);")
+        .unwrap();
+    let supported = crate::schema::SCHEMA_VERSION;
+    raw.execute("INSERT INTO schema_version VALUES (?1)", [supported + 1])
+        .unwrap();
     assert!(matches!(
         Store::open(db.path()),
         Err(StoreError::NewerSchema {
-            found: 2,
-            supported: 1
-        })
+            found,
+            supported: actual,
+        }) if found == supported + 1 && actual == supported
     ));
     assert_eq!(
         raw.query_row("SELECT version FROM schema_version", [], |row| row
             .get::<_, i64>(0))
             .unwrap(),
-        2
+        supported + 1
     );
     assert_eq!(
         raw.query_row(
@@ -825,4 +825,85 @@ fn existing_item_events_are_append_only() {
         assert!(store.conn.execute(sql, []).is_err());
     }
     assert_eq!(event_count(&store, item.id), 1);
+}
+
+#[test]
+fn v1_migration_preserves_paths_and_retires_ambiguous_external_job_ids() {
+    let db = TestDb::new();
+    let raw = Connection::open(db.path()).unwrap();
+    raw.execute_batch(include_str!("schema_v1.sql")).unwrap();
+    raw.execute("INSERT INTO schema_version VALUES (1)", [])
+        .unwrap();
+    let at = timestamp(NOW).unwrap();
+    for (n, job, path) in [
+        (1, "ambiguous", "device/first"),
+        (2, "ambiguous", "device/second"),
+        (3, "unique", "device/third"),
+    ] {
+        raw.execute(
+            "INSERT INTO items (id, source_kind, source_id, source_size, source_mtime,
+                local_sha256, remote_path, state, executor, external_job_id, claimed_at,
+                created_at, updated_at)
+             VALUES (?1, 'photo', ?1, 1, ?2, ?3, ?4, 'transferring', 'external', ?5, ?2, ?2, ?2)",
+            params![
+                Uuid::from_u128(n).to_string(),
+                at,
+                HASH.to_string(),
+                path,
+                job
+            ],
+        )
+        .unwrap();
+    }
+    drop(raw);
+    let store = Store::open(db.path()).unwrap();
+    assert!(store.pending_external_job("ambiguous").unwrap().is_none());
+    let item = store.pending_external_job("unique").unwrap().unwrap();
+    assert_eq!(item.id, Uuid::from_u128(3));
+    assert_eq!(item.original_remote_path, item.remote_path);
+    assert_eq!(item.conflict_index, 0);
+}
+
+#[test]
+fn stale_job_cannot_commit_an_outcome_against_a_new_transferring_claim() {
+    let mut store = Store::open_in_memory().unwrap();
+    let queued = seed(&mut store, 1, Queued);
+    let claim = |job_id| ClaimExecutor::External {
+        item_id: queued.id,
+        job_id,
+    };
+    let old = store
+        .claim_next(claim("old"), NOW, 1)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut patch = TransitionPatch::new(NOW);
+    patch.last_error_kind = Some(ErrorKind::Conflict);
+    patch.next_attempt_at = Some(NOW);
+    let interrupted = store
+        .transition(queued.id, Transferring, Interrupted, patch)
+        .unwrap();
+    step(&mut store, interrupted, Queued, NOW);
+    let current = store
+        .claim_next(claim("new"), NOW, 1)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(matches!(
+        store.transition_guarded(
+            queued.id,
+            Transferring,
+            Uploaded,
+            TransitionPatch::new(NOW),
+            Some("old")
+        ),
+        Err(StoreError::Conflict {
+            actual: Some(Transferring)
+        })
+    ));
+    assert!(matches!(
+        store.accept_duplicate(&old, NOW, None),
+        Err(StoreError::Conflict { .. })
+    ));
+    assert_eq!(store.get(queued.id).unwrap(), Some(current));
 }

@@ -17,7 +17,7 @@ use url::Url;
 use uuid::Uuid;
 
 pub use error::{SanitizedString, TransportError};
-pub use metadata::RemoteEntry;
+pub use metadata::{RemoteEntry, parse_etag};
 pub use webdav::WebDavTransport;
 
 /// An upload source or download body, polled a chunk at a time.
@@ -77,6 +77,9 @@ impl OwnedRemoteObject {
 
 /// The asynchronous transport seam. Futures can run on the engine's Tokio worker pool.
 pub trait Transport: Send + Sync {
+    /// The validated HTTPS base used for credential-free external plans.
+    fn base_url(&self) -> &Url;
+
     fn stat(
         &self,
         path: &RemotePath,
@@ -136,6 +139,15 @@ pub trait Transport: Send + Sync {
     fn move_no_overwrite(
         &self,
         from: &RemotePath,
+        to: &RemotePath,
+    ) -> impl Future<Output = Result<MoveOutcome, TransportError>> + Send;
+
+    /// Moves a final object with durable ownership proof by its exact href.
+    /// A strong ETag from the read is sent as a source precondition when available.
+    fn quarantine_owned(
+        &self,
+        object: OwnedRemoteObject,
+        entry: &RemoteEntry,
         to: &RemotePath,
     ) -> impl Future<Output = Result<MoveOutcome, TransportError>> + Send;
 

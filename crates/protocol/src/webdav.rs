@@ -168,16 +168,46 @@ impl WebDavTransport {
         let response = send(self.extension(b"MKCOL", url.clone())?).await?;
         match response.status() {
             StatusCode::CREATED => Ok(()),
-            StatusCode::METHOD_NOT_ALLOWED => match self.stat_at(url).await? {
-                Some((_, metadata)) if metadata.is_dir == Some(true) => Ok(()),
-                _ => Err(TransportError::status(StatusCode::METHOD_NOT_ALLOWED)),
-            },
+            status @ (StatusCode::METHOD_NOT_ALLOWED | StatusCode::FORBIDDEN) => {
+                // Apache can return 403 (EEXIST) when two MKCOLs race.
+                // A failed probe on a forbidden write preserves that error.
+                match self.stat_at(url).await {
+                    Ok(Some((_, metadata))) if metadata.is_dir == Some(true) => Ok(()),
+                    Err(error) if status == StatusCode::METHOD_NOT_ALLOWED => Err(error),
+                    _ => Err(TransportError::status(status)),
+                }
+            }
+            status => Err(TransportError::status(status)),
+        }
+    }
+
+    async fn move_at(
+        &self,
+        from: Url,
+        to: &RemotePath,
+        etag: Option<&str>,
+    ) -> Result<MoveOutcome, TransportError> {
+        let mut request = self
+            .extension(b"MOVE", from)?
+            .header("Destination", to.to_url(&self.base).as_str())
+            .header("Overwrite", "F");
+        if let Some(etag) = etag {
+            request = request.header(header::IF_MATCH, etag);
+        }
+        let response = send(request).await?;
+        match response.status() {
+            StatusCode::CREATED | StatusCode::NO_CONTENT => Ok(MoveOutcome::Moved),
+            StatusCode::PRECONDITION_FAILED => Ok(MoveOutcome::DestinationExists),
             status => Err(TransportError::status(status)),
         }
     }
 }
 
 impl Transport for WebDavTransport {
+    fn base_url(&self) -> &Url {
+        &self.base
+    }
+
     async fn stat(&self, path: &RemotePath) -> Result<Option<RemoteEntry>, TransportError> {
         Ok(self
             .stat_at(path.to_url(&self.base))
@@ -271,17 +301,34 @@ impl Transport for WebDavTransport {
         from: &RemotePath,
         to: &RemotePath,
     ) -> Result<MoveOutcome, TransportError> {
-        let response = send(
-            self.extension(b"MOVE", from.to_url(&self.base))?
-                .header("Destination", to.to_url(&self.base).as_str())
-                .header("Overwrite", "F"),
-        )
-        .await?;
-        match response.status() {
-            StatusCode::CREATED | StatusCode::NO_CONTENT => Ok(MoveOutcome::Moved),
-            StatusCode::PRECONDITION_FAILED => Ok(MoveOutcome::DestinationExists),
-            status => Err(TransportError::status(status)),
+        self.move_at(from.to_url(&self.base), to, None).await
+    }
+
+    async fn quarantine_owned(
+        &self,
+        object: OwnedRemoteObject,
+        entry: &RemoteEntry,
+        to: &RemotePath,
+    ) -> Result<MoveOutcome, TransportError> {
+        let dest = to.segments();
+        if entry.is_dir
+            || object.path() != &entry.path
+            || dest.len() != 3
+            || dest[0].as_str() != ".opennas"
+            || dest[1].as_str() != "quarantine"
+        {
+            return Err(TransportError::new(
+                ErrorKind::InvalidInput,
+                "Invalid quarantine move",
+            ));
         }
+        let etag = entry
+            .etag
+            .as_deref()
+            .and_then(parse_etag)
+            .filter(|etag| !etag.starts_with("W/"));
+        self.move_at(self.entry_url(entry)?, to, etag.as_deref())
+            .await
     }
 
     async fn delete_owned(&self, object: OwnedRemoteObject) -> Result<(), TransportError> {

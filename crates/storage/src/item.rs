@@ -8,7 +8,8 @@ use crate::StoreError;
 pub(crate) const ITEM_COLUMNS: &str = "id, source_kind, source_id, source_size, source_mtime,
     local_sha256, remote_path, state, executor, attempt, temp_path, external_job_id,
     owned_remote, etag, last_error_kind, last_error_message, next_attempt_at, claimed_at,
-    uploaded_at, verified_at, verified_sha256, created_at, updated_at";
+    uploaded_at, verified_at, verified_sha256, created_at, updated_at,
+    original_remote_path, conflict_index";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Executor {
@@ -62,6 +63,8 @@ pub struct ItemRecord {
     pub source_mtime: OffsetDateTime,
     pub local_sha256: Option<ContentHash>,
     pub remote_path: Option<RemotePath>,
+    pub original_remote_path: Option<RemotePath>,
+    pub conflict_index: u32,
     pub state: BackupState,
     pub executor: Option<Executor>,
     pub attempt: u32,
@@ -90,6 +93,8 @@ impl ItemRecord {
             source_mtime: required(row, "source_mtime", parse_time)?,
             local_sha256: optional(row, "local_sha256", |s| s.parse().ok())?,
             remote_path: optional(row, "remote_path", parse_path)?,
+            original_remote_path: optional(row, "original_remote_path", parse_path)?,
+            conflict_index: row.get("conflict_index")?,
             state: required(row, "state", |s| BackupState::from_db_str(s).ok())?,
             executor: optional(row, "executor", Executor::parse)?,
             attempt: row.get("attempt")?,
@@ -121,6 +126,9 @@ pub struct TransitionPatch {
     pub local_sha256: Option<ContentHash>,
     /// Final path to reserve when entering Queued.
     pub remote_path: Option<RemotePath>,
+    /// The unsuffixed path and suffix index, saved with the reservation.
+    pub original_remote_path: Option<RemotePath>,
+    pub conflict_index: Option<u32>,
     pub executor: Option<Executor>,
     pub temp_path: Option<RemotePath>,
     pub external_job_id: Option<String>,
@@ -137,6 +145,8 @@ impl TransitionPatch {
             at,
             local_sha256: None,
             remote_path: None,
+            original_remote_path: None,
+            conflict_index: None,
             executor: None,
             temp_path: None,
             external_job_id: None,

@@ -56,30 +56,22 @@ impl Store {
     }
 
     pub fn insert_discovered(&self, item: NewItem) -> Result<ItemRecord, StoreError> {
-        if item.source_kind.is_empty() || item.source_id.is_empty() {
-            return Err(StoreError::InvalidInput(
-                "source kind and source ID are required",
-            ));
-        }
-        let size = i64::try_from(item.source_size)
-            .map_err(|_| StoreError::InvalidInput("source size exceeds SQLite's integer range"))?;
-        let created = timestamp(item.created_at)?;
-        let sql = format!(
-            "INSERT INTO items (id, source_kind, source_id, source_size, source_mtime, state, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'discovered', ?6, ?6) RETURNING {ITEM_COLUMNS}"
-        );
-        Ok(self.conn.query_row(
-            &sql,
-            params![
-                item.id.to_string(),
-                item.source_kind,
-                item.source_id,
-                size,
-                timestamp(item.source_mtime)?,
-                created,
-            ],
-            ItemRecord::from_row,
-        )?)
+        insert_discovered(&self.conn, &item)
+    }
+
+    /// Persists a discovery and its initial plan as one unit.
+    pub fn insert_planned(
+        &mut self,
+        item: &NewItem,
+        patch: &TransitionPatch,
+    ) -> Result<ItemRecord, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        insert_discovered(&tx, item)?;
+        let queued = update_item(&tx, item.id, Discovered, Queued, patch)?;
+        tx.commit()?;
+        Ok(queued)
     }
 
     pub fn get(&self, id: Uuid) -> Result<Option<ItemRecord>, StoreError> {
@@ -97,6 +89,29 @@ impl Store {
         to: BackupState,
         patch: TransitionPatch,
     ) -> Result<ItemRecord, StoreError> {
+        self.transition_inner(id, expected_from, to, patch, None, false)
+    }
+
+    pub fn transition_guarded(
+        &mut self,
+        id: Uuid,
+        expected_from: BackupState,
+        to: BackupState,
+        patch: TransitionPatch,
+        expected_job: Option<&str>,
+    ) -> Result<ItemRecord, StoreError> {
+        self.transition_inner(id, expected_from, to, patch, expected_job, true)
+    }
+
+    fn transition_inner(
+        &mut self,
+        id: Uuid,
+        expected_from: BackupState,
+        to: BackupState,
+        patch: TransitionPatch,
+        expected_job: Option<&str>,
+        pause_on_error: bool,
+    ) -> Result<ItemRecord, StoreError> {
         if !expected_from.can_transition_to(to) {
             return Err(StoreError::InvalidTransition {
                 from: expected_from,
@@ -106,9 +121,59 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let item = update_item(&tx, id, expected_from, to, &patch)?;
+        let item = update_item_guarded(&tx, id, expected_from, to, &patch, expected_job)?;
+        if let Some(kind) = patch
+            .last_error_kind
+            .filter(|kind| pause_on_error && kind.pauses_queue())
+        {
+            set_paused(&tx, Some(kind))?;
+        }
         tx.commit()?;
         Ok(item)
+    }
+
+    /// Resolve an active or interrupted claim as an observation of a pre-existing
+    /// file. Commit the legal edges together so no worker can claim the Queued item.
+    /// The caller must have cleaned up any upload temp before calling this.
+    pub fn accept_duplicate(
+        &mut self,
+        item: &ItemRecord,
+        now: OffsetDateTime,
+        etag: Option<String>,
+    ) -> Result<ItemRecord, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if item.state == Transferring {
+            let mut patch = TransitionPatch::new(now);
+            patch.last_error_kind = Some(ErrorKind::Conflict);
+            patch.next_attempt_at = Some(now);
+            update_item_guarded(
+                &tx,
+                item.id,
+                Transferring,
+                Interrupted,
+                &patch,
+                item.external_job_id.as_deref(),
+            )?;
+        } else if item.state != Interrupted {
+            return Err(StoreError::InvalidInput(
+                "a duplicate requires an active or interrupted claim",
+            ));
+        }
+        let mut patch = TransitionPatch::new(now);
+        update_item_guarded(
+            &tx,
+            item.id,
+            Interrupted,
+            Queued,
+            &patch,
+            item.external_job_id.as_deref(),
+        )?;
+        patch.etag = etag;
+        let verifying = update_item(&tx, item.id, Queued, Verifying, &patch)?;
+        tx.commit()?;
+        Ok(verifying)
     }
 
     /// Claims up to `limit` ready items while the queue is running. An
@@ -118,6 +183,24 @@ impl Store {
         executor: ClaimExecutor<'_>,
         now: OffsetDateTime,
         limit: u32,
+    ) -> Result<Vec<ItemRecord>, StoreError> {
+        self.claim(executor, now, limit, None)
+    }
+
+    pub fn claim_engine_files(
+        &mut self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<ItemRecord>, StoreError> {
+        self.claim(ClaimExecutor::Engine, now, limit, Some("file"))
+    }
+
+    fn claim(
+        &mut self,
+        executor: ClaimExecutor<'_>,
+        now: OffsetDateTime,
+        limit: u32,
+        source_kind: Option<&str>,
     ) -> Result<Vec<ItemRecord>, StoreError> {
         let external_item = match executor {
             ClaimExecutor::Engine => None,
@@ -136,10 +219,10 @@ impl Store {
         let queued = select_items(
             &tx,
             "WHERE state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1)
-                AND (?2 IS NULL OR id = ?2)
+                AND (?2 IS NULL OR id = ?2) AND (?4 IS NULL OR source_kind = ?4)
                 AND EXISTS (SELECT 1 FROM queue_state WHERE id = 1 AND paused_reason IS NULL)
              ORDER BY created_at, id LIMIT ?3",
-            params![timestamp(now)?, external_item, limit],
+            params![timestamp(now)?, external_item, limit, source_kind],
         )?;
         let claimed = queued
             .into_iter()
@@ -155,6 +238,10 @@ impl Store {
                         );
                     }
                     ClaimExecutor::External { job_id, .. } => {
+                        tx.execute(
+                            "INSERT INTO external_jobs (job_id, item_id) VALUES (?1, ?2)",
+                            params![job_id, item.id.to_string()],
+                        )?;
                         patch.executor = Some(Executor::External);
                         patch.external_job_id = Some(job_id.to_owned());
                     }
@@ -263,6 +350,50 @@ impl Store {
         )
     }
 
+    pub fn ready_items(
+        &self,
+        state: BackupState,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<ItemRecord>, StoreError> {
+        select_items(
+            &self.conn,
+            "WHERE state = ?1 AND (next_attempt_at IS NULL OR next_attempt_at <= ?2)
+             ORDER BY created_at, id LIMIT ?3",
+            params![state.as_str(), timestamp(now)?, limit],
+        )
+    }
+
+    pub fn ready_engine_interruptions(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<ItemRecord>, StoreError> {
+        select_items(
+            &self.conn,
+            "WHERE state = 'interrupted' AND source_kind = 'file' AND executor IS 'engine'
+             AND next_attempt_at <= ?1 ORDER BY created_at, id LIMIT ?2",
+            params![timestamp(now)?, limit],
+        )
+    }
+
+    pub fn temp_is_live(&self, path: &RemotePath) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM items WHERE temp_path = ?1 AND state IN ('transferring', 'interrupted', 'uploaded', 'verifying'))",
+            [path.to_string()], |row| row.get(0))?)
+    }
+
+    pub fn verified_hash_at(&self, path: &RemotePath) -> Result<Option<ContentHash>, StoreError> {
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS} FROM items WHERE remote_path = ?1 AND state = 'verified'"
+        );
+        let item = self
+            .conn
+            .query_row(&sql, [path.to_string()], ItemRecord::from_row)
+            .optional()?;
+        Ok(item.and_then(|item| item.verified_sha256))
+    }
+
     pub fn find_by_source(
         &self,
         source_kind: &str,
@@ -290,6 +421,18 @@ impl Store {
         )
     }
 
+    pub fn pending_external_job(&self, job_id: &str) -> Result<Option<ItemRecord>, StoreError> {
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS} FROM items WHERE id =
+            (SELECT item_id FROM external_jobs WHERE job_id = ?1)
+            AND state = 'transferring' AND executor = 'external' AND external_job_id = ?1"
+        );
+        Ok(self
+            .conn
+            .query_row(&sql, [job_id], ItemRecord::from_row)
+            .optional()?)
+    }
+
     pub fn paused_reason(&self) -> Result<Option<ErrorKind>, StoreError> {
         let reason: Option<String> = self.conn.query_row(
             "SELECT paused_reason FROM queue_state WHERE id = 1",
@@ -307,20 +450,51 @@ impl Store {
     }
 
     pub fn set_paused_reason(&self, reason: Option<ErrorKind>) -> Result<(), StoreError> {
-        if reason.is_some_and(|kind| !kind.pauses_queue()) {
-            return Err(StoreError::InvalidInput(
-                "error kind cannot pause the queue",
-            ));
-        }
-        let changed = self.conn.execute(
-            "UPDATE queue_state SET paused_reason = ?1 WHERE id = 1",
-            [reason.map(error_kind_name).transpose()?],
-        )?;
-        if changed != 1 {
-            return Err(StoreError::Corrupt);
-        }
-        Ok(())
+        set_paused(&self.conn, reason)
     }
+}
+
+fn insert_discovered(conn: &Connection, item: &NewItem) -> Result<ItemRecord, StoreError> {
+    if item.source_kind.is_empty() || item.source_id.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "source kind and source ID are required",
+        ));
+    }
+    let size = i64::try_from(item.source_size)
+        .map_err(|_| StoreError::InvalidInput("source size exceeds SQLite's integer range"))?;
+    let created = timestamp(item.created_at)?;
+    let sql = format!(
+        "INSERT INTO items (id, source_kind, source_id, source_size, source_mtime, state, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'discovered', ?6, ?6) RETURNING {ITEM_COLUMNS}"
+    );
+    Ok(conn.query_row(
+        &sql,
+        params![
+            item.id.to_string(),
+            item.source_kind,
+            item.source_id,
+            size,
+            timestamp(item.source_mtime)?,
+            created
+        ],
+        ItemRecord::from_row,
+    )?)
+}
+
+fn set_paused(conn: &Connection, reason: Option<ErrorKind>) -> Result<(), StoreError> {
+    if reason.is_some_and(|kind| !kind.pauses_queue()) {
+        return Err(StoreError::InvalidInput(
+            "error kind cannot pause the queue",
+        ));
+    }
+    let changed = conn.execute(
+        "UPDATE queue_state SET paused_reason = ?1 WHERE id = 1",
+        [reason.map(error_kind_name).transpose()?],
+    )?;
+    if changed != 1 {
+        return Err(StoreError::Corrupt);
+    }
+    Ok(())
 }
 
 fn select_items(
@@ -342,6 +516,17 @@ fn update_item(
     from: BackupState,
     to: BackupState,
     patch: &TransitionPatch,
+) -> Result<ItemRecord, StoreError> {
+    update_item_guarded(conn, id, from, to, patch, None)
+}
+
+fn update_item_guarded(
+    conn: &Transaction<'_>,
+    id: Uuid,
+    from: BackupState,
+    to: BackupState,
+    patch: &TransitionPatch,
+    expected_job: Option<&str>,
 ) -> Result<ItemRecord, StoreError> {
     if patch
         .temp_path
@@ -380,6 +565,9 @@ fn update_item(
             ":at": at,
             ":local_sha256": hash.map(|hash| hash.to_string()),
             ":remote_path": patch.remote_path.as_ref().map(ToString::to_string),
+            ":original_remote_path": patch.original_remote_path.as_ref().map(ToString::to_string),
+            ":conflict_index": patch.conflict_index,
+            ":expected_job": expected_job,
             ":executor": patch.executor.map(Executor::as_str),
             ":temp_path": patch.temp_path.as_ref().map(ToString::to_string),
             ":external_job_id": patch.external_job_id,

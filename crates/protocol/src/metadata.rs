@@ -64,7 +64,8 @@ pub(crate) fn parse_length(text: &str) -> Option<u64> {
     }
 }
 
-pub(crate) fn parse_etag(text: &str) -> Option<String> {
+/// Accepts a WebDAV entity tag that is safe to use as an HTTP header value.
+pub fn parse_etag(text: &str) -> Option<String> {
     let text = text.trim_ascii();
     let tag = text.strip_prefix("W/").unwrap_or(text);
     let value = tag.strip_prefix('"')?.strip_suffix('"')?;
