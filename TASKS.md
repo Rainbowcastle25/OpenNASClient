@@ -234,7 +234,7 @@ Update `backup-state-machine.md` and `engine-contracts.md` wherever behaviour ch
 
 ---
 
-## P1-6: Review round 2 fixes (status: in-progress (Sol))
+## P1-6: Review round 2 fixes (status: done 8879532; Opus re-verified)
 
 These come from the round-2 review of `1c77c9b..4689881`. Read the **ADR-0009 Amendment 1** first. Each item needs a regression test that fails on the current code (named `r2_<n>_...`). This is the final review round before Gate B.
 
@@ -253,7 +253,7 @@ Update the docs (state machine, engine contracts, ADR-0009 cross-references) whe
 
 ---
 
-## P2-1: Gate B integration suite (status: todo; starts after P1-5 review round 2 is clean)
+## P2-1: Gate B integration suite (status: in-progress (Sol))
 
 **Goal:** the Gate B suite from the project brief, run as one command (`scripts/webdav-test-env.sh test`). It must be 100% green, with no ignored or skipped tests, no `allow-failure`, and no retries-until-green. Opus signs off Gate B only on this suite's real output.
 

@@ -159,3 +159,7 @@ Verified locally through mise with Rust 1.100.0 and the loopback Apache WebDAV f
 | 9 | The strengthened baseline run at `aaff9eb` had two failures and three passes. F3 failed on live takeover and F6 failed by expiring the post-snapshot job. Fake F1, trusted-hash F8 and the second-retry F9 already passed. Docker F1 ran separately and failed because it moved the replacement before re-uploading the original. All six pass with the fixes. |
 
 Schema v4 preserves diagnostic engine and item claim generations, removes the heartbeat, makes existing rescan obligations due, and adds rescan backoff, validated temp metadata and independent duplicate cleanup records. It clears old external quarantine validators captured after the write. The state machine, engine contracts, overview and ADR-0009 cross-references document the changes. The obsolete heartbeat-renewal test now exercises lock ownership and generation. The lost-MOVE cleanup fixture keeps the original temp content so it still matches the persisted PUT validator. The restore mount regression uses a publish seam that returns the cross-device error. Gate B sign-off remains with P2-1.
+
+## 2026-12-06: P1-6 verification (Opus)
+- Re-ran on 8879532: clippy `-D warnings` clean; unit tests 50 backup + 29 core + 10 protocol + 26 storage + 1 doctest passed; integration 6 backup + 8 smoke + 5 transport passed; 0 ignored. The engine lock uses `File::try_lock` (storage/src/lease.rs).
+- Review round 3 is deferred to the Gate B sign-off review, which covers the engine and the Gate B suite together. P2-1 delegated.
