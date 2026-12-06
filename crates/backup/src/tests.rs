@@ -21,6 +21,36 @@ type TestEngine = Engine<FakeTransport, ManualClock, ZeroJitter>;
 const ORIGINAL: &[u8] = b"original bytes";
 const DIFFERENT: &[u8] = b"modified bytes";
 
+#[tokio::test]
+async fn r3_2_paused_cleanup_keeps_a_failed_delete_pending_with_backoff() {
+    for reason in [ErrorKind::AuthRequired, ErrorKind::StorageFull] {
+        let f = Fixture::new().await;
+        let id = f.enqueue("photo.jpg", ORIGINAL).await;
+        f.dav.inject(Operation::Move, 1, Fault::Error(reason));
+        f.dav.inject(Operation::Delete, 1, Fault::Error(reason));
+        f.run().await;
+        let item = f.engine.item(id).await.unwrap();
+        let temp = item.temp_path.unwrap();
+        assert_eq!((item.state, item.attempt), (Interrupted, 0));
+        assert_eq!(item.cleanup_failures, 1);
+        assert_eq!(f.dav.calls(Operation::Delete).len(), 1);
+        assert_eq!(f.dav.bytes(&temp).as_deref(), Some(ORIGINAL));
+        assert_eq!(f.engine.status().await.unwrap().paused_reason, Some(reason));
+        f.run().await;
+        assert_eq!(f.dav.calls(Operation::Delete).len(), 1);
+        f.engine.clock.advance(Duration::seconds(2));
+        f.run().await;
+        assert_eq!(f.dav.calls(Operation::Delete).len(), 2);
+        assert_eq!(f.dav.bytes(&temp), None);
+        assert_eq!(f.engine.item(id).await.unwrap().temp_path, None);
+        assert_eq!(f.engine.status().await.unwrap().paused_reason, Some(reason));
+        f.engine.resume().await.unwrap();
+        f.run().await;
+        let final_item = f.engine.item(id).await.unwrap();
+        assert_eq!((final_item.state, final_item.attempt), (Verified, 0));
+    }
+}
+
 struct Fixture {
     engine: Arc<TestEngine>,
     dav: FakeTransport,

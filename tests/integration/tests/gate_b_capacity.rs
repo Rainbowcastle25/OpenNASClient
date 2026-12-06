@@ -1,5 +1,15 @@
 #![allow(clippy::unwrap_used)]
 
+#[allow(
+    dead_code,
+    reason = "The capacity binary uses only the completed-response pause"
+)]
+#[path = "../src/fault_proxy.rs"]
+mod fault_proxy;
+
+use std::{fs, sync::Arc};
+
+use fault_proxy::{Action, FaultProxy, Pause, Rule};
 use opennas_core::{ErrorKind, state::BackupState};
 use opennas_integration_tests::{Fixture, docker_webdav, generate, run};
 use reqwest::StatusCode;
@@ -50,10 +60,21 @@ impl Drop for FullTmpfs {
 }
 
 #[tokio::test]
-async fn real_tmpfs_exhaustion_returns_507_preserves_backups_and_resumes() {
+async fn r3_2_real_tmpfs_exhaustion_cleans_the_partial_before_resume() {
     let fixture = Fixture::new("full");
     let raw = fixture.env.raw();
-    let engine = fixture.engine();
+    let exhausted_put = Arc::new(Pause::default());
+    let proxy = FaultProxy::start(
+        &fixture.env,
+        vec![Rule::new(
+            "PUT",
+            "/dav/test/.opennas/tmp/*/*.part",
+            2,
+            Action::PauseAfterUpstreamCompletes(Arc::clone(&exhausted_put)),
+        )],
+    )
+    .await;
+    let engine = fixture.engine_to(proxy.url(), false);
     engine.start().await.unwrap();
     let original = "already-verified.bin";
     fixture.seed(original, b"remote bytes that must survive ENOSPC");
@@ -74,7 +95,23 @@ async fn real_tmpfs_exhaustion_returns_507_preserves_backups_and_resumes() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
-    assert_eq!(run(&engine).await.interrupted, 1);
+    let (summary, temp) = tokio::join!(run(&engine), async {
+        exhausted_put.reached().await;
+        let item = fixture.item(id);
+        assert_eq!(item.state, BackupState::Transferring);
+        let temp = item.temp_path.unwrap().to_string();
+        let hits = proxy.hits();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, format!("/dav/test/{temp}"));
+        assert_eq!(hits[0].upstream_status, Some(507));
+        let source = fs::read(fixture.source.join(name)).unwrap();
+        let partial = &source[..16 * 1024];
+        raw.seed(&temp, partial).await;
+        assert_eq!(raw.get(&temp).await.as_ref(), partial);
+        exhausted_put.release();
+        temp
+    });
+    assert_eq!(summary.interrupted, 1);
     assert_eq!(
         engine.status().await.unwrap().paused_reason,
         Some(ErrorKind::StorageFull)
@@ -83,7 +120,10 @@ async fn real_tmpfs_exhaustion_returns_507_preserves_backups_and_resumes() {
     assert_eq!(interrupted.state, BackupState::Interrupted);
     assert_eq!(interrupted.last_error_kind, Some(ErrorKind::StorageFull));
     assert_eq!(interrupted.attempt, 0);
-    assert!(interrupted.temp_path.is_some());
+    assert_eq!(
+        raw.propfind(&temp, "0").await.status(),
+        StatusCode::NOT_FOUND
+    );
     fixture.assert_no_temps().await;
     assert_eq!(raw.snapshot(&fixture.folder()).await, before);
     assert_eq!(fixture.item(original_id), verified_before);

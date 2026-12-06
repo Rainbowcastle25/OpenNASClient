@@ -219,7 +219,10 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             && self.item(item.id).await?.final_write_pending;
         let patch = self.transfer_error_patch(item, kind, final_write_pending);
         if patch.next_attempt_at.is_some() {
-            self.change(item, Interrupted, patch).await?;
+            let interrupted = self.change(item, Interrupted, patch).await?;
+            if kind.pauses_queue() {
+                self.clean_after_failure(&interrupted).await?;
+            }
             Ok(Interrupted)
         } else {
             let failed = self.change(item, Failed, patch).await?;

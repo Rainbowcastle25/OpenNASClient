@@ -538,16 +538,37 @@ impl Store {
         .next())
     }
 
-    pub fn ready_terminal_cleanup(
-        &self,
-        now: OffsetDateTime,
-    ) -> Result<Vec<ItemRecord>, StoreError> {
+    pub fn ready_temp_cleanup(&self, now: OffsetDateTime) -> Result<Vec<ItemRecord>, StoreError> {
         select_items(
             &self.conn,
-            "WHERE state IN ('failed', 'cancelled') AND temp_path IS NOT NULL
-            AND next_attempt_at <= ?1 ORDER BY next_attempt_at, id",
+            "WHERE temp_path IS NOT NULL AND next_attempt_at <= ?1 AND (
+                state IN ('failed', 'cancelled') OR (
+                    state = 'interrupted' AND EXISTS (
+                        SELECT 1 FROM queue_state WHERE id = 1 AND paused_reason IS NOT NULL
+                    )
+                )
+            ) ORDER BY next_attempt_at, id",
             [timestamp(now)?],
         )
+    }
+
+    pub fn resume_queue(&mut self, now: OffsetDateTime) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_lease(&tx, Some(self.lease.as_ref().ok_or(StoreError::LeaseLost)?))?;
+        // The user has addressed the pause. Retry the blocked cleanup with
+        // the current credentials/space instead of waiting out the old delay.
+        tx.execute(
+            "UPDATE items SET next_attempt_at = min(next_attempt_at, ?1)
+             WHERE state = 'interrupted' AND cleanup_failures > 0
+               AND last_error_kind IN ('auth_required', 'storage_full')
+               AND EXISTS (SELECT 1 FROM queue_state WHERE id = 1 AND paused_reason IS NOT NULL)",
+            [timestamp(now)?],
+        )?;
+        set_paused(&tx, None)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn pending_rescans(&self, now: OffsetDateTime) -> Result<Vec<ItemRecord>, StoreError> {

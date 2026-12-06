@@ -129,7 +129,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             }
         }
         let cancel = CancellationToken::new();
-        self.cleanup_terminal_temps(&cancel).await?;
+        self.cleanup_due_item_temps(&cancel).await?;
         self.cleanup_duplicate_temps(&cancel).await?;
         self.rescan_sources().await?;
         *recovered = true;
@@ -275,7 +275,8 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
     pub async fn resume(&self) -> Result<(), BackupError> {
         let _guard = self.lifecycle.lock().await;
         self.ensure_lease().await?;
-        self.db(|store| store.set_paused_reason(None)).await
+        let now = self.clock.now();
+        self.db(move |store| store.resume_queue(now)).await
     }
 
     pub async fn run_until_idle(
@@ -287,7 +288,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         let mut summary = RunSummary::default();
         while !cancel.is_cancelled() {
             self.expire_external().await?;
-            self.cleanup_terminal_temps(&cancel).await?;
+            self.cleanup_due_item_temps(&cancel).await?;
             self.rescan_sources().await?;
             if !self.paused().await? {
                 self.requeue_ready(&cancel, &mut summary).await?;
@@ -329,7 +330,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         require_recovery(*recovered)?;
         let mut summary = RunSummary::default();
         self.expire_external().await?;
-        self.cleanup_terminal_temps(&cancel).await?;
+        self.cleanup_due_item_temps(&cancel).await?;
         self.cleanup_duplicate_temps(&cancel).await?;
         self.rescan_sources().await?;
         self.drain_verification(&cancel, &mut summary).await?;
@@ -395,12 +396,9 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         Ok(())
     }
 
-    async fn cleanup_terminal_temps(&self, cancel: &CancellationToken) -> Result<(), BackupError> {
+    async fn cleanup_due_item_temps(&self, cancel: &CancellationToken) -> Result<(), BackupError> {
         let now = self.clock.now();
-        for item in self
-            .db(move |store| store.ready_terminal_cleanup(now))
-            .await?
-        {
+        for item in self.db(move |store| store.ready_temp_cleanup(now)).await? {
             if cancel.is_cancelled() {
                 break;
             }

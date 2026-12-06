@@ -35,11 +35,20 @@ use uuid::Uuid;
 pub enum Action {
     ResetAfterRequestBodyBytes(usize),
     DropResponseAfterUpstreamCompletes,
-    CorruptResponseBody { offset: usize },
-    CorruptRequestBody { offset: usize },
+    CorruptResponseBody {
+        offset: usize,
+    },
+    CorruptRequestBody {
+        offset: usize,
+    },
     Status(u16),
     AppendPropfindResponses(Vec<String>),
     PauseBeforeUpstream(Arc<Pause>),
+    #[allow(
+        dead_code,
+        reason = "Only the isolated capacity binary uses this pause"
+    )]
+    PauseAfterUpstreamCompletes(Arc<Pause>),
 }
 
 #[derive(Debug, Default)]
@@ -397,6 +406,11 @@ async fn proxy_request(
     }
     let mut headers = copied_headers(upstream.headers().clone());
     let body = match action {
+        Some(Action::PauseAfterUpstreamCompletes(pause)) => {
+            let bytes = upstream.bytes().await.map_err(io::Error::other)?;
+            pause.wait().await;
+            full(bytes)
+        }
         Some(Action::DropResponseAfterUpstreamCompletes) => {
             upstream.bytes().await.map_err(io::Error::other)?;
             return Err(io::Error::new(
