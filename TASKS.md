@@ -212,7 +212,7 @@ impl Engine {
 
 ---
 
-## P1-5: P1-4 review fixes (status: in-progress (Sol))
+## P1-5: P1-4 review fixes (status: done; round-2 findings in P1-6)
 
 These come from Opus plus the independent Sol High review of `a4f9c3e..7b0c1af`. Every item needs a regression test that fails on the current code and passes after the fix. Name each test after its finding (`f1_...` through `f10_...`). Read **ADR-0009** first, because it decides findings 1–3.
 
@@ -231,6 +231,25 @@ These come from Opus plus the independent Sol High review of `a4f9c3e..7b0c1af`.
 
 Update `backup-state-machine.md` and `engine-contracts.md` wherever behaviour changes, and keep the exhaustive transition test in sync.
 **Verification:** fmt, clippy, `cargo test --locked`, deny, `scripts/webdav-test-env.sh test`, then `down`. Report the counts and map each finding to its test.
+
+---
+
+## P1-6: Review round 2 fixes (status: in-progress (Sol))
+
+These come from the round-2 review of `1c77c9b..4689881`. Read the **ADR-0009 Amendment 1** first. Each item needs a regression test that fails on the current code (named `r2_<n>_...`). This is the final review round before Gate B.
+
+1. **External validator:** store the strong ETag from the PUT response (`report_external_outcome`) as `final_etag`. Never take a fresh PROPFIND as the validator for external uploads. With a weak or missing ETag, leave the object and re-plan. Test: a foreign replacement after the PUT and before the delayed callback is never moved.
+2. **OS lock instead of the heartbeat lease (Amendment 1):** `Engine::start` takes `try_lock` on `<db>.engine.lock` and holds it until drop. Recovery and temp cleanup only run while it's held. Remove expiry-based takeover. Tests: a second engine on the same DB gets `EngineBusy`; after the first engine is dropped, the second starts and recovers; an engine that was dropped and recreated in the same process works. Also: `cancel_item` validates ownership inside the cancellation transaction, and the storage exemption for external transitions is limited to `report_external_outcome`.
+3. **Duplicate-path cleanup isolation:** when the destination already holds matching bytes, the item goes to unowned verification even if deleting the temp object fails. The temp cleanup is persisted as its own obligation with backoff and never pauses the queue or fails the item.
+4. **Rescan settles correctly:** the rescan obligation is cleared only when the current source version is mapped to a `Verified`, `Queued` or in-flight row. A historical `Failed` row with the same hash is refreshed and re-queued atomically (but a `Cancelled` row stays cancelled).
+5. **Rescan backoff:** persist `rescan_due_at`. Repeated `SourceChanged` on the same source backs off with the retry policy, so a single `run_until_idle` terminates while a source keeps changing. Test: 12 forced changes → `run_until_idle` returns, and the item is scheduled in the future.
+6. **Snapshot-safe reconcile:** `reconcile_external` takes the candidate `(job_id, generation)` pairs captured **before** the OS query (`external_candidates()` → Swift queries the OS → `reconcile_external(candidates, active_ids)`), and expires only those. Test: a job planned after the snapshot isn't expired.
+7. **Integrity budget is independent of suffix planning:** a corrupt readback charges an integrity attempt even when the object is left in place and the item is re-planned to a new suffix. Test: repeated corrupt placements without validators stop at `MAX_ATTEMPTS`, ending `Failed(Integrity)`.
+8. **Restore across mounts:** stage in a private directory inside the **target's parent directory**, on the same filesystem as the target, keeping handle-based cleanup. Test: simulate `EXDEV` (inject the publish error through a test seam) or use a real tmpfs mount if one is available without root; otherwise use the seam.
+9. **Strengthen existing tests per the review:** F1 must replace the bytes **before** validator capture is complete where possible (the fake transport hook). F3 must use two engines and the real lock. F6 must use a snapshot taken before planning. F8's restore fixture must have trusted hashes so the truncation is what triggers the error. F9 must show a second cleanup retry succeeding while other items finish.
+
+Update the docs (state machine, engine contracts, ADR-0009 cross-references) where behaviour changed.
+**Verification:** fmt, clippy (default and all-features), `cargo test --locked`, deny, and `scripts/webdav-test-env.sh test` then `down`. Report the counts and map each item to its test and to its failure before the fix.
 
 ---
 
