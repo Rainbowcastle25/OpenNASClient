@@ -49,23 +49,23 @@ The transition table is exhaustive and tested. Every `(from, to)` pair among the
 
 ## Crash recovery (on engine start)
 
-`Engine::start` takes the SQLite engine lease and runs recovery before any worker starts. A heartbeat updates the lease every 30 seconds using the injected clock. A heartbeat older than two minutes permits another engine to take the lease and advance its generation. Every claim into `Transferring` or `Verifying` increments the item's claim generation. Transitions by a worker compare the item, previous state and claim generation. External outcomes also compare the OS job ID.
+`Engine::start` acquires an exclusive OS advisory lock on `<db-path>.engine.lock` before recovery. The lock is held until the engine drops or the process exits. A competing engine gets `BackupError::EngineBusy`. The SQLite owner ID and engine generation record the acquisition. Every claim into `Transferring` or `Verifying` increments the item's claim generation. Worker transactions check engine ownership, the previous state and the claim generation, including when cancelling. External outcome reporting checks the active OS job ID and claim generation in its own transaction and can run without the engine lock. [ADR-0009 Amendment 1](../decisions/0009-remote-ownership-and-engine-lease.md#amendment-1-2026-12-06-after-review-round-2)
 
 Recovery resets the active states in one transaction:
 
 1. Engine `Transferring` items become `Interrupted` with `CrashRecovery` and an immediate retry. Recovery reports their temp paths for cleanup. Failed temp deletes leave the references in place and schedule per-item cleanup with backoff.
-2. External `Transferring` items stay active unless older than the seven-day timeout. Each scheduler pass expires timed-out jobs. Reconciliation against an OS job list also expires missing jobs. Both operations preserve job ID and generation through the transition to `Interrupted`.
+2. External `Transferring` items stay active unless older than the seven-day timeout. Each scheduler pass expires timed-out jobs. Reconciliation expires missing jobs only when their job ID and generation match the candidates captured before querying the OS. Both operations preserve job ID and generation through the transition to `Interrupted`.
 3. `Verifying` becomes `Uploaded` while preserving any quarantine intent and its charged attempt.
-4. All other states remain as stored. Startup and scheduler passes process pending source rescans. A changed hash gets a fresh version. An unchanged hash refreshes size and mtime and moves the same failed item back to `Queued`.
+4. All other states remain as stored. Startup and scheduler passes process source rescans whose persisted due time has arrived. A new hash gets a fresh queued version. A historical failed version with the same hash is refreshed and re-queued atomically. An existing verified, queued or in-flight version settles the obligation. A cancelled version retains its state and the obligation stays pending.
 
-The engine records final-write intent before a MOVE. If the outcome is unknown, it stats and hashes the destination before failing an exhausted attempt or planning another upload. A match takes the unowned verify route. A different object remains in place. A retry that still has an attempt available moves to a conflict suffix.
+The engine records final-write intent before a MOVE. If the outcome is unknown, it stats and hashes the destination before failing an exhausted attempt or planning another upload. A match takes the unowned verify route and moves any outstanding temp cleanup into a separate obligation with its own backoff. A different object remains in place. A retry that still has an attempt available moves to a conflict suffix.
 
 ## Ownership rule for remote objects
 
-- The engine deletes only canonical UUID temp files in its own `.opennas/tmp/<device-id>/` directory. A sweep skips paths referenced by active transfers and pending cleanup in that store. Temp paths from schema v2 lack a device namespace and stay untouched.
-- A successful final MOVE or external 2xx records `owned_remote` and triggers an immediate PROPFIND for a strong `final_etag`. A final object is eligible for quarantine only through a no-overwrite MOVE with that stored ETag in `If-Match`.
+- The engine deletes only canonical UUID temp files in its own `.opennas/tmp/<device-id>/` directory. A sweep skips paths referenced by active transfers and pending cleanup in that store. Temp paths from schema v2 lack a device namespace and stay untouched. DELETE carries `If-Match` whenever a strong temp validator is known.
+- A successful final write records `owned_remote`. After an engine MOVE, an immediate PROPFIND supplies a strong `final_etag` when available. For external writes, only the strong ETag reported from the original PUT response can supply `final_etag`. Quarantine requires a no-overwrite MOVE with that stored ETag in `If-Match`.
 - Before a quarantine MOVE, the engine persists the intended destination and increments the integrity attempt. Retrying a lost response uses the same intent and charge. An absent source can settle the previous MOVE without issuing another.
-- If the write validator is missing or the quarantine MOVE gets 412, the object stays in place. The item records `orphaned_corrupt_path` and re-plans with a suffix when it has attempts left. Unowned verification candidates never qualify for quarantine.
+- If the write validator is missing or the quarantine MOVE gets 412, the object stays in place. The item records `orphaned_corrupt_path` and charges an integrity attempt if the mismatch has yet to be charged. It re-plans with a suffix while the attempt budget allows. The final charged attempt ends in `Failed(Integrity)`. Unowned verification candidates never qualify for quarantine.
 
 ## Retry policy (deterministic)
 
@@ -73,6 +73,7 @@ The engine records final-write intent before a MOVE. If the outcome is unknown, 
 - Backoff for `Transient`: `min(2s × 2^attempt, 15 min)`. Jitter comes from an injectable RNG, which is the zero RNG in tests. The maximum is 8 attempts, after which the item goes to `Failed`.
 - `AuthRequired` and `StorageFull` **pause the whole queue** (a queue-level `PausedReason`) instead of burning per-item attempts. Items go back to `Interrupted` with the attempt count unchanged.
 - `Conflict` triggers re-planning (a new name) without counting as an attempt. It is capped at 100 suffixes, after which the item goes to `Failed`.
+- The first source-change rescan is due immediately. Repeated source changes back off across versions of the same source using the retry policy. The replacement version inherits the rescan failure count until it verifies.
 - Time comes from an injectable `Clock` trait so tests are deterministic.
 
 Transient readback errors retain `Uploaded` and schedule the next verification using the same attempt budget. A cancellation token interrupts a transfer without consuming an attempt. An explicit per-item cancellation leaves any recorded temp scheduled for cleanup.

@@ -77,7 +77,7 @@ Filenames are preserved where possible. When a name collides with an existing re
 
 ## Concurrency model
 
-- SQLite is accessed through `rusqlite` on a dedicated blocking thread/connection pool (WAL mode, `synchronous=FULL` for state tables). Worker state changes compare the expected state and claim generation in one transaction. A renewable SQLite lease gives recovery and scheduling one coordinator per store.
+- SQLite is accessed through `rusqlite` on a dedicated blocking thread/connection pool (WAL mode, `synchronous=FULL` for state tables). Worker state changes compare the expected state and claim generation in one transaction. An OS advisory lock held by the engine gives recovery and scheduling one coordinator per store. External completion reporting uses a job-scoped SQLite transaction under [ADR-0009 Amendment 1](../decisions/0009-remote-ownership-and-engine-lease.md#amendment-1-2026-12-06-after-review-round-2).
 - Network I/O runs on Tokio. The scheduler claims and drains bounded batches (default 2, max 8).
 - Cancellation uses `tokio_util::sync::CancellationToken`. A cancelled transfer becomes `Interrupted` (retryable) or `Cancelled` (user intent). It is never left in `Transferring`.
 

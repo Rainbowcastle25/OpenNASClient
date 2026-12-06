@@ -131,3 +131,31 @@ The write validator follows ADR-0009 and comes from a separate PROPFIND. The tes
 - Round 1 (independent Sol High review of P1-4) found 10 defects, including quarantine of foreign files, a cross-device temp sweep, stale-worker commits and a restore staging race. ADR-0009 was written and P1-5 fixed all 10 (each with a regression test that failed before the fix). Opus re-ran: 103 unit + 1 doctest + 19 integration passed.
 - Round 2: the first attempt was blocked by the provider content filter and re-run with correctness-focused wording. It found 8 more defects (a delayed external callback validator, lease takeover under a live worker, rescan loops, a reconcile snapshot race, an integrity budget bypass, restore across mounts). ADR-0009 Amendment 1 replaces the heartbeat lease with an OS file lock. P1-6 delegated.
 - Gate B remains blocked on P1-6.
+
+## 2026-12-06: P1-6 round-two correctness fixes
+
+Verified locally through mise with Rust 1.100.0 and the loopback Apache WebDAV fixture.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` and `git diff --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
+| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | Passed. |
+| `cargo test --locked` | 115 unit tests passed (50 backup, 29 core, 10 protocol, 26 storage) plus 1 compile-fail doctest. 0 failed, 0 ignored. Both exhaustive state-pair tests passed. |
+| `cargo deny check` | Advisories, bans, licenses and sources passed. Six warnings covered duplicate versions of `base64`, `getrandom`, `io-lifetimes`, `syn` and `windows-sys`, and the unused `BSD-2-Clause` allowance. |
+| `scripts/webdav-test-env.sh test` | 19 passed (6 backup, 8 smoke, 5 protocol). 0 failed, 0 ignored. |
+| `scripts/webdav-test-env.sh down` | Passed. The fixture container and network were removed. |
+
+| Finding | Regression and result before the fix |
+| --- | --- |
+| 1 | `r2_1_delayed_external_callback_preserves_the_foreign_replacement` failed because the callback recorded the replacement's validator and quarantine moved it. The callback now uses only a strong validator from the original PUT response. |
+| 2 | `r2_2_live_engine_excludes_takeover_across_clock_jumps_then_releases_on_drop` failed on live takeover. `r2_2_non_holder_can_only_report_external_outcomes` first failed on cancellation and later exposed unguarded reconciliation. `r2_2_cleanup_preserves_a_replacement_of_the_validated_temp` failed because DELETE removed the replacement. The OS lock fences recovery and cancellation, callback writes are job-scoped, and temp DELETE honors a known strong validator. `r2_2_engine_lock_requires_ownership_and_persists_diagnostic_generation` also checks drop, reacquisition and generation in SQLite. |
+| 3 | `r2_3_duplicate_verifies_while_temp_cleanup_retries_across_restart` and `r2_3_lost_move_duplicate_verifies_despite_failed_temp_cleanup` failed with the matching item still `Interrupted`. The duplicate enters unowned verification with an independent durable temp cleanup obligation. |
+| 4 | `r2_4_rescan_refreshes_historical_failed_hash_and_preserves_cancellation` failed because the historical version stayed `Failed`. Rescan settlement re-queues eligible failed versions and refreshes source facts atomically. Cancelled versions stay cancelled. |
+| 5 | `r2_5_twelve_source_changes_back_off_and_each_scheduler_run_terminates` failed because one run chased all twelve changes. Repeated source changes persist their next due time and carry their backoff across versions. `r2_4_r2_5_v3_upgrade_preserves_pending_rescans_and_engine_generation` failed on the missing schema columns before v4. |
+| 6 | `r2_6_reconcile_does_not_expire_jobs_planned_after_the_snapshot` failed by expiring both jobs. Reconciliation now matches only missing job ID and generation pairs from the pre-query snapshot. |
+| 7 | `r2_7_corrupt_placements_without_a_validator_exhaust_the_integrity_budget` failed with `Verified` and attempt 0 after eight corrupt placements. A suffix re-plan charges the integrity failure and the eighth attempt ends in `Failed(Integrity)`. |
+| 8 | `r2_8_stages_beside_the_target_to_avoid_cross_device_publish` failed with injected `CrossesDevices`. Staging and publish now share the target parent directory and cleanup still uses the open handle. |
+| 9 | The strengthened baseline run at `aaff9eb` had two failures and three passes. F3 failed on live takeover and F6 failed by expiring the post-snapshot job. Fake F1, trusted-hash F8 and the second-retry F9 already passed. Docker F1 ran separately and failed because it moved the replacement before re-uploading the original. All six pass with the fixes. |
+
+Schema v4 preserves diagnostic engine and item claim generations, removes the heartbeat, makes existing rescan obligations due, and adds rescan backoff, validated temp metadata and independent duplicate cleanup records. It clears old external quarantine validators captured after the write. The state machine, engine contracts, overview and ADR-0009 cross-references document the changes. The obsolete heartbeat-renewal test now exercises lock ownership and generation. The lost-MOVE cleanup fixture keeps the original temp content so it still matches the persisted PUT validator. The restore mount regression uses a publish seam that returns the cross-device error. Gate B sign-off remains with P2-1.
