@@ -320,7 +320,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                 self.quarantine_and_retry(item, entry).await
             }
             Ok(Readback::Replaced) if item.owned_remote => self.orphan_corrupt(item).await,
-            Ok(Readback::Missing) if item.owned_remote => self.integrity_retry(item).await,
+            Ok(Readback::Missing) if item.owned_remote => self.settle_quarantine(item, false).await,
             Ok(Readback::Missing | Readback::Replaced | Readback::Different(_)) => {
                 self.requeue(item, true).await
             }
@@ -376,7 +376,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         let owned = OwnedRemoteObject::from_owned_record(path.clone(), transfer, item.owned_remote)
             .ok_or(BackupError::InvalidRecord)?;
         let dir = RemotePath::parse(".opennas/quarantine")?;
-        let current = if item.quarantine_path.is_some() {
+        let current = if item.quarantine_intent_path.is_some() {
             item.clone()
         } else {
             let prefix = if item.temp_path.is_some() {
@@ -397,7 +397,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                 .await?
         };
         let destination = current
-            .quarantine_path
+            .quarantine_intent_path
             .as_ref()
             .ok_or(BackupError::InvalidRecord)?;
         self.ensure_lease().await?;
@@ -406,9 +406,11 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             .quarantine_owned(owned, &entry, final_etag, destination)
             .await
         {
-            Ok(MoveOutcome::Moved) => self.integrity_retry(&current).await,
+            Ok(MoveOutcome::Moved) => self.settle_quarantine(&current, true).await,
             Ok(MoveOutcome::DestinationExists) => self.orphan_corrupt(&current).await,
-            Err(error) if error.status == Some(404) => self.integrity_retry(&current).await,
+            Err(error) if error.status == Some(404) => {
+                self.settle_quarantine(&current, false).await
+            }
             Err(error) => self.verification_error(&current, error.kind).await,
         }
     }
@@ -418,8 +420,57 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             .await
     }
 
-    async fn integrity_retry(&self, item: &ItemRecord) -> Result<BackupState, BackupError> {
+    async fn settle_quarantine(
+        &self,
+        item: &ItemRecord,
+        moved: bool,
+    ) -> Result<BackupState, BackupError> {
+        if let Some(path) = item.quarantine_intent_path.as_ref() {
+            if item.quarantine_path.as_ref() != Some(path) {
+                let retain = match self.should_retain_quarantine(item, path, moved).await {
+                    Ok(retain) => retain,
+                    Err(error) => return self.verification_error(item, error.kind()).await,
+                };
+                if retain {
+                    let snapshot = item.clone();
+                    let path = path.clone();
+                    let now = self.clock.now();
+                    self.db(move |store| store.retain_quarantine(&snapshot, now, &path))
+                        .await?;
+                }
+            }
+        }
         self.finish_integrity_attempt(item, None).await
+    }
+
+    async fn should_retain_quarantine(
+        &self,
+        item: &ItemRecord,
+        path: &RemotePath,
+        moved: bool,
+    ) -> Result<bool, BackupError> {
+        if moved && item.quarantine_path.is_none() {
+            return Ok(true);
+        }
+        // Check the destination after an ambiguous MOVE. A later quarantine can
+        // replace the retained path only if its bytes match the local version.
+        let Some(entry) = self
+            .transport
+            .stat(path)
+            .await?
+            .filter(|entry| !entry.is_dir)
+        else {
+            return Ok(false);
+        };
+        if item.quarantine_path.is_none() {
+            return Ok(true);
+        }
+        let (_, body) = match self.transport.get_entry_stream(&entry).await {
+            Err(error) if error.status == Some(404) => return Ok(false),
+            result => result?,
+        };
+        let hash = hash_body(body, item.source_size).await?;
+        Ok(hash.is_some() && hash == item.local_sha256)
     }
 
     async fn finish_integrity_attempt(
@@ -428,7 +479,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         orphaned_path: Option<RemotePath>,
     ) -> Result<BackupState, BackupError> {
         let mut patch = error_patch(self.clock.now(), ErrorKind::Integrity);
-        patch.charge_integrity_attempt = item.quarantine_path.is_none();
+        patch.charge_integrity_attempt = item.quarantine_intent_path.is_none();
         let attempt = item
             .attempt
             .saturating_add(u32::from(patch.charge_integrity_attempt));
@@ -452,7 +503,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                 Some(Duration::ZERO)
             }
             ErrorKind::Transient
-                if item.quarantine_path.is_some()
+                if item.quarantine_intent_path.is_some()
                     || item.attempt.saturating_add(1) < MAX_ATTEMPTS =>
             {
                 self.retry

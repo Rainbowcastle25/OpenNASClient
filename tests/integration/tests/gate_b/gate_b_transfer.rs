@@ -1,5 +1,8 @@
 use std::{fs, sync::Arc};
 
+use opennas_backup::{
+    BackupError, CancellationToken, RestoreOutcome, RestoreRequest, RestoreSelection,
+};
 use opennas_core::{ErrorKind, RemotePath, state::BackupState};
 use opennas_integration_tests::{Fixture, docker_webdav, generate, hash, hash_file, run};
 use opennas_protocol::Transport;
@@ -75,15 +78,25 @@ async fn r3_5_reset_mid_put_retries_once_and_sweep_leaves_no_partial_upload() {
 
 #[tokio::test]
 async fn corrupt_put_is_quarantined_with_a_strong_validator_and_reuploaded() {
-    assert_quarantine(true).await;
+    assert_quarantine(true, false).await;
 }
 
 #[tokio::test]
 async fn corrupt_verify_get_quarantines_an_intact_copy_and_restores_a_verified_final() {
-    assert_quarantine(false).await;
+    assert_quarantine(false, false).await;
 }
 
-async fn assert_quarantine(corrupt_put: bool) {
+#[tokio::test]
+async fn r3_3_restore_recovers_an_intact_quarantine_after_the_source_disappears() {
+    assert_quarantine(false, true).await;
+}
+
+#[tokio::test]
+async fn r3_3_restore_rejects_corrupt_quarantine_after_the_source_disappears() {
+    assert_quarantine(true, true).await;
+}
+
+async fn assert_quarantine(corrupt_put: bool, lose_source: bool) {
     let fixture = Fixture::new(if corrupt_put {
         "put-corruption"
     } else {
@@ -168,11 +181,21 @@ async fn assert_quarantine(corrupt_put: bool) {
         let present = raw.get(&final_path).await;
         assert!(present == expected_quarantine);
         assert_eq!(hash(&present), hash(&expected_quarantine));
-        let path = item.quarantine_path.unwrap().to_string();
+        let path = item.quarantine_intent_path.unwrap().to_string();
+        if lose_source {
+            fs::remove_file(&source).unwrap();
+        }
         quarantine_move.release();
         (path, validator)
     });
-    assert_eq!((summary.uploaded, summary.verified), (2, 1));
+    if lose_source {
+        assert_eq!(
+            (summary.uploaded, summary.verified, summary.failed),
+            (1, 0, 1)
+        );
+    } else {
+        assert_eq!((summary.uploaded, summary.verified), (2, 1));
+    }
     let item = fixture.item(id);
     assert_eq!(item.attempt, 1);
     assert!(item.orphaned_corrupt_path.is_none());
@@ -204,8 +227,48 @@ async fn assert_quarantine(corrupt_put: bool) {
     );
     let retained = raw.get(&quarantine_path).await;
     assert!(retained == expected_quarantine);
-    assert_eq!(hash(&retained) == hash_file(&source), !corrupt_put);
-    fixture.assert_backups(&[(id, name.as_str())]).await;
+    assert_eq!(item.quarantine_intent_path, None);
+    assert_eq!(
+        item.quarantine_path.as_ref().unwrap().to_string(),
+        quarantine_path
+    );
+    assert_eq!(item.quarantine_sha256, Some(hash(&original)));
+    if lose_source {
+        assert_eq!(item.state, BackupState::Failed);
+        assert_eq!(engine.status().await.unwrap().backed_up(), 0);
+        drop(engine);
+        let reopened = fixture.engine_to(proxy.url(), false);
+        reopened.start().await.unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let result = reopened
+            .restore(
+                RestoreRequest {
+                    selection: RestoreSelection::Items(vec![id]),
+                    dest_root: dest.path().to_owned(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        let restored = dest.path().join(final_path);
+        if corrupt_put {
+            assert!(matches!(result, Err(BackupError::Integrity)), "{result:?}");
+            assert!(!restored.exists());
+            assert_eq!(restored.parent().unwrap().read_dir().unwrap().count(), 0);
+        } else {
+            let summary = result.unwrap();
+            assert_eq!(summary.restored, 1);
+            assert_eq!(
+                summary.item_outcomes,
+                [(id, RestoreOutcome::RestoredFromQuarantine)]
+            );
+            assert_eq!(fs::read(&restored).unwrap(), original);
+            assert_eq!(hash_file(&restored), hash(&original));
+        }
+        assert_eq!(reopened.status().await.unwrap().backed_up(), 0);
+    } else {
+        assert_eq!(hash(&retained) == hash_file(&source), !corrupt_put);
+        fixture.assert_backups(&[(id, name.as_str())]).await;
+    }
     fixture.assert_no_temps().await;
 }
 

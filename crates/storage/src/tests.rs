@@ -982,6 +982,49 @@ fn r3_1_v4_migration_preserves_identity_with_an_unbound_destination() {
 }
 
 #[test]
+fn r3_3_v5_migration_preserves_pending_quarantine_and_its_attempt_charge() {
+    let db = TestDb::new();
+    let raw = Connection::open(db.path()).unwrap();
+    for schema in [
+        include_str!("schema_v1.sql"),
+        include_str!("schema_v2.sql"),
+        include_str!("schema_v3.sql"),
+        include_str!("schema_v4.sql"),
+        include_str!("schema_v5.sql"),
+    ] {
+        raw.execute_batch(schema).unwrap();
+    }
+    raw.execute("INSERT INTO schema_version VALUES (5)", [])
+        .unwrap();
+    raw.execute(
+        "INSERT INTO store_identity (id, device_id) VALUES (1, ?1)",
+        [Uuid::from_u128(21).to_string()],
+    )
+    .unwrap();
+    let id = Uuid::from_u128(22);
+    let at = timestamp(NOW).unwrap();
+    raw.execute(
+        "INSERT INTO items (id, source_kind, source_id, source_size, source_mtime,
+            local_sha256, remote_path, state, uploaded_at, attempt, quarantine_path, created_at, updated_at)
+         VALUES (?1, 'file', ?1, 1, ?2, ?3, 'device/file', 'uploaded', ?2, 1, '.opennas/quarantine/copy', ?2, ?2)",
+        params![id.to_string(), at, HASH.to_string()],
+    ).unwrap();
+    drop(raw);
+
+    let store = Store::open(db.path()).unwrap();
+    let metadata: (String, Option<String>, Option<String>) = store
+        .conn
+        .query_row(
+            "SELECT quarantine_intent_path, quarantine_path, quarantine_sha256 FROM items WHERE id = ?1",
+            [id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(metadata, (".opennas/quarantine/copy".into(), None, None));
+    assert_eq!(store.get(id).unwrap().unwrap().attempt, 1);
+}
+
+#[test]
 fn f2_f3_v2_migration_persists_identity_and_initializes_claim_facts() {
     let db = TestDb::new();
     let raw = Connection::open(db.path()).unwrap();
@@ -1025,7 +1068,7 @@ fn f2_f3_v2_migration_persists_identity_and_initializes_claim_facts() {
         .conn
         .query_row(
             "SELECT claim_generation, final_etag, orphaned_corrupt_path, needs_rescan,
-                final_write_pending, quarantine_path, cleanup_failures FROM items WHERE id = ?1",
+                final_write_pending, quarantine_intent_path, cleanup_failures FROM items WHERE id = ?1",
             [id],
             |row| {
                 Ok((

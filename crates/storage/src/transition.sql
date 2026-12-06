@@ -19,7 +19,8 @@ UPDATE items SET
         WHEN :to IN ('queued', 'uploaded', 'failed', 'cancelled') OR :last_error_kind = 'conflict' THEN 0
         ELSE final_write_pending
     END,
-    quarantine_path = CASE WHEN :to IN ('queued', 'failed', 'verified') THEN NULL ELSE quarantine_path END,
+    quarantine_intent_path = CASE
+        WHEN :to IN ('queued', 'failed', 'verified') THEN NULL ELSE quarantine_intent_path END,
     cleanup_failures = CASE WHEN :to = 'queued' THEN 0 ELSE cleanup_failures END,
     local_sha256 = coalesce(local_sha256, :local_sha256),
     remote_path = CASE WHEN :to = 'queued' THEN coalesce(:remote_path, remote_path) ELSE remote_path END,
@@ -30,11 +31,11 @@ UPDATE items SET
         WHEN :charge_integrity_attempt THEN attempt + 1
         WHEN :to = 'queued' AND :from = 'failed' THEN 0
         WHEN :to = 'queued' AND (
-            (:from = 'verifying' AND quarantine_path IS NULL AND :last_error_kind IS NOT 'conflict') OR (
+            (:from = 'verifying' AND quarantine_intent_path IS NULL AND :last_error_kind IS NOT 'conflict') OR (
                 :from = 'interrupted' AND last_error_kind NOT IN ('auth_required', 'storage_full', 'conflict', 'cancelled')
             )
         ) THEN attempt + 1
-        WHEN :from = 'verifying' AND :to = 'uploaded' AND :last_error_kind = 'transient' AND quarantine_path IS NULL THEN attempt + 1
+        WHEN :from = 'verifying' AND :to = 'uploaded' AND :last_error_kind = 'transient' AND quarantine_intent_path IS NULL THEN attempt + 1
         ELSE attempt
     END,
     temp_path = CASE :to WHEN 'queued' THEN NULL WHEN 'transferring' THEN :temp_path ELSE temp_path END,

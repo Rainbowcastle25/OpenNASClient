@@ -43,6 +43,14 @@ pub enum RestoreSelection {
 pub struct RestoreSummary {
     pub restored: usize,
     pub already_present: usize,
+    pub item_outcomes: Vec<(ItemId, RestoreOutcome)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    Restored,
+    RestoredFromQuarantine,
+    AlreadyPresent,
 }
 
 impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
@@ -63,18 +71,39 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             RestoreSelection::Items(ids) => {
                 for id in ids {
                     let item = self.item(id).await?;
-                    if item.state != Verified {
-                        return Err(BackupError::ItemUnavailable);
-                    }
+                    let (quarantine, hash) = if item.state == Verified {
+                        (
+                            None,
+                            item.verified_sha256.ok_or(BackupError::InvalidRecord)?,
+                        )
+                    } else {
+                        let quarantine = item
+                            .quarantine_path
+                            .as_ref()
+                            .ok_or(BackupError::ItemUnavailable)?;
+                        let hash = item.local_sha256.ok_or(BackupError::InvalidRecord)?;
+                        if item.quarantine_sha256 != Some(hash) {
+                            return Err(BackupError::InvalidRecord);
+                        }
+                        (Some(quarantine), hash)
+                    };
                     let path = required_path(&item)?;
-                    let hash = item.verified_sha256.ok_or(BackupError::InvalidRecord)?;
+                    let remote = quarantine.unwrap_or(path);
                     let entry = tokio::select! {
                         biased;
                         () = cancel.cancelled() => return Err(BackupError::Cancelled),
-                        entry = self.transport.stat(path) => entry?.ok_or(BackupError::ItemUnavailable)?,
+                        entry = self.transport.stat(remote) => entry?.ok_or(BackupError::ItemUnavailable)?,
                     };
-                    self.restore_entry(&root, &entry, path, hash, &cancel, &mut summary)
+                    let restored = self
+                        .restore_entry(&root, &entry, path, hash, &cancel)
                         .await?;
+                    summary.record(restored);
+                    let outcome = match (restored, item.state) {
+                        (true, Verified) => RestoreOutcome::Restored,
+                        (true, _) => RestoreOutcome::RestoredFromQuarantine,
+                        (false, _) => RestoreOutcome::AlreadyPresent,
+                    };
+                    summary.item_outcomes.push((id, outcome));
                 }
             }
             RestoreSelection::RemoteDirectory {
@@ -112,15 +141,10 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                                         .ok_or(BackupError::Integrity)?
                                 }
                             };
-                            self.restore_entry(
-                                &root,
-                                &entry,
-                                &entry.path,
-                                hash,
-                                &cancel,
-                                &mut summary,
-                            )
-                            .await?;
+                            let restored = self
+                                .restore_entry(&root, &entry, &entry.path, hash, &cancel)
+                                .await?;
+                            summary.record(restored);
                         }
                     }
                 }
@@ -136,8 +160,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         path: &RemotePath,
         expected: ContentHash,
         cancel: &CancellationToken,
-        summary: &mut RestoreSummary,
-    ) -> Result<(), BackupError> {
+    ) -> Result<bool, BackupError> {
         if entry.is_dir {
             return Err(BackupError::InvalidRecord);
         }
@@ -171,12 +194,17 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         drop(file);
         let path = path.clone();
         let cancel = cancel.clone();
-        if blocking(move || temp.persist_noclobber(&path, expected, &cancel)).await? {
-            summary.restored += 1;
+        blocking(move || temp.persist_noclobber(&path, expected, &cancel)).await
+    }
+}
+
+impl RestoreSummary {
+    fn record(&mut self, restored: bool) {
+        if restored {
+            self.restored += 1;
         } else {
-            summary.already_present += 1;
+            self.already_present += 1;
         }
-        Ok(())
     }
 }
 

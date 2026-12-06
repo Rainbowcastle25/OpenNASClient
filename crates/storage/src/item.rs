@@ -10,7 +10,8 @@ pub(crate) const ITEM_COLUMNS: &str = "id, source_kind, source_id, source_size, 
     owned_remote, etag, last_error_kind, last_error_message, next_attempt_at, claimed_at,
     uploaded_at, verified_at, verified_sha256, created_at, updated_at,
     original_remote_path, conflict_index, final_etag, orphaned_corrupt_path,
-    claim_generation, final_write_pending, needs_rescan, quarantine_path, cleanup_failures,
+    claim_generation, final_write_pending, needs_rescan, quarantine_intent_path,
+    quarantine_path, quarantine_sha256, cleanup_failures,
     temp_etag, rescan_due_at, rescan_failures";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,7 +97,9 @@ pub struct ItemRecord {
     pub needs_rescan: bool,
     pub rescan_due_at: Option<OffsetDateTime>,
     pub rescan_failures: u32,
+    pub quarantine_intent_path: Option<RemotePath>,
     pub quarantine_path: Option<RemotePath>,
+    pub quarantine_sha256: Option<ContentHash>,
     pub cleanup_failures: u32,
     pub last_error_kind: Option<ErrorKind>,
     pub last_error_message: Option<SanitizedErrorMessage>,
@@ -136,7 +139,9 @@ impl ItemRecord {
             needs_rescan: row.get("needs_rescan")?,
             rescan_due_at: optional(row, "rescan_due_at", parse_time)?,
             rescan_failures: row.get("rescan_failures")?,
+            quarantine_intent_path: optional(row, "quarantine_intent_path", parse_path)?,
             quarantine_path: optional(row, "quarantine_path", parse_path)?,
+            quarantine_sha256: optional(row, "quarantine_sha256", |s| s.parse().ok())?,
             cleanup_failures: row.get("cleanup_failures")?,
             last_error_kind: optional(row, "last_error_kind", parse_error_kind)?,
             last_error_message: row.get("last_error_message").map(|s: Option<String>| {

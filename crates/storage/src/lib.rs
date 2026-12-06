@@ -464,9 +464,33 @@ impl Store {
         now: OffsetDateTime,
         path: &RemotePath,
     ) -> Result<ItemRecord, StoreError> {
-        self.edit_snapshot(item, now,
-            "quarantine_path = coalesce(quarantine_path, ?6), attempt = attempt + (quarantine_path IS NULL)",
-            path.to_string())
+        self.edit_snapshot(
+            item,
+            now,
+            "quarantine_intent_path = coalesce(quarantine_intent_path, ?6),
+             attempt = attempt + (quarantine_intent_path IS NULL)",
+            path.to_string(),
+        )
+    }
+
+    pub fn retain_quarantine(
+        &mut self,
+        item: &ItemRecord,
+        now: OffsetDateTime,
+        path: &RemotePath,
+    ) -> Result<ItemRecord, StoreError> {
+        if item.state != Verifying
+            || item.quarantine_intent_path.as_ref() != Some(path)
+            || item.local_sha256.is_none()
+        {
+            return Err(StoreError::InvalidInput("invalid quarantine completion"));
+        }
+        self.edit_snapshot(
+            item,
+            now,
+            "quarantine_path = ?6, quarantine_sha256 = local_sha256",
+            path.to_string(),
+        )
     }
 
     pub fn defer_interruption(

@@ -1230,7 +1230,7 @@ async fn f10_lost_quarantine_response_does_not_charge_twice() {
     f.run().await;
     let pending = f.engine.item(id).await.unwrap();
     assert_eq!((pending.state, pending.attempt), (Uploaded, 1));
-    let quarantined = pending.quarantine_path.unwrap();
+    let quarantined = pending.quarantine_intent_path.unwrap();
     assert_eq!(f.dav.bytes(&quarantined).as_deref(), Some(DIFFERENT));
     let next = f.another_engine();
     drop(f.engine);
@@ -1239,7 +1239,9 @@ async fn f10_lost_quarantine_response_does_not_charge_twice() {
     next.run_until_idle(CancellationToken::new()).await.unwrap();
     let verified = next.item(id).await.unwrap();
     assert_eq!((verified.state, verified.attempt), (Verified, 1));
-    assert_eq!(verified.quarantine_path, None);
+    assert_eq!(verified.quarantine_intent_path, None);
+    assert_eq!(verified.quarantine_path, Some(quarantined));
+    assert_eq!(verified.quarantine_sha256, verified.local_sha256);
     assert_eq!(f.dav.calls(Operation::Quarantine).len(), 1);
 }
 
