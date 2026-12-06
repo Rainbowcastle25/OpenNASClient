@@ -167,7 +167,7 @@ WebDAV client implementation, SQLite, hashing, and any app or UI code. Don't cre
 
 ---
 
-## P1-4: opennas-backup engine (status: in-progress (Sol))
+## P1-4: opennas-backup engine (status: review: fixes required, see P1-5)
 
 **Spec:** `docs/architecture/engine-contracts.md` (section "P1-4 / P2"), `backup-state-machine.md` (transitions, recovery, ownership rule, retry policy), and ADR-0002 (write protocol, verification). This is the data-integrity core, so correctness beats features.
 
@@ -209,6 +209,28 @@ impl Engine {
 
 **Verification:** fmt, clippy, `cargo test --locked`, deny, `scripts/webdav-test-env.sh test`. Report the counts.
 **Out of scope:** FFI and UI. Photo-library specifics (Live Photo pairing) come later, but don't preclude them: the source is identified by `(source_kind, source_id)`.
+
+---
+
+## P1-5: P1-4 review fixes (status: in-progress (Sol))
+
+These come from Opus plus the independent Sol High review of `a4f9c3e..7b0c1af`. Every item needs a regression test that fails on the current code and passes after the fix. Name each test after its finding (`f1_...` through `f10_...`). Read **ADR-0009** first, because it decides findings 1–3.
+
+1. **Quarantine ownership (ADR-0009 §1).** Persist a strong `final_etag` from a PROPFIND right after the successful MOVE or external 2xx. Quarantine only via `MOVE` + `If-Match: final_etag`. With no validator, or on a 412, leave the object in place, set `orphaned_corrupt_path`, and re-plan with a suffix. Tests: a foreign replacement before verification (with and without ETags) is never moved, using both the fake transport and Docker.
+2. **Device-scoped temp sweep (ADR-0009 §2).** Use `.opennas/tmp/<device-id>/`, sweep only your own directory, and keep `device_id` in a `store_identity` table. Test: two stores share one fake remote, and B's sweep never touches A's in-flight temp object, even when A's object has a UUID name.
+3. **Engine lease and claim generation (ADR-0009 §3–4).** Add the lease (take on start, heartbeat via the injected clock, recover only while holding it) and add `claim_generation` to every worker CAS. Test: worker A's late `Uploaded` commit after B has recovered and reclaimed the item is rejected, and the item ends up in a correct state.
+4. **Restore staging.** Stage inside a private directory `dest_root/.opennas-restore-<uuid>/`, created with mode 0700 on Unix and with no-follow, then publish from there. `Drop` cleanup removes only the private dir it created, by handle. Test: replacing the staging entry between verify and publish makes the restore fail, not publish. Same-user attackers are out of scope (threat model T3/T10), so document the residual risk.
+5. **Unknown final-write outcome before the retry limit.** Before applying `MAX_ATTEMPTS` → `Failed` after an attempt whose MOVE outcome is unknown (transport error after sending, cancellation, or crash), stat and hash the final path. If it matches, take the unowned verify route.
+6. **Runtime external expiry.** Add `expire_external(now)`, called on every scheduler pass, and `reconcile_external(active_job_ids: &[String])` for the Swift side, which expires claims whose job isn't in the OS list. Both CAS on job id and generation. Remove the test's private-flag reset.
+7. **Source-change re-plan obligation.** Persist the obligation durably with the `Failed(SourceChanged)` transition: set `needs_rescan = 1` in the same transaction. Startup and each scheduler pass re-enqueue any rows flagged for rescan. If the content hash is unchanged (mtime-only change), re-queue the same row with refreshed source facts instead of failing it permanently. Allow `Failed → Queued` for this system path (the state machine already permits `Failed → Queued`; document it as "explicit user retry **or** rescan obligation").
+8. **Listing truncation.** `ListOutcome` gets a `truncated: bool`. Directory restore returns an explicit `BackupError::ListingTruncated` (no silent partial success).
+9. **Cleanup failure isolation.** A failed temp DELETE keeps the temp reference on that item, schedules that item's retry with backoff, and the scheduler carries on claiming other items.
+10. **Quarantine attempt accounting.** Persist the integrity attempt increment and quarantine intent **before** the quarantine MOVE, so a lost response doesn't charge a second attempt.
+
+**Accepted residual risks (document them in `docs/security/threat-model.md` under T3/T4 and in tech-debt, not as code):** concurrent directory relocation by a same-user process during source reads or restore, and pre-v2 external job id reuse (no released v1 databases exist).
+
+Update `backup-state-machine.md` and `engine-contracts.md` wherever behaviour changes, and keep the exhaustive transition test in sync.
+**Verification:** fmt, clippy, `cargo test --locked`, deny, `scripts/webdav-test-env.sh test`, then `down`. Report the counts and map each finding to its test.
 
 ---
 

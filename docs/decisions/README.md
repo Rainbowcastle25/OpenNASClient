@@ -12,3 +12,4 @@ Format: Context / Decision / Consequences. Status is one of Proposed, Accepted o
 | [0006](0006-desktop-ui-svelte.md) | Desktop UI: Tauri 2 + Svelte 5 | Accepted |
 | [0007](0007-webdav-test-server.md) | Isolated WebDAV test server: Apache httpd mod_dav | Accepted |
 | [0008](0008-supply-chain-ci.md) | Supply chain and CI policy | Accepted |
+| [0009](0009-remote-ownership-and-engine-lease.md) | Remote ownership proof, engine lease, claim generations | Accepted |
