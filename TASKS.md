@@ -152,7 +152,7 @@ WebDAV client implementation, SQLite, hashing, and any app or UI code. Don't cre
 
 ---
 
-## P1-3: opennas-protocol WebDAV transport (status: in-progress (Sol B))
+## P1-3: opennas-protocol WebDAV transport (status: done, reviewed by Opus 2026-12-06; merged c471450)
 
 **Spec:** `docs/architecture/engine-contracts.md`, section "P1-3", plus ADR-0002 and ADR-0003. Security-sensitive: TLS verifier, XML parsing, href validation.
 **Files:** `crates/protocol/src/**`, and `tests/integration/tests/webdav_transport.rs`. Deps: `reqwest` (rustls, stream; no default features), `rustls`, `rustls-platform-verifier`, `quick-xml`, `bytes`, `futures-util`, `tokio`, `subtle` (or ring constant-time compare), `tracing`. Don't touch storage or backup.
@@ -164,6 +164,51 @@ WebDAV client implementation, SQLite, hashing, and any app or UI code. Don't cre
 - A 401 maps to `AuthRequired`, and a 507 (exhaust the 64 MiB tmpfs with a streamed body) maps to `StorageFull`.
 **Integration tests** (Docker): stat, list, ensure_dir_all (nested, idempotent), streaming put/get of a 20 MiB deterministic body without buffering it whole, `move_no_overwrite` → `DestinationExists`, PUT `IfNoneMatch` → conflict, `delete_owned` limited to temp paths, auth failure, the TLS pin cases, and storage full. Clean up after each test, and make sure tests that fill the disk can't break others: run them serially in one test, or use the `opennas-other` root.
 **Verification:** fmt, clippy, unit tests, deny, `scripts/webdav-test-env.sh test`.
+
+---
+
+## P1-4: opennas-backup engine (status: in-progress (Sol))
+
+**Spec:** `docs/architecture/engine-contracts.md` (section "P1-4 / P2"), `backup-state-machine.md` (transitions, recovery, ownership rule, retry policy), and ADR-0002 (write protocol, verification). This is the data-integrity core, so correctness beats features.
+
+**Files:** `crates/backup/src/**`, `tests/integration/tests/backup_*.rs`. Deps: `tokio` (rt, sync, fs, io-util, macros), `tokio-util` (CancellationToken), `tempfile` (restore, `persist_noclobber`), `futures-util`, `tracing`, `uuid`, `time`. The engine uses `Store` through `tokio::task::spawn_blocking` or a dedicated actor thread. Never hold a SQLite borrow across an `.await`.
+
+**API (indicative):**
+```rust
+pub struct Engine<T: Transport, C: Clock, J: JitterRng> { .. }
+impl Engine {
+  pub fn new(store: Store, transport: T, clock: C, jitter: J, cfg: EngineConfig) -> Self; // cfg: device_id, device_label, concurrency (1..=8, default 2)
+  pub async fn recover(&self) -> Result<RecoveryReport, BackupError>;          // MUST run before any worker; deletes reported temp objects (best effort, logged)
+  pub async fn enqueue_file(&self, source_root: &Path, rel: &Path) -> Result<ItemId, BackupError>;
+  pub async fn run_until_idle(&self, cancel: CancellationToken) -> Result<RunSummary, BackupError>;
+  pub async fn verify_pending(&self, cancel: CancellationToken) -> Result<RunSummary, BackupError>;
+  pub async fn restore(&self, req: RestoreRequest, cancel: CancellationToken) -> Result<RestoreSummary, BackupError>;
+  pub async fn sweep_temp(&self) -> Result<usize, BackupError>;                // delete .opennas/tmp/*.part not referenced by a live item
+  pub async fn status(&self) -> Result<StatusSnapshot, BackupError>;           // counts_by_state, paused_reason
+  // external executor (iOS), see engine-contracts.md
+  pub async fn plan_external(&self, item: ItemId, job_id: &str) -> Result<TransferPlan, BackupError>;
+  pub async fn report_external_outcome(&self, job_id: &str, status: u16, etag: Option<String>) -> Result<(), BackupError>;
+}
+```
+`Engine` must be `Send + Sync`, usable behind `Arc`, so Tauri and UniFFI can wrap it later.
+
+**Invariants (each needs a unit test using an in-memory fake `Transport` in `crates/backup/src/testing.rs`, `#[cfg(any(test, feature = "test-util"))]`, which can inject failures per operation and per call count):**
+1. Only `Verified` counts as backed up. A 2xx from MOVE gives `Uploaded`, and nothing more.
+2. Never overwrite. Final placement uses only `move_no_overwrite`. On `DestinationExists`, stat the destination and stream-hash it. An equal hash means the item takes the identical-file route: `owned_remote` stays false, the item is `Verifying`, then `Verified`, and the temp object is deleted. A different hash means pick the next conflict suffix via `RemotePath::with_conflict_suffix`, persist the re-plan **before** retrying, and don't increment the attempt count. Stop at 100 suffixes and fail.
+3. Before re-queueing out of `Interrupted` (and after crash recovery), delete the old temp object if one is known. The planner first stats the final path: if a matching hash is found, go to `Verifying`; if a different one is found, re-plan the suffix.
+4. Source safety: re-stat before upload, hash on the fly during PUT, and compare with `local_sha256` after PUT and before MOVE. On mismatch, delete the temp object and mark the item `Failed(SourceChanged)`, then enqueue a new item for the new content. Never MOVE bytes that weren't verified locally. Desktop sources don't follow symlinks (`symlink_metadata`), and the canonical path must stay under `source_root`.
+5. Verification streams a GET of the final path (the exact href) and hashes it. Mismatch on an owned object: `move_no_overwrite` it into `.opennas/quarantine/<transfer-uuid>-<name>`, then `Verifying → Queued` with attempt + 1. Mismatch on a non-owned object (the identical-candidate route) must **never** move or delete it: re-plan with a suffix instead.
+6. Retry follows `backup-state-machine.md`. `AuthRequired` and `StorageFull` set the queue's paused reason and stop claiming (resuming needs an explicit `resume()` API call). Backoff uses the injected clock and jitter. Tests are deterministic, and nothing sleeps for synchronization (use a `ManualClock` plus an explicit "advance and run" loop).
+7. Cancellation: after `cancel.cancel()`, every in-flight item ends up `Interrupted` (or `Cancelled` through the explicit `cancel_item` API). None is left in `Transferring` once `run_until_idle` returns.
+8. Concurrency: N workers never process the same item (storage CAS), and two items targeting the same final name both end up `Verified` under distinct names.
+9. Restore: write into `dest_root` through a temp file in the same directory, hash it, and compare with `verified_sha256`. On a match, `persist_noclobber`. If the target exists, skip it when the hash is equal, otherwise write `name (n).ext`. Refuse to traverse through symlinks in `dest_root` (`symlink_metadata` on each component). Only `Verified` items are restorable by item id. Remote directory restore uses `list` with exact hrefs and `to_local_relative()`.
+10. External executor: `plan_external` claims the item with `ClaimExecutor::External` and returns `PUT` to the final URL with headers `If-None-Match: *` and `X-OpenNAS-Transfer-Id`. The plan never contains credentials (the Swift side adds auth). `report_external_outcome` matches by **job id**, and an unknown or stale job id is a no-op (logged). A 2xx gives `Uploaded` with `owned_remote = true`. A 412 means stat and hash: equal goes to `Verifying` (not owned), different re-plans. Other statuses map through `ErrorKind::from_http_status`.
+11. Error messages persisted to the DB are sanitized: no URLs with credentials, no auth headers.
+
+**Integration tests (Docker; one happy path per area, the full Gate B matrix is P2-1):** upload, verify and restore a 5 MiB deterministic file with byte equality. Two files with the same name and different content get distinct names. The identical file is deduplicated. Bad credentials pause the queue.
+
+**Verification:** fmt, clippy, `cargo test --locked`, deny, `scripts/webdav-test-env.sh test`. Report the counts.
+**Out of scope:** FFI and UI. Photo-library specifics (Live Photo pairing) come later, but don't preclude them: the source is identified by `(source_kind, source_id)`.
 
 ---
 

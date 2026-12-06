@@ -70,3 +70,8 @@ The two seeded path properties each ran 512 cases. Adversarial unit cases cover 
 - Merged p1-2-storage (5618f29) fast-forward. Reviewed the schema CHECK constraints (required facts per state, `verified_sha256 = local_sha256` enforced in SQL), CAS transition SQL, IMMEDIATE-transaction claim and recovery, and the append-only event triggers.
 - Re-ran `cargo test --locked`: 28 core + 20 storage unit tests + 1 doctest passed, 0 ignored.
 - Notes carried into P1-4: (a) `Interrupted → Queued` clears `temp_path`, so the backup crate must delete the temp object (or record it) before re-queueing, and must also run a periodic sweep of `.opennas/tmp/` for orphaned `.part` files not referenced by any live item; (b) a late external OS callback must be matched by `external_job_id`, not just the item id.
+
+## 2026-12-06: P1-3 review and merge (Opus)
+- Reviewed the pinned-leaf verifier (constant-time fingerprint check, validity dates, TLS 1.2/1.3 handshake signatures verified via ring provider algorithms), redirects disabled, multistatus body cap, exact-href preservation, `OwnedRemoteObject` restriction.
+- Merged p1-3-protocol (resolved Cargo.toml conflict, regenerated lockfile). Verification on the merged tree: fmt ok; clippy `-D warnings` clean; unit tests 28 core + 9 protocol + 20 storage + 1 doctest passed; `cargo deny check`: advisories/bans/licenses/sources ok; `scripts/webdav-test-env.sh test`: 8 smoke + 5 transport passed, 0 ignored (507 storage-full confirmed).
+- **Phase 1 foundations complete.** P1-4 (backup engine) delegated.
