@@ -1,0 +1,38 @@
+[package]
+name = "opennas-desktop"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2.7", features = [] }
+
+[dependencies]
+base64 = "0.22"
+futures-util.workspace = true
+opennas-backup = { path = "../../../crates/backup" }
+opennas-core = { path = "../../../crates/core" }
+opennas-protocol = { path = "../../../crates/protocol" }
+opennas-storage = { path = "../../../crates/storage" }
+rfd = "0.17"
+rpassword = "7.5"
+serde.workspace = true
+tauri = { version = "2.12", features = [] }
+time.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+url.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]

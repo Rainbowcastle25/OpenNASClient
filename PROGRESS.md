@@ -221,3 +221,23 @@ Both DELETE mutations were reverted. Schema v5 adds destination binding for lega
 ## 2026-12-06: Phase 3 started (Opus)
 - P3-1 UniFFI bindings merged (4ab12b1). Opus re-ran on the merged tree: clippy `--all-features -D warnings` clean; 127 unit tests passed; `scripts/webdav-test-env.sh test` 47 passed; 0 ignored. Swift sources generate on Linux. **Swift compile, XCFramework and simulator: unverified** (no macOS here, nothing pushed).
 - P3-0 mockup `design-mockups/opennas-v1.html` (icon-first, Blueprint) is waiting on Rain's approval. No production UI code until approved (Rain's design rule).
+
+## 2026-12-06: P3-2 Desktop File Workspace
+
+The approved text-led File Workspace is implemented in Tauri 2 and Svelte 5. The Rust host uses the system credential store, existing HTTPS WebDAV transport, and backup engine for file browsing, bounded previews, backups, and verified restores. The desktop workspace also filters the open folder by media type and displays queue status and engine alerts.
+
+| Command | Result |
+|---|---|
+| `npm ci` and `npm run check` in `apps/desktop` | Passed. Svelte reported 0 errors and 0 warnings. |
+| `npm run tauri -- build --debug --no-bundle --ci -- --locked` | Frontend build and Linux desktop binary passed. |
+| `cargo fmt --all --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
+| `cargo test --locked` | 127 passed including 1 doctest, 0 failed, 0 ignored. |
+| `cargo deny check` | Advisories, bans, licenses and sources passed, with warnings for duplicate versions and an unused license allowance. |
+| `scripts/webdav-test-env.sh test` | 47 passed, 0 failed, 0 ignored. |
+| `actionlint .github/workflows/rust.yml` | Passed. |
+| `npm audit` in `apps/desktop` | 0 vulnerabilities reported. |
+
+The Linux desktop smoke used the native credential store and file pickers with the Docker fixture. It connected over HTTPS, browsed the collection, uploaded and verified a PNG, reopened the app with the persisted verified record, and restored the PNG. The restored SHA-256 matched both the original and verified hashes in SQLite. `scripts/webdav-test-env.sh down` stopped and removed the fixture.
+
+The Linux CI job now builds the frontend and installs the native build dependencies before workspace clippy. Windows desktop, hosted CI, vendor-specific NAS integrations, and the SwiftUI app remain unverified or pending. See [desktop setup](docs/development/desktop.md).

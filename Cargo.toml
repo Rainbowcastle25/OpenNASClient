@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/protocol", "crates/storage", "crates/backup", "crates/mobile-bindings", "tests/integration"]
+members = ["apps/desktop/src-tauri", "crates/core", "crates/protocol", "crates/storage", "crates/backup", "crates/mobile-bindings", "tests/integration"]
 default-members = ["crates/core", "crates/protocol", "crates/storage", "crates/backup", "crates/mobile-bindings"]
 
 [workspace.package]

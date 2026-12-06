@@ -317,9 +317,17 @@ Update `docs/development/gate-b.md` (7d and 7g) and the engine contracts.
 
 ---
 
-## P3-0: UI mockups (status: review: waiting on Rain's approval of design-mockups/opennas-v1.html)
+## P3-0: UI mockups (status: approved)
 
-Following Rain's icon-first-design skill: create **only** `design-mockups/` (INVENTORY.md, `opennas-v1.html`, DECISIONS.md). There's no UI code until Rain approves.
+Rain selected File Workspace with named destinations, a folder table, and a file inspector. The expanded File Workspace concept was approved for app implementation and supersedes the original icon-first mockup.
+
+---
+
+## P3-2: Desktop File Workspace
+
+Build the approved layout in `apps/desktop` with Tauri 2 and Svelte 5 per ADR-0006. Wire HTTPS WebDAV browsing, bounded JPEG/PNG previews, file selection, queue status and verified restores to the existing Rust layers. Keep credentials in the desktop host and OS credential store. Display availability based on the connection. NAS administration and the iPad app remain separate work.
+
+Verify the frontend type check and build, the Tauri build, the standard Rust checks, and the Docker-backed WebDAV integration suite.
 
 ---
 
