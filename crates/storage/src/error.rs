@@ -7,6 +7,10 @@ pub enum StoreError {
     InvalidTransition { from: BackupState, to: BackupState },
     #[error("item state changed (current state: {actual:?})")]
     Conflict { actual: Option<BackupState> },
+    #[error("another backup engine holds the store lease")]
+    LeaseBusy,
+    #[error("the backup engine no longer holds the store lease")]
+    LeaseLost,
     #[error("a live item already targets that remote path")]
     RemotePathConflict,
     #[error("this item ID or source version already exists")]
@@ -32,9 +36,11 @@ pub enum StoreError {
 impl StoreError {
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::Conflict { .. } | Self::RemotePathConflict | Self::DuplicateItem => {
-                ErrorKind::Conflict
-            }
+            Self::Conflict { .. }
+            | Self::RemotePathConflict
+            | Self::DuplicateItem
+            | Self::LeaseBusy
+            | Self::LeaseLost => ErrorKind::Conflict,
             Self::InvalidTransition { .. } | Self::MissingFact(_) | Self::InvalidInput(_) => {
                 ErrorKind::InvalidInput
             }

@@ -1,19 +1,33 @@
 UPDATE items SET
     state = :to,
     updated_at = :at,
+    claim_generation = claim_generation + CASE WHEN :to IN ('transferring', 'verifying') THEN 1 ELSE 0 END,
+    source_size = coalesce(:source_size, source_size),
+    source_mtime = coalesce(:source_mtime, source_mtime),
+    needs_rescan = CASE
+        WHEN :to = 'failed' AND :last_error_kind = 'source_changed' AND source_kind = 'file' THEN 1
+        WHEN :to = 'queued' THEN 0 ELSE needs_rescan
+    END,
+    final_write_pending = CASE
+        WHEN :to IN ('queued', 'uploaded', 'failed', 'cancelled') OR :last_error_kind = 'conflict' THEN 0
+        ELSE final_write_pending
+    END,
+    quarantine_path = CASE WHEN :to IN ('queued', 'failed', 'verified') THEN NULL ELSE quarantine_path END,
+    cleanup_failures = CASE WHEN :to = 'queued' THEN 0 ELSE cleanup_failures END,
     local_sha256 = coalesce(local_sha256, :local_sha256),
     remote_path = CASE WHEN :to = 'queued' THEN coalesce(:remote_path, remote_path) ELSE remote_path END,
     original_remote_path = CASE WHEN :to = 'queued' THEN coalesce(original_remote_path, :original_remote_path, :remote_path) ELSE original_remote_path END,
     conflict_index = CASE WHEN :to = 'queued' THEN coalesce(:conflict_index, conflict_index) ELSE conflict_index END,
     executor = CASE :to WHEN 'queued' THEN NULL WHEN 'transferring' THEN :executor ELSE executor END,
     attempt = CASE
+        WHEN :preserve_attempt THEN attempt
         WHEN :to = 'queued' AND :from = 'failed' THEN 0
         WHEN :to = 'queued' AND (
-            (:from = 'verifying' AND :last_error_kind IS NOT 'conflict') OR (
+            (:from = 'verifying' AND quarantine_path IS NULL AND :last_error_kind IS NOT 'conflict') OR (
                 :from = 'interrupted' AND last_error_kind NOT IN ('auth_required', 'storage_full', 'conflict', 'cancelled')
             )
         ) THEN attempt + 1
-        WHEN :from = 'verifying' AND :to = 'uploaded' AND :last_error_kind = 'transient' THEN attempt + 1
+        WHEN :from = 'verifying' AND :to = 'uploaded' AND :last_error_kind = 'transient' AND quarantine_path IS NULL THEN attempt + 1
         ELSE attempt
     END,
     temp_path = CASE :to WHEN 'queued' THEN NULL WHEN 'transferring' THEN :temp_path ELSE temp_path END,
@@ -31,10 +45,17 @@ UPDATE items SET
         WHEN :from = 'queued' AND :to = 'verifying' THEN :etag
         ELSE etag
     END,
+    final_etag = CASE
+        WHEN :to = 'queued' THEN NULL
+        WHEN :from = 'transferring' AND :to = 'uploaded' THEN :final_etag
+        ELSE final_etag
+    END,
+    orphaned_corrupt_path = coalesce(:orphaned_corrupt_path, orphaned_corrupt_path),
     last_error_kind = :last_error_kind,
     last_error_message = :last_error_message,
     next_attempt_at = CASE
         WHEN :to = 'queued' AND :from = 'interrupted' THEN coalesce(:next_attempt_at, next_attempt_at)
+        WHEN :to IN ('failed', 'cancelled') AND temp_path IS NOT NULL THEN coalesce(:next_attempt_at, :at)
         ELSE :next_attempt_at
     END,
     claimed_at = CASE :to WHEN 'queued' THEN NULL WHEN 'transferring' THEN :at ELSE claimed_at END,
@@ -47,4 +68,4 @@ UPDATE items SET
     verified_at = CASE WHEN :to = 'verified' THEN :at ELSE NULL END,
     verified_sha256 = :verified_sha256
 WHERE id = :id AND state = :from
-    AND (:expected_job IS NULL OR external_job_id = :expected_job)
+    AND (:expected_generation IS NULL OR (claim_generation = :expected_generation AND external_job_id IS :expected_job))

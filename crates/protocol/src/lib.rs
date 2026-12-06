@@ -51,20 +51,29 @@ pub enum MoveOutcome {
 #[derive(Debug, PartialEq, Eq)]
 pub struct OwnedRemoteObject {
     path: RemotePath,
+    device_id: Option<Uuid>,
     transfer_id: Uuid,
 }
 
 impl OwnedRemoteObject {
     #[allow(clippy::expect_used)]
-    pub fn temp(transfer_id: Uuid) -> Self {
+    pub fn temp(device_id: Uuid, transfer_id: Uuid) -> Self {
         // The fixed prefix and hyphenated UUID contain only valid path characters.
-        let path = RemotePath::parse(&format!(".opennas/tmp/{transfer_id}.part"))
+        let path = RemotePath::parse(&format!(".opennas/tmp/{device_id}/{transfer_id}.part"))
             .expect("the canonical transfer temp path is valid");
-        Self { path, transfer_id }
+        Self {
+            path,
+            device_id: Some(device_id),
+            transfer_id,
+        }
     }
 
     pub fn from_owned_record(path: RemotePath, transfer_id: Uuid, owned: bool) -> Option<Self> {
-        owned.then_some(Self { path, transfer_id })
+        owned.then_some(Self {
+            path,
+            device_id: None,
+            transfer_id,
+        })
     }
 
     pub fn path(&self) -> &RemotePath {
@@ -72,7 +81,8 @@ impl OwnedRemoteObject {
     }
 
     fn is_transfer_temp(&self) -> bool {
-        self.path == Self::temp(self.transfer_id).path
+        self.device_id
+            .is_some_and(|device_id| self.path == Self::temp(device_id, self.transfer_id).path)
     }
 }
 
@@ -144,11 +154,12 @@ pub trait Transport: Send + Sync {
     ) -> impl Future<Output = Result<MoveOutcome, TransportError>> + Send;
 
     /// Moves a final object with durable ownership proof by its exact href.
-    /// A strong ETag from the read is sent as a source precondition when available.
+    /// The source precondition is the strong ETag captured after the final write.
     fn quarantine_owned(
         &self,
         object: OwnedRemoteObject,
         entry: &RemoteEntry,
+        final_etag: &str,
         to: &RemotePath,
     ) -> impl Future<Output = Result<MoveOutcome, TransportError>> + Send;
 
@@ -185,10 +196,10 @@ mod tests {
     #[test]
     fn only_the_exact_uuid_temp_path_is_eligible_for_delete() {
         let id = Uuid::from_u128(1);
-        let temp = OwnedRemoteObject::temp(id);
+        let temp = OwnedRemoteObject::temp(Uuid::nil(), id);
         assert_eq!(
             temp.path().to_string(),
-            ".opennas/tmp/00000000-0000-0000-0000-000000000001.part"
+            ".opennas/tmp/00000000-0000-0000-0000-000000000000/00000000-0000-0000-0000-000000000001.part"
         );
         assert!(temp.is_transfer_temp());
         assert!(OwnedRemoteObject::from_owned_record(temp.path().clone(), id, false).is_none());

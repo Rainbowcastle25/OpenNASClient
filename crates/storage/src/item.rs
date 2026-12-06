@@ -9,7 +9,8 @@ pub(crate) const ITEM_COLUMNS: &str = "id, source_kind, source_id, source_size, 
     local_sha256, remote_path, state, executor, attempt, temp_path, external_job_id,
     owned_remote, etag, last_error_kind, last_error_message, next_attempt_at, claimed_at,
     uploaded_at, verified_at, verified_sha256, created_at, updated_at,
-    original_remote_path, conflict_index";
+    original_remote_path, conflict_index, final_etag, orphaned_corrupt_path,
+    claim_generation, final_write_pending, needs_rescan, quarantine_path, cleanup_failures";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Executor {
@@ -72,6 +73,13 @@ pub struct ItemRecord {
     pub external_job_id: Option<String>,
     pub owned_remote: bool,
     pub etag: Option<String>,
+    pub final_etag: Option<String>,
+    pub orphaned_corrupt_path: Option<RemotePath>,
+    pub claim_generation: i64,
+    pub final_write_pending: bool,
+    pub needs_rescan: bool,
+    pub quarantine_path: Option<RemotePath>,
+    pub cleanup_failures: u32,
     pub last_error_kind: Option<ErrorKind>,
     pub last_error_message: Option<SanitizedErrorMessage>,
     pub next_attempt_at: Option<OffsetDateTime>,
@@ -102,6 +110,13 @@ impl ItemRecord {
             external_job_id: row.get("external_job_id")?,
             owned_remote: row.get("owned_remote")?,
             etag: row.get("etag")?,
+            final_etag: row.get("final_etag")?,
+            orphaned_corrupt_path: optional(row, "orphaned_corrupt_path", parse_path)?,
+            claim_generation: row.get("claim_generation")?,
+            final_write_pending: row.get("final_write_pending")?,
+            needs_rescan: row.get("needs_rescan")?,
+            quarantine_path: optional(row, "quarantine_path", parse_path)?,
+            cleanup_failures: row.get("cleanup_failures")?,
             last_error_kind: optional(row, "last_error_kind", parse_error_kind)?,
             last_error_message: row.get("last_error_message").map(|s: Option<String>| {
                 s.map(|message| SanitizedErrorMessage::from_safe_text(&message))
@@ -133,6 +148,10 @@ pub struct TransitionPatch {
     pub temp_path: Option<RemotePath>,
     pub external_job_id: Option<String>,
     pub etag: Option<String>,
+    pub final_etag: Option<String>,
+    pub orphaned_corrupt_path: Option<RemotePath>,
+    pub refreshed_source: Option<(u64, OffsetDateTime)>,
+    pub preserve_attempt: bool,
     pub last_error_kind: Option<ErrorKind>,
     pub last_error_message: Option<SanitizedErrorMessage>,
     pub next_attempt_at: Option<OffsetDateTime>,
@@ -151,6 +170,10 @@ impl TransitionPatch {
             temp_path: None,
             external_job_id: None,
             etag: None,
+            final_etag: None,
+            orphaned_corrupt_path: None,
+            refreshed_source: None,
+            preserve_attempt: false,
             last_error_kind: None,
             last_error_message: None,
             next_attempt_at: None,
@@ -222,11 +245,27 @@ fn parse_path(value: &str) -> Option<RemotePath> {
 }
 
 pub(crate) fn is_temp_path(path: &RemotePath) -> bool {
-    let path = path.to_string();
-    path.strip_prefix(".opennas/tmp/")
-        .and_then(|name| name.strip_suffix(".part"))
-        .and_then(|id| Uuid::parse_str(id).ok())
-        .is_some_and(|id| format!(".opennas/tmp/{id}.part") == path)
+    let parts = path.segments();
+    match parts {
+        [root, tmp, tail] if root.as_str() == ".opennas" && tmp.as_str() == "tmp" => {
+            // Read v2 claims, which did not have a device namespace.
+            is_temp_name(tail.as_str())
+        }
+        [root, tmp, device, tail] if root.as_str() == ".opennas" && tmp.as_str() == "tmp" => {
+            is_canonical_uuid(device.as_str()) && is_temp_name(tail.as_str())
+        }
+        _ => false,
+    }
+}
+
+fn is_temp_name(value: &str) -> bool {
+    value.strip_suffix(".part").is_some_and(is_canonical_uuid)
+}
+
+fn is_canonical_uuid(value: &str) -> bool {
+    value
+        .parse::<Uuid>()
+        .is_ok_and(|id| id.to_string() == value)
 }
 
 const ERROR_KINDS: [(ErrorKind, &str); 12] = [

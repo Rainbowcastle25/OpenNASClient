@@ -8,10 +8,10 @@ The state machine is the contract for every backup item, meaning one local resou
 | --- | --- | --- |
 | `Discovered` | Source seen; not yet hashed or planned | source id, size, mtime |
 | `Queued` | Local SHA-256 known and remote path planned; waiting for a worker | + `local_sha256`, `remote_path`, `attempt` |
-| `Transferring` | A worker or external job owns the transfer | + `executor` (`Engine`/`External`), `claimed_at`, `temp_path` (engine) or `external_job_id` |
+| `Transferring` | A worker or external job owns the transfer | + `executor` (`Engine`/`External`), `claim_generation`, `claimed_at`, `temp_path` (engine) or `external_job_id` |
 | `Interrupted` | Transfer stopped for a retryable reason | + `last_error_kind`, `next_attempt_at` |
-| `Uploaded` | Server acknowledged the write (2xx); **not yet trusted** | + `uploaded_at`, `etag?` |
-| `Verifying` | Read-after-write verification in progress | |
+| `Uploaded` | Server acknowledged the write (2xx); **not yet trusted** | + `uploaded_at`, optional strong `final_etag` |
+| `Verifying` | Read-after-write verification in progress | + `claim_generation` |
 | `Verified` | Remote bytes hashed and equal to `local_sha256`. **The only "backed up" state** | + `verified_at`, `verified_sha256` |
 | `Failed` | Permanent failure, or retries exhausted; needs user action | + `last_error_kind`, `last_error_message` (sanitized) |
 | `Cancelled` | User cancelled; never retried automatically | |
@@ -37,9 +37,9 @@ Interrupted  -> Cancelled
 Uploaded     -> Verifying
 Verifying    -> Verified       (hash match)
 Verifying    -> Uploaded       (transient error during verification; retry verify later)
-Verifying    -> Queued         (hash mismatch on OUR upload: quarantine remote copy, re-upload, attempt += 1)
+Verifying    -> Queued         (hash mismatch: settle any quarantine intent and re-plan the upload)
 Verifying    -> Failed         (mismatch and attempt limit reached)
-Failed       -> Queued         (explicit user retry only; attempt reset)
+Failed       -> Queued         (explicit user retry or rescan obligation; attempt reset)
 Cancelled    -> Queued         (explicit user re-enable only)
 ```
 
@@ -49,23 +49,23 @@ The transition table is exhaustive and tested. Every `(from, to)` pair among the
 
 ## Crash recovery (on engine start)
 
-All of this runs in one transaction before any worker starts:
+`Engine::start` takes the SQLite engine lease and runs recovery before any worker starts. A heartbeat updates the lease every 30 seconds using the injected clock. A heartbeat older than two minutes permits another engine to take the lease and advance its generation. Every claim into `Transferring` or `Verifying` increments the item's claim generation. Transitions by a worker compare the item, previous state and claim generation. External outcomes also compare the OS job ID.
 
-1. `Transferring` with `executor = Engine` becomes `Interrupted` (`last_error_kind = CrashRecovery`, `next_attempt_at = now`). Its temp path is recorded for cleanup. Temp files live only under `.opennas/tmp/<transfer-uuid>.part`, so deleting one can never touch user data.
-2. `Transferring` with `executor = External` is left alone. Reconciliation with the OS job list decides. Jobs older than the external timeout (default 7 days) become `Interrupted`, and the plan is re-checked against the remote before any re-upload.
-3. `Verifying` becomes `Uploaded`, because verification is idempotent.
-4. `Queued`, `Uploaded`, `Interrupted`, `Verified`, `Failed`, `Cancelled` and `Discovered` are left unchanged.
+Recovery resets the active states in one transaction:
 
-Before re-uploading an item whose previous attempt had an **unknown outcome** (interrupted after the request was sent), the planner PROPFINDs the final path. If an object exists and its hash equals `local_sha256`, the item goes `Queued → Verifying` and the duplicate upload is avoided. If the object exists with different content, the engine treats it as a foreign object. It never deletes or overwrites it, and it picks a new conflict-suffixed name.
+1. Engine `Transferring` items become `Interrupted` with `CrashRecovery` and an immediate retry. Recovery reports their temp paths for cleanup. Failed temp deletes leave the references in place and schedule per-item cleanup with backoff.
+2. External `Transferring` items stay active unless older than the seven-day timeout. Each scheduler pass expires timed-out jobs. Reconciliation against an OS job list also expires missing jobs. Both operations preserve job ID and generation through the transition to `Interrupted`.
+3. `Verifying` becomes `Uploaded` while preserving any quarantine intent and its charged attempt.
+4. All other states remain as stored. Startup and scheduler passes process pending source rescans. A changed hash gets a fresh version. An unchanged hash refreshes size and mtime and moves the same failed item back to `Queued`.
+
+The engine records final-write intent before a MOVE. If the outcome is unknown, it stats and hashes the destination before failing an exhausted attempt or planning another upload. A match takes the unowned verify route. A different object remains in place. A retry that still has an attempt available moves to a conflict suffix.
 
 ## Ownership rule for remote objects
 
-The engine may DELETE or MOVE-to-quarantine only:
-
-- its own temp objects under `.opennas/tmp/`, and
-- a final-path object for which **this transfer's** MOVE/PUT returned 2xx (recorded as `owned_remote = true` in the same transaction as `→ Uploaded`).
-
-This rule is enforced by a type in `opennas-protocol` (`OwnedRemoteObject`) that the backup crate can only construct from a durable record with `owned_remote = true` or from a temp path.
+- The engine deletes only canonical UUID temp files in its own `.opennas/tmp/<device-id>/` directory. A sweep skips paths referenced by active transfers and pending cleanup in that store. Temp paths from schema v2 lack a device namespace and stay untouched.
+- A successful final MOVE or external 2xx records `owned_remote` and triggers an immediate PROPFIND for a strong `final_etag`. A final object is eligible for quarantine only through a no-overwrite MOVE with that stored ETag in `If-Match`.
+- Before a quarantine MOVE, the engine persists the intended destination and increments the integrity attempt. Retrying a lost response uses the same intent and charge. An absent source can settle the previous MOVE without issuing another.
+- If the write validator is missing or the quarantine MOVE gets 412, the object stays in place. The item records `orphaned_corrupt_path` and re-plans with a suffix when it has attempts left. Unowned verification candidates never qualify for quarantine.
 
 ## Retry policy (deterministic)
 
@@ -75,4 +75,4 @@ This rule is enforced by a type in `opennas-protocol` (`OwnedRemoteObject`) that
 - `Conflict` triggers re-planning (a new name) without counting as an attempt. It is capped at 100 suffixes, after which the item goes to `Failed`.
 - Time comes from an injectable `Clock` trait so tests are deterministic.
 
-Transient readback errors retain `Uploaded` and schedule the next verification using the same attempt budget. A cancellation token interrupts a transfer without consuming an attempt. An explicit per-item cancellation leaves any recorded temp eligible for cleanup by the sweep.
+Transient readback errors retain `Uploaded` and schedule the next verification using the same attempt budget. A cancellation token interrupts a transfer without consuming an attempt. An explicit per-item cancellation leaves any recorded temp scheduled for cleanup.

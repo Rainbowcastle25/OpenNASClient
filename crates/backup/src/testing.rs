@@ -9,7 +9,7 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
-use opennas_core::{ErrorKind, RemotePath};
+use opennas_core::{ErrorKind, RemotePath, StreamingHasher};
 use opennas_protocol::{
     ByteStream, ListOutcome, MoveOutcome, OwnedRemoteObject, PutCondition, PutOutcome, RemoteEntry,
     Transport, TransportError,
@@ -58,7 +58,9 @@ pub enum Fault {
     Block(Arc<Gate>),
     OccupyDestination(Bytes),
     CorruptMovedObject(Bytes),
+    ListingLimit(usize),
     LoseMoveResponse,
+    BlockMoveResponse(Arc<Gate>),
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +81,7 @@ struct State {
 pub struct FakeTransport {
     base: Url,
     state: Arc<Mutex<State>>,
+    strong_etags: bool,
 }
 
 impl Default for FakeTransport {
@@ -86,11 +89,17 @@ impl Default for FakeTransport {
         Self {
             base: Url::parse("https://127.0.0.1/dav/test/").unwrap(),
             state: Arc::default(),
+            strong_etags: true,
         }
     }
 }
 
 impl FakeTransport {
+    pub fn without_etags(mut self) -> Self {
+        self.strong_etags = false;
+        self
+    }
+
     pub fn inject(&self, operation: Operation, call: usize, fault: Fault) {
         assert!(call > 0);
         self.state
@@ -176,6 +185,11 @@ impl FakeTransport {
         entry.is_dir = matches!(object, Object::Directory);
         if let Object::File(bytes) = object {
             entry.len = Some(bytes.len() as u64);
+            if self.strong_etags {
+                let mut hash = StreamingHasher::new();
+                hash.update(bytes);
+                entry.etag = Some(format!("\"{}\"", hash.finalize().0));
+            }
         }
         Ok(entry)
     }
@@ -192,7 +206,10 @@ impl FakeTransport {
     }
 
     async fn list_href(&self, href: &str, limit: usize) -> Result<ListOutcome, TransportError> {
-        self.operation(Operation::List, href, None).await?;
+        let limit = match self.operation(Operation::List, href, None).await? {
+            Some(Fault::ListingLimit(max)) => limit.min(max),
+            _ => limit,
+        };
         let state = self.state.lock().unwrap();
         let dir = href.trim_end_matches('/');
         let entries = state.objects.iter().filter(|(path, _)| {
@@ -213,23 +230,35 @@ impl FakeTransport {
         from: &str,
         to: &str,
         operation: Operation,
+        if_match: Option<&str>,
     ) -> Result<MoveOutcome, TransportError> {
         let fault = self.operation(operation, from, Some(to)).await?;
         if let Some(Fault::OccupyDestination(bytes)) = &fault {
             self.seed_href(to.into(), bytes.clone());
         }
-        let mut state = self.state.lock().unwrap();
-        if state.objects.contains_key(to) {
-            return Ok(MoveOutcome::DestinationExists);
+        {
+            let mut state = self.state.lock().unwrap();
+            let source = state
+                .objects
+                .get(from)
+                .ok_or_else(|| error(ErrorKind::Permanent, Some(404)))?;
+            if state.objects.contains_key(to)
+                || if_match.is_some_and(|etag| {
+                    self.entry(from, source).unwrap().etag.as_deref() != Some(etag)
+                })
+            {
+                return Ok(MoveOutcome::DestinationExists);
+            }
+            let mut object = state.objects.remove(from).unwrap();
+            if let Some(Fault::CorruptMovedObject(bytes)) = &fault {
+                object = Object::File(bytes.clone());
+            }
+            state.objects.insert(to.into(), object);
         }
-        let mut object = state
-            .objects
-            .remove(from)
-            .ok_or_else(|| error(ErrorKind::Permanent, Some(404)))?;
-        if let Some(Fault::CorruptMovedObject(bytes)) = &fault {
-            object = Object::File(bytes.clone());
+        if let Some(Fault::BlockMoveResponse(gate)) = &fault {
+            gate.reached.notify_one();
+            gate.proceed.notified().await;
         }
-        state.objects.insert(to.into(), object);
         if matches!(fault, Some(Fault::LoseMoveResponse)) {
             return Err(error(ErrorKind::Transient, None));
         }
@@ -341,7 +370,7 @@ impl Transport for FakeTransport {
         from: &RemotePath,
         to: &RemotePath,
     ) -> Result<MoveOutcome, TransportError> {
-        self.move_href(&self.href(from), &self.href(to), Operation::Move)
+        self.move_href(&self.href(from), &self.href(to), Operation::Move, None)
             .await
     }
 
@@ -349,12 +378,21 @@ impl Transport for FakeTransport {
         &self,
         object: OwnedRemoteObject,
         entry: &RemoteEntry,
+        final_etag: &str,
         to: &RemotePath,
     ) -> Result<MoveOutcome, TransportError> {
         assert_eq!(object.path(), &entry.path);
         assert!(to.to_string().starts_with(".opennas/quarantine/"));
-        self.move_href(entry.raw_href(), &self.href(to), Operation::Quarantine)
-            .await
+        let etag = opennas_protocol::parse_etag(final_etag)
+            .filter(|tag| !tag.starts_with("W/"))
+            .ok_or_else(|| error(ErrorKind::InvalidInput, None))?;
+        self.move_href(
+            entry.raw_href(),
+            &self.href(to),
+            Operation::Quarantine,
+            Some(&etag),
+        )
+        .await
     }
 
     async fn delete_owned(&self, object: OwnedRemoteObject) -> Result<(), TransportError> {

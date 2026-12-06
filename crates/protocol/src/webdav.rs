@@ -322,6 +322,7 @@ impl Transport for WebDavTransport {
         &self,
         object: OwnedRemoteObject,
         entry: &RemoteEntry,
+        final_etag: &str,
         to: &RemotePath,
     ) -> Result<MoveOutcome, TransportError> {
         let dest = to.segments();
@@ -336,13 +337,15 @@ impl Transport for WebDavTransport {
                 "Invalid quarantine move",
             ));
         }
-        let etag = entry
-            .etag
-            .as_deref()
-            .and_then(parse_etag)
-            .filter(|etag| !etag.starts_with("W/"));
-        self.move_at(self.entry_url(entry)?, to, etag.as_deref())
-            .await
+        let etag = parse_etag(final_etag)
+            .filter(|etag| !etag.starts_with("W/"))
+            .ok_or_else(|| {
+                TransportError::new(
+                    ErrorKind::InvalidInput,
+                    "Quarantine requires a strong write validator",
+                )
+            })?;
+        self.move_at(self.entry_url(entry)?, to, Some(&etag)).await
     }
 
     async fn delete_owned(&self, object: OwnedRemoteObject) -> Result<(), TransportError> {

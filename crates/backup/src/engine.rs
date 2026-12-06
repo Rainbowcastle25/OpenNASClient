@@ -13,13 +13,14 @@ use opennas_protocol::{OwnedRemoteObject, Transport};
 use opennas_storage::{
     ItemRecord, NewItem, SanitizedErrorMessage, Store, StoreError, TransitionPatch,
 };
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::{
     BackupError, CancellationToken, ItemId, RecoveryReport, RunSummary, StatusSnapshot, blocking,
     local::{CHUNK_SIZE, LocalSource, SourceFacts},
+    transfer::Destination,
 };
 
 pub(crate) const MAX_CONFLICTS: u32 = 100;
@@ -47,12 +48,14 @@ impl Default for EngineConfig {
 pub struct Engine<T, C, J> {
     store: Arc<BlockingMutex<Store>>,
     pub(crate) transport: T,
-    pub(crate) clock: C,
+    pub(crate) clock: Arc<C>,
     pub(crate) retry: RetryPolicy<J>,
     config: EngineConfig,
+    pub(crate) device_id: Uuid,
     // Recovery, scheduling, and temp sweeping share one lifecycle. An engine
     // instance is the in-process coordinator for its store and remote temp namespace.
-    pub(crate) lifecycle: Mutex<bool>,
+    pub(crate) lifecycle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    owner_id: Uuid,
     active: BlockingMutex<HashMap<ItemId, CancellationToken>>,
 }
 
@@ -60,12 +63,14 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
     pub fn new(store: Store, transport: T, clock: C, jitter: J, mut config: EngineConfig) -> Self {
         config.concurrency = config.concurrency.clamp(1, 8);
         Self {
+            device_id: store.device_id(),
             store: Arc::new(BlockingMutex::new(store)),
             transport,
-            clock,
+            clock: Arc::new(clock),
             retry: RetryPolicy::new(jitter),
             config,
-            lifecycle: Mutex::new(false),
+            lifecycle: Mutex::new(None),
+            owner_id: Uuid::new_v4(),
             active: BlockingMutex::default(),
         }
     }
@@ -94,25 +99,86 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         to: BackupState,
         patch: TransitionPatch,
     ) -> Result<ItemRecord, BackupError> {
-        let (id, from, job) = (item.id, item.state, item.external_job_id.clone());
-        self.db(move |store| store.transition_guarded(id, from, to, patch, job.as_deref()))
+        let item = item.clone();
+        self.db(move |store| store.transition_guarded(&item, to, patch))
             .await
     }
 
-    pub async fn recover(&self) -> Result<RecoveryReport, BackupError> {
-        let mut recovered = self.lifecycle.lock().await;
-        if *recovered {
+    pub async fn start(&self) -> Result<RecoveryReport, BackupError>
+    where
+        C: 'static,
+    {
+        let mut lifecycle = self.lifecycle.lock().await;
+        if lifecycle.is_some() {
+            self.ensure_lease().await?;
             return Ok(RecoveryReport::default());
         }
         let now = self.clock.now();
-        let report = self.db(move |store| store.recover_after_crash(now)).await?;
+        let owner = self.owner_id;
+        let report = self
+            .db(move |store| {
+                store.acquire_engine_lease(owner, now)?;
+                let result = store.recover_after_crash(now);
+                if result.is_err() {
+                    store.release_engine_lease()?;
+                }
+                result
+            })
+            .await?;
+        let store = Arc::downgrade(&self.store);
+        let clock = Arc::clone(&self.clock);
+        *lifecycle = Some(tokio::spawn(async move {
+            let interval = std::time::Duration::from_secs(30);
+            let mut timer =
+                tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                timer.tick().await;
+                let Some(store) = store.upgrade() else { return };
+                let now = clock.now();
+                let result = blocking(move || {
+                    Ok(store
+                        .lock()
+                        .map_err(|_| BackupError::BlockingTask)?
+                        .renew_engine_lease(now)?)
+                })
+                .await;
+                match result {
+                    Ok(()) => {}
+                    Err(BackupError::Store(StoreError::LeaseLost)) => return,
+                    Err(error) => {
+                        tracing::warn!(kind = ?error.kind(), "Could not renew the engine lease")
+                    }
+                }
+            }
+        }));
         for path in &report.temp_paths {
-            if let Err(error) = self.clean_temp(Some(path)).await {
-                tracing::warn!(kind = ?error.kind(), "Could not clean a recovered upload temp");
+            let path = path.clone();
+            if let Some(item) = self.db(move |store| store.interrupted_temp(&path)).await? {
+                self.clean_item_temp(&item, &CancellationToken::new())
+                    .await?;
             }
         }
-        *recovered = true;
+        self.cleanup_terminal_items(&CancellationToken::new())
+            .await?;
+        self.rescan_sources().await?;
         Ok(report)
+    }
+
+    pub async fn recover(&self) -> Result<RecoveryReport, BackupError>
+    where
+        C: 'static,
+    {
+        self.start().await
+    }
+
+    pub(crate) async fn ensure_lease(&self) -> Result<(), BackupError> {
+        self.db(|store| store.ensure_engine_lease()).await
+    }
+
+    async fn renew_lease(&self) -> Result<(), BackupError> {
+        let now = self.clock.now();
+        self.db(move |store| store.renew_engine_lease(now)).await
     }
 
     pub async fn enqueue_file(
@@ -120,12 +186,17 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         source_root: &Path,
         rel: &Path,
     ) -> Result<ItemId, BackupError> {
+        self.ensure_lease().await?;
         let (root, rel) = (source_root.to_owned(), rel.to_owned());
         let source = blocking(move || LocalSource::new(&root, rel)).await?;
-        self.enqueue_source(source).await
+        self.plan_source(source, None).await
     }
 
-    pub(crate) async fn enqueue_source(&self, source: LocalSource) -> Result<ItemId, BackupError> {
+    async fn plan_source(
+        &self,
+        source: LocalSource,
+        rescan: Option<&ItemRecord>,
+    ) -> Result<ItemId, BackupError> {
         let short = self.config.device_id.simple().to_string();
         let device = PathSegment::parse(&format!("{}-{}", self.config.device_label, &short[..8]))?;
         let original = source.remote_path(&device)?;
@@ -151,6 +222,16 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             ))
         })
         .await?;
+        if let Some(record) = rescan
+            && Some(hash) == record.local_sha256
+        {
+            let mut patch = TransitionPatch::new(now);
+            patch.refreshed_source = Some((item.source_size, item.source_mtime));
+            if self.requeue_with_patch(record, false, patch).await? != Queued {
+                return Err(BackupError::ConflictLimit);
+            }
+            return Ok(record.id);
+        }
         self.db(move |store| {
             if let Some(existing) =
                 store.find_by_source(&item.source_kind, &item.source_id, hash)?
@@ -186,7 +267,29 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         .ok_or(BackupError::ConflictLimit)
     }
 
+    async fn rescan_sources(&self) -> Result<(), BackupError> {
+        for item in self.db(|store| store.pending_rescans()).await? {
+            let source = LocalSource::from_id(&item.source_id)?;
+            match self.plan_source(source, Some(&item)).await {
+                Ok(id) if id != item.id => {
+                    let now = self.clock.now();
+                    self.db(move |store| store.complete_rescan(&item, now))
+                        .await?;
+                }
+                Ok(_) => {}
+                Err(
+                    BackupError::Local(_) | BackupError::SourceChanged | BackupError::ConflictLimit,
+                ) => {
+                    tracing::debug!(item_id = %item.id, "Source rescan remains pending");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     pub async fn status(&self) -> Result<StatusSnapshot, BackupError> {
+        self.ensure_lease().await?;
         self.db(|store| {
             Ok(StatusSnapshot {
                 counts_by_state: store.counts_by_state()?,
@@ -198,6 +301,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
 
     pub async fn resume(&self) -> Result<(), BackupError> {
         let _guard = self.lifecycle.lock().await;
+        self.ensure_lease().await?;
         self.db(|store| store.set_paused_reason(None)).await
     }
 
@@ -206,9 +310,16 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         cancel: CancellationToken,
     ) -> Result<RunSummary, BackupError> {
         let recovered = self.lifecycle.lock().await;
-        require_recovery(*recovered)?;
+        require_recovery(recovered.is_some())?;
+        self.renew_lease().await?;
         let mut summary = RunSummary::default();
-        while !cancel.is_cancelled() && !self.paused().await? {
+        while !cancel.is_cancelled() {
+            self.expire_external().await?;
+            self.cleanup_terminal_items(&cancel).await?;
+            self.rescan_sources().await?;
+            if self.paused().await? {
+                break;
+            }
             self.requeue_ready(&cancel, &mut summary).await?;
             self.drain_verification(&cancel, &mut summary).await?;
             if cancel.is_cancelled() || self.paused().await? {
@@ -243,8 +354,12 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         cancel: CancellationToken,
     ) -> Result<RunSummary, BackupError> {
         let recovered = self.lifecycle.lock().await;
-        require_recovery(*recovered)?;
+        require_recovery(recovered.is_some())?;
+        self.renew_lease().await?;
         let mut summary = RunSummary::default();
+        self.expire_external().await?;
+        self.cleanup_terminal_items(&cancel).await?;
+        self.rescan_sources().await?;
         self.drain_verification(&cancel, &mut summary).await?;
         Ok(summary)
     }
@@ -253,6 +368,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         let request = self.item_cancellation(id)?;
         request.cancel();
         let _guard = self.lifecycle.lock().await;
+        self.ensure_lease().await?;
         self.active
             .lock()
             .map_err(|_| BackupError::BlockingTask)?
@@ -269,8 +385,9 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
 
     pub async fn sweep_temp(&self) -> Result<usize, BackupError> {
         let recovered = self.lifecycle.lock().await;
-        require_recovery(*recovered)?;
-        let dir = RemotePath::parse(".opennas/tmp")?;
+        require_recovery(recovered.is_some())?;
+        self.renew_lease().await?;
+        let dir = RemotePath::parse(&format!(".opennas/tmp/{}", self.device_id))?;
         if self.transport.stat(&dir).await?.is_none() {
             return Ok(0);
         }
@@ -278,7 +395,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         for entry in self.transport.list(&dir, LIST_LIMIT).await?.entries {
             if entry.is_dir
                 || entry.path.parent().as_ref() != Some(&dir)
-                || temp_object(&entry.path).is_none()
+                || temp_object(self.device_id, &entry.path).is_none()
             {
                 continue;
             }
@@ -293,16 +410,64 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
 
     pub(crate) async fn clean_temp(&self, path: Option<&RemotePath>) -> Result<(), BackupError> {
         if let Some(path) = path {
-            let object = temp_object(path).ok_or(BackupError::InvalidRecord)?;
-            self.transport.delete_owned(object).await?;
+            // v2 temp paths have no device namespace and are left untouched.
+            if let Some(object) = temp_object(self.device_id, path) {
+                self.transport.delete_owned(object).await?;
+            }
         }
         Ok(())
     }
 
-    pub(crate) async fn cleanup_best_effort(&self, item: &ItemRecord) {
-        if let Err(error) = self.clean_temp(item.temp_path.as_ref()).await {
-            tracing::warn!(item_id = %item.id, kind = ?error.kind(), "Could not clean the upload temp");
+    pub(crate) async fn clean_after_failure(&self, item: &ItemRecord) -> Result<(), BackupError> {
+        self.clean_item_temp(item, &CancellationToken::new())
+            .await?;
+        Ok(())
+    }
+
+    async fn cleanup_terminal_items(&self, cancel: &CancellationToken) -> Result<(), BackupError> {
+        let now = self.clock.now();
+        for item in self
+            .db(move |store| store.ready_terminal_cleanup(now))
+            .await?
+        {
+            if cancel.is_cancelled() {
+                break;
+            }
+            self.clean_item_temp(&item, cancel).await?;
         }
+        Ok(())
+    }
+
+    async fn clean_item_temp(
+        &self,
+        item: &ItemRecord,
+        cancel: &CancellationToken,
+    ) -> Result<bool, BackupError> {
+        if item.temp_path.is_none() {
+            return Ok(true);
+        }
+        self.ensure_lease().await?;
+        let cleanup = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(false),
+            cleanup = self.clean_temp(item.temp_path.as_ref()) => cleanup,
+        };
+        let now = self.clock.now();
+        let retry_at = cleanup.err().map(|error| {
+            tracing::warn!(item_id = %item.id, kind = ?error.kind(), "Scheduled the upload temp for another cleanup attempt");
+            now + self.retry_delay(item.cleanup_failures)
+        });
+        let snapshot = item.clone();
+        self.db(move |store| store.record_temp_cleanup(&snapshot, now, retry_at))
+            .await?;
+        Ok(retry_at.is_none())
+    }
+
+    fn retry_delay(&self, attempt: u32) -> Duration {
+        self.retry
+            .next_delay(attempt.min(MAX_ATTEMPTS - 1))
+            .and_then(|delay| Duration::try_from(delay).ok())
+            .unwrap_or(Duration::seconds(2))
     }
 
     async fn paused(&self) -> Result<bool, BackupError> {
@@ -357,26 +522,56 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         item: &ItemRecord,
         cancel: &CancellationToken,
     ) -> Result<Option<BackupState>, BackupError> {
-        let cleanup = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Ok(None),
-            cleanup = self.clean_temp(item.temp_path.as_ref()) => cleanup,
-        };
-        if let Err(error) = cleanup {
-            let kind = error.kind();
-            if kind.pauses_queue() {
-                self.db(move |store| store.set_paused_reason(Some(kind)))
-                    .await?;
-                return Ok(None);
-            }
-            return Err(error);
+        if !self.clean_item_temp(item, cancel).await? {
+            return Ok((!cancel.is_cancelled()).then_some(Interrupted));
         }
-        if item.last_error_kind.is_some_and(ErrorKind::is_retryable)
-            && item.attempt.saturating_add(1) >= MAX_ATTEMPTS
-        {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let exhausted = item.last_error_kind.is_some_and(ErrorKind::is_retryable)
+            && item.attempt.saturating_add(1) >= MAX_ATTEMPTS;
+        let mut destination = Destination::Vacant;
+        if item.final_write_pending || item.last_error_kind == Some(ErrorKind::CrashRecovery) {
+            let probe = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(None),
+                result = self.destination(item) => result,
+            };
+            match probe {
+                Ok(Destination::Equal(entry)) => {
+                    return Ok(Some(self.accept_duplicate(item, entry.etag).await?));
+                }
+                Ok(result) => destination = result,
+                Err(error) => {
+                    let kind = error.kind();
+                    let now = self.clock.now();
+                    let next = if kind.pauses_queue() {
+                        now
+                    } else {
+                        now + self.retry_delay(item.attempt)
+                    };
+                    let snapshot = item.clone();
+                    self.db(move |store| {
+                        store.defer_interruption(&snapshot, now, next)?;
+                        if kind.pauses_queue() {
+                            store.set_paused_reason(Some(kind))?;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                    return Ok(Some(Interrupted));
+                }
+            }
+        }
+        if exhausted {
             self.fail(item, item.last_error_kind.unwrap_or(ErrorKind::Transient))
                 .await?;
             return Ok(Some(Failed));
+        }
+        if matches!(destination, Destination::Occupied)
+            && item.executor != Some(opennas_storage::Executor::External)
+        {
+            return self.requeue(item, true).await.map(Some);
         }
         Ok(None)
     }
@@ -386,17 +581,27 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         item: &ItemRecord,
         advance: bool,
     ) -> Result<BackupState, BackupError> {
+        self.requeue_with_patch(item, advance, TransitionPatch::new(self.clock.now()))
+            .await
+    }
+
+    pub(crate) async fn requeue_with_patch(
+        &self,
+        item: &ItemRecord,
+        advance: bool,
+        mut patch: TransitionPatch,
+    ) -> Result<BackupState, BackupError> {
         let original = item
             .original_remote_path
             .clone()
             .or_else(|| item.remote_path.clone())
             .ok_or(BackupError::InvalidRecord)?;
-        let mut patch = TransitionPatch::new(self.clock.now());
         if advance {
             patch.last_error_kind = Some(ErrorKind::Conflict);
         }
         let first = item.conflict_index + u32::from(advance);
-        let (id, state, job) = (item.id, item.state, item.external_job_id.clone());
+        let expected = item.clone();
+        let orphan = patch.orphaned_corrupt_path.clone();
         let result = self
             .db(move |store| {
                 for index in first..=MAX_CONFLICTS {
@@ -405,8 +610,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                     };
                     patch.remote_path = Some(path);
                     patch.conflict_index = Some(index);
-                    match store.transition_guarded(id, state, Queued, patch.clone(), job.as_deref())
-                    {
+                    match store.transition_guarded(&expected, Queued, patch.clone()) {
                         Ok(record) => return Ok(Some(record.state)),
                         Err(StoreError::RemotePathConflict) => {}
                         Err(error) => return Err(error),
@@ -418,7 +622,12 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         if let Some(state) = result {
             return Ok(state);
         }
-        self.fail(item, ErrorKind::Conflict).await?;
+        if item.state == Failed {
+            return Err(BackupError::ConflictLimit);
+        }
+        let mut patch = error_patch(self.clock.now(), ErrorKind::Conflict);
+        patch.orphaned_corrupt_path = orphan;
+        self.change(item, Failed, patch).await?;
         Ok(Failed)
     }
 
@@ -446,10 +655,26 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         Ok(())
     }
 
-    pub(crate) async fn fail(&self, item: &ItemRecord, kind: ErrorKind) -> Result<(), BackupError> {
-        let patch = error_patch(self.clock.now(), kind);
-        self.change(item, Failed, patch).await?;
-        Ok(())
+    pub(crate) async fn fail(
+        &self,
+        item: &ItemRecord,
+        kind: ErrorKind,
+    ) -> Result<ItemRecord, BackupError> {
+        self.change(item, Failed, error_patch(self.clock.now(), kind))
+            .await
+    }
+}
+
+impl<T, C, J> Drop for Engine<T, C, J> {
+    fn drop(&mut self) {
+        if let Some(heartbeat) = self.lifecycle.get_mut().take() {
+            heartbeat.abort();
+            if let Ok(mut store) = self.store.try_lock()
+                && let Err(error) = store.release_engine_lease()
+            {
+                tracing::warn!(kind = ?error.kind(), "Could not release the engine lease");
+            }
+        }
     }
 }
 
@@ -461,14 +686,14 @@ pub(crate) fn require_recovery(recovered: bool) -> Result<(), BackupError> {
     }
 }
 
-pub(crate) fn temp_object(path: &RemotePath) -> Option<OwnedRemoteObject> {
+pub(crate) fn temp_object(device_id: Uuid, path: &RemotePath) -> Option<OwnedRemoteObject> {
     let id = path
         .file_name()
         .as_str()
         .strip_suffix(".part")?
         .parse::<Uuid>()
         .ok()?;
-    let object = OwnedRemoteObject::temp(id);
+    let object = OwnedRemoteObject::temp(device_id, id);
     (object.path() == path).then_some(object)
 }
 

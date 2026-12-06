@@ -12,6 +12,7 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferPlan {
     pub transfer_id: ItemId,
+    pub claim_generation: i64,
     pub url: Url,
     pub method: &'static str,
     pub headers: [(&'static str, String); 2],
@@ -24,7 +25,9 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         job_id: &str,
     ) -> Result<TransferPlan, BackupError> {
         let recovered = self.lifecycle.lock().await;
-        require_recovery(*recovered)?;
+        require_recovery(recovered.is_some())?;
+        self.ensure_lease().await?;
+        self.expire_external().await?;
         let mut base = ServerConfig {
             base_url: self.transport.base_url().clone(),
             trust: TrustConfig::SystemRoots,
@@ -103,6 +106,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         }
         Ok(TransferPlan {
             transfer_id: id,
+            claim_generation: item.claim_generation,
             url: path.to_url(&base.base_url),
             method: "PUT",
             headers: [
@@ -115,15 +119,15 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
     pub async fn report_external_outcome(
         &self,
         job_id: &str,
+        claim_generation: i64,
         status: u16,
         etag: Option<String>,
     ) -> Result<(), BackupError> {
-        let recovered = self.lifecycle.lock().await;
-        require_recovery(*recovered)?;
         let job_id = job_id.to_owned();
         let Some(item) = self
             .db(move |store| store.pending_external_job(&job_id))
             .await?
+            .filter(|item| item.claim_generation == claim_generation)
         else {
             tracing::debug!("Ignored a completion for an unknown or stale external job");
             return Ok(());
@@ -135,6 +139,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                     .as_deref()
                     .filter(|tag| tag.len() <= 1024)
                     .and_then(parse_etag);
+                patch.final_etag = self.capture_final_etag(required_path(&item)?).await;
                 self.change(&item, Uploaded, patch).await.map(|_| ())
             }
             412 => self.handle_external_conflict(&item).await,
@@ -160,6 +165,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                     let interrupted = self.item(item.id).await?;
                     if interrupted.state == Interrupted
                         && interrupted.external_job_id == item.external_job_id
+                        && interrupted.claim_generation == item.claim_generation
                     {
                         self.requeue(&interrupted, true).await?;
                     }
@@ -172,7 +178,26 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         Ok(())
     }
 
+    pub(crate) async fn expire_external(&self) -> Result<usize, BackupError> {
+        let now = self.clock.now();
+        self.db(move |store| store.expire_external(now)).await
+    }
+
+    pub async fn reconcile_external(
+        &self,
+        active_job_ids: &[String],
+    ) -> Result<usize, BackupError> {
+        let recovered = self.lifecycle.lock().await;
+        require_recovery(recovered.is_some())?;
+        self.ensure_lease().await?;
+        let now = self.clock.now();
+        let active_job_ids = active_job_ids.to_vec();
+        self.db(move |store| store.reconcile_external(now, &active_job_ids))
+            .await
+    }
+
     pub async fn list_external_in_flight(&self) -> Result<Vec<ItemRecord>, BackupError> {
+        self.ensure_lease().await?;
         self.db(|store| store.pending_external()).await
     }
 }

@@ -4,8 +4,12 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::StoreError;
 
-pub(crate) const SCHEMA_VERSION: i64 = 2;
-const MIGRATIONS: &[&str] = &[include_str!("schema_v1.sql"), include_str!("schema_v2.sql")];
+pub(crate) const SCHEMA_VERSION: i64 = 3;
+const MIGRATIONS: &[&str] = &[
+    include_str!("schema_v1.sql"),
+    include_str!("schema_v2.sql"),
+    include_str!("schema_v3.sql"),
+];
 
 pub(crate) fn initialize(conn: &mut Connection, in_memory: bool) -> Result<(), StoreError> {
     conn.busy_timeout(Duration::from_secs(5))?;
@@ -109,6 +113,12 @@ fn migrate(tx: Transaction<'_>, version: i64) -> Result<(), StoreError> {
         "INSERT INTO schema_version (version) VALUES (?1)",
         [version + 1],
     )?;
+    if version == 2 {
+        tx.execute(
+            "INSERT INTO store_identity (id, device_id) VALUES (1, ?1)",
+            [uuid::Uuid::new_v4().to_string()],
+        )?;
+    }
     if version + 1 == SCHEMA_VERSION {
         validate_schema(&tx)?;
     }
@@ -119,18 +129,20 @@ fn migrate(tx: Transaction<'_>, version: i64) -> Result<(), StoreError> {
 fn validate_schema(tx: &Transaction<'_>) -> Result<(), StoreError> {
     let objects: u32 = tx.query_row(
         "SELECT count(*) FROM sqlite_schema WHERE
-            (type = 'table' AND name IN ('items', 'item_events', 'queue_state', 'external_jobs'))
+            (type = 'table' AND name IN ('items', 'item_events', 'queue_state', 'external_jobs', 'store_identity', 'engine_lease'))
             OR (type = 'index' AND name IN ('items_live_remote_path', 'items_state_created', 'items_live_temp_path'))
             OR (type = 'trigger' AND name IN ('item_events_no_update', 'item_events_no_delete'))",
         [],
         |row| row.get(0),
     )?;
     let queue_row: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM queue_state WHERE id = 1)",
+        "SELECT EXISTS (SELECT 1 FROM queue_state WHERE id = 1)
+             AND EXISTS (SELECT 1 FROM store_identity WHERE id = 1)
+             AND EXISTS (SELECT 1 FROM engine_lease WHERE id = 1)",
         [],
         |row| row.get(0),
     )?;
-    if objects != 9 || !queue_row {
+    if objects != 11 || !queue_row {
         return Err(StoreError::InvalidSchema);
     }
     Ok(())

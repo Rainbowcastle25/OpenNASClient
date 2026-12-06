@@ -5,6 +5,7 @@
 
 mod error;
 mod item;
+mod lease;
 mod schema;
 
 use std::{collections::HashMap, path::Path};
@@ -26,12 +27,15 @@ pub use item::{
     TransitionPatch,
 };
 use item::{ITEM_COLUMNS, error_kind_name, is_temp_path, parse_error_kind, timestamp};
+use lease::{Lease, check_lease};
 
 const EXTERNAL_TIMEOUT: Duration = Duration::days(7);
 
 #[derive(Debug)]
 pub struct Store {
     conn: Connection,
+    device_id: Uuid,
+    lease: Option<Lease>,
     new_transfer_id: fn() -> Uuid,
 }
 
@@ -49,10 +53,22 @@ impl Store {
 
     fn initialize(mut conn: Connection, in_memory: bool) -> Result<Self, StoreError> {
         schema::initialize(&mut conn, in_memory)?;
+        let device_id: String = conn.query_row(
+            "SELECT device_id FROM store_identity WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        let device_id = device_id.parse().map_err(|_| StoreError::Corrupt)?;
         Ok(Self {
             conn,
+            device_id,
+            lease: None,
             new_transfer_id: Uuid::new_v4,
         })
+    }
+
+    pub fn device_id(&self) -> Uuid {
+        self.device_id
     }
 
     pub fn insert_discovered(&self, item: NewItem) -> Result<ItemRecord, StoreError> {
@@ -68,6 +84,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_lease(&tx, self.lease)?;
         insert_discovered(&tx, item)?;
         let queued = update_item(&tx, item.id, Discovered, Queued, patch)?;
         tx.commit()?;
@@ -82,35 +99,13 @@ impl Store {
             .optional()?)
     }
 
-    pub fn transition(
+    #[cfg(test)]
+    fn transition(
         &mut self,
         id: Uuid,
         expected_from: BackupState,
         to: BackupState,
         patch: TransitionPatch,
-    ) -> Result<ItemRecord, StoreError> {
-        self.transition_inner(id, expected_from, to, patch, None, false)
-    }
-
-    pub fn transition_guarded(
-        &mut self,
-        id: Uuid,
-        expected_from: BackupState,
-        to: BackupState,
-        patch: TransitionPatch,
-        expected_job: Option<&str>,
-    ) -> Result<ItemRecord, StoreError> {
-        self.transition_inner(id, expected_from, to, patch, expected_job, true)
-    }
-
-    fn transition_inner(
-        &mut self,
-        id: Uuid,
-        expected_from: BackupState,
-        to: BackupState,
-        patch: TransitionPatch,
-        expected_job: Option<&str>,
-        pause_on_error: bool,
     ) -> Result<ItemRecord, StoreError> {
         if !expected_from.can_transition_to(to) {
             return Err(StoreError::InvalidTransition {
@@ -121,15 +116,33 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let item = update_item_guarded(&tx, id, expected_from, to, &patch, expected_job)?;
-        if let Some(kind) = patch
-            .last_error_kind
-            .filter(|kind| pause_on_error && kind.pauses_queue())
-        {
+        let record = update_item(&tx, id, expected_from, to, &patch)?;
+        tx.commit()?;
+        Ok(record)
+    }
+
+    pub fn transition_guarded(
+        &mut self,
+        item: &ItemRecord,
+        to: BackupState,
+        patch: TransitionPatch,
+    ) -> Result<ItemRecord, StoreError> {
+        if !item.state.can_transition_to(to) {
+            return Err(StoreError::InvalidTransition {
+                from: item.state,
+                to,
+            });
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = update_item_guarded(&tx, item.id, item.state, to, &patch, Some(item))?;
+        check_transition_lease(&tx, self.lease, item)?;
+        if let Some(kind) = patch.last_error_kind.filter(|kind| kind.pauses_queue()) {
             set_paused(&tx, Some(kind))?;
         }
         tx.commit()?;
-        Ok(item)
+        Ok(record)
     }
 
     /// Resolve an active or interrupted claim as an observation of a pre-existing
@@ -148,28 +161,15 @@ impl Store {
             let mut patch = TransitionPatch::new(now);
             patch.last_error_kind = Some(ErrorKind::Conflict);
             patch.next_attempt_at = Some(now);
-            update_item_guarded(
-                &tx,
-                item.id,
-                Transferring,
-                Interrupted,
-                &patch,
-                item.external_job_id.as_deref(),
-            )?;
+            update_item_guarded(&tx, item.id, Transferring, Interrupted, &patch, Some(item))?;
         } else if item.state != Interrupted {
             return Err(StoreError::InvalidInput(
                 "a duplicate requires an active or interrupted claim",
             ));
         }
         let mut patch = TransitionPatch::new(now);
-        update_item_guarded(
-            &tx,
-            item.id,
-            Interrupted,
-            Queued,
-            &patch,
-            item.external_job_id.as_deref(),
-        )?;
+        update_item_guarded(&tx, item.id, Interrupted, Queued, &patch, Some(item))?;
+        check_transition_lease(&tx, self.lease, item)?;
         patch.etag = etag;
         let verifying = update_item(&tx, item.id, Queued, Verifying, &patch)?;
         tx.commit()?;
@@ -216,6 +216,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_lease(&tx, self.lease)?;
         let queued = select_items(
             &tx,
             "WHERE state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1)
@@ -233,8 +234,11 @@ impl Store {
                         patch.executor = Some(Executor::Engine);
                         let id = (self.new_transfer_id)();
                         patch.temp_path = Some(
-                            RemotePath::parse(&format!(".opennas/tmp/{id}.part"))
-                                .map_err(|_| StoreError::InvalidInput("invalid temp path"))?,
+                            RemotePath::parse(&format!(
+                                ".opennas/tmp/{}/{id}.part",
+                                self.device_id
+                            ))
+                            .map_err(|_| StoreError::InvalidInput("invalid temp path"))?,
                         );
                     }
                     ClaimExecutor::External { job_id, .. } => {
@@ -270,9 +274,11 @@ impl Store {
                 "external timeout must be nonnegative",
             ));
         }
+        let lease = self.lease.ok_or(StoreError::LeaseLost)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_lease(&tx, Some(lease))?;
         let cutoff = now
             .checked_sub(external_timeout)
             .map(timestamp)
@@ -314,6 +320,180 @@ impl Store {
             "recovered backup queue"
         );
         Ok(report)
+    }
+
+    pub fn expire_external(&mut self, now: OffsetDateTime) -> Result<usize, StoreError> {
+        let cutoff = timestamp(now - EXTERNAL_TIMEOUT)?;
+        self.expire_external_where(now, |item| {
+            item.claimed_at
+                .map(timestamp)
+                .transpose()
+                .map(|claimed_at| claimed_at.is_some_and(|at| at < cutoff))
+        })
+    }
+
+    pub fn reconcile_external(
+        &mut self,
+        now: OffsetDateTime,
+        active_job_ids: &[String],
+    ) -> Result<usize, StoreError> {
+        let active: std::collections::HashSet<_> =
+            active_job_ids.iter().map(String::as_str).collect();
+        self.expire_external_where(now, |item| {
+            Ok(item
+                .external_job_id
+                .as_deref()
+                .is_none_or(|id| !active.contains(id)))
+        })
+    }
+
+    fn expire_external_where(
+        &mut self,
+        now: OffsetDateTime,
+        should_expire: impl Fn(&ItemRecord) -> Result<bool, StoreError>,
+    ) -> Result<usize, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_lease(&tx, self.lease)?;
+        let pending = select_items(
+            &tx,
+            "WHERE state = 'transferring' AND executor = 'external'",
+            [],
+        )?;
+        let mut patch = TransitionPatch::new(now);
+        patch.last_error_kind = Some(ErrorKind::CrashRecovery);
+        patch.next_attempt_at = Some(now);
+        let mut expired = 0;
+        for item in pending {
+            if should_expire(&item)? {
+                update_item_guarded(&tx, item.id, Transferring, Interrupted, &patch, Some(&item))?;
+                expired += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(expired)
+    }
+
+    pub fn mark_final_write(
+        &mut self,
+        item: &ItemRecord,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        self.edit_snapshot(item, now, "final_write_pending = ?6", true)?;
+        Ok(())
+    }
+
+    pub fn persist_quarantine_intent(
+        &mut self,
+        item: &ItemRecord,
+        now: OffsetDateTime,
+        path: &RemotePath,
+    ) -> Result<ItemRecord, StoreError> {
+        self.edit_snapshot(item, now,
+            "quarantine_path = coalesce(quarantine_path, ?6), attempt = attempt + (quarantine_path IS NULL)",
+            path.to_string())
+    }
+
+    pub fn defer_interruption(
+        &mut self,
+        item: &ItemRecord,
+        now: OffsetDateTime,
+        next: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        self.edit_snapshot(item, now, "next_attempt_at = ?6", timestamp(next)?)?;
+        Ok(())
+    }
+
+    pub fn record_temp_cleanup(
+        &mut self,
+        item: &ItemRecord,
+        now: OffsetDateTime,
+        retry_at: Option<OffsetDateTime>,
+    ) -> Result<(), StoreError> {
+        self.edit_snapshot(item, now,
+            "temp_path = CASE WHEN ?6 IS NULL THEN NULL ELSE temp_path END,
+             cleanup_failures = CASE WHEN ?6 IS NULL THEN 0 ELSE min(cleanup_failures + 1, 4294967295) END,
+             next_attempt_at = coalesce(?6, next_attempt_at)",
+            retry_at.map(timestamp).transpose()?)?;
+        Ok(())
+    }
+
+    pub fn interrupted_temp(&self, path: &RemotePath) -> Result<Option<ItemRecord>, StoreError> {
+        Ok(select_items(
+            &self.conn,
+            "WHERE state = 'interrupted' AND temp_path = ?1",
+            [path.to_string()],
+        )?
+        .into_iter()
+        .next())
+    }
+
+    pub fn ready_terminal_cleanup(
+        &self,
+        now: OffsetDateTime,
+    ) -> Result<Vec<ItemRecord>, StoreError> {
+        select_items(
+            &self.conn,
+            "WHERE state IN ('failed', 'cancelled') AND temp_path IS NOT NULL
+            AND next_attempt_at <= ?1 ORDER BY next_attempt_at, id",
+            [timestamp(now)?],
+        )
+    }
+
+    pub fn pending_rescans(&self) -> Result<Vec<ItemRecord>, StoreError> {
+        select_items(
+            &self.conn,
+            "WHERE state = 'failed' AND needs_rescan = 1
+            AND temp_path IS NULL ORDER BY created_at, id",
+            [],
+        )
+    }
+
+    pub fn complete_rescan(
+        &mut self,
+        item: &ItemRecord,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        self.edit_snapshot(item, now, "needs_rescan = ?6", false)?;
+        Ok(())
+    }
+
+    fn edit_snapshot(
+        &mut self,
+        item: &ItemRecord,
+        now: OffsetDateTime,
+        set: &str,
+        value: impl rusqlite::ToSql,
+    ) -> Result<ItemRecord, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_lease(&tx, Some(self.lease.ok_or(StoreError::LeaseLost)?))?;
+        let sql = format!(
+            "UPDATE items SET {set}, updated_at = ?5 WHERE id = ?1 AND state = ?2
+            AND claim_generation = ?3 AND external_job_id IS ?4 RETURNING {ITEM_COLUMNS}"
+        );
+        let result = tx
+            .query_row(
+                &sql,
+                params![
+                    item.id.to_string(),
+                    item.state.as_str(),
+                    item.claim_generation,
+                    item.external_job_id,
+                    timestamp(now)?,
+                    value
+                ],
+                ItemRecord::from_row,
+            )
+            .optional()?;
+        let result = match result {
+            Some(record) => record,
+            None => return Err(state_conflict(&tx, item.id)?),
+        };
+        tx.commit()?;
+        Ok(result)
     }
 
     pub fn counts_by_state(&self) -> Result<HashMap<BackupState, u64>, StoreError> {
@@ -379,7 +559,7 @@ impl Store {
 
     pub fn temp_is_live(&self, path: &RemotePath) -> Result<bool, StoreError> {
         Ok(self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM items WHERE temp_path = ?1 AND state IN ('transferring', 'interrupted', 'uploaded', 'verifying'))",
+            "SELECT EXISTS (SELECT 1 FROM items WHERE temp_path = ?1 AND state IN ('transferring', 'interrupted', 'uploaded', 'verifying', 'failed', 'cancelled'))",
             [path.to_string()], |row| row.get(0))?)
     }
 
@@ -449,8 +629,14 @@ impl Store {
             .transpose()
     }
 
-    pub fn set_paused_reason(&self, reason: Option<ErrorKind>) -> Result<(), StoreError> {
-        set_paused(&self.conn, reason)
+    pub fn set_paused_reason(&mut self, reason: Option<ErrorKind>) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_lease(&tx, self.lease)?;
+        set_paused(&tx, reason)?;
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -526,16 +712,14 @@ fn update_item_guarded(
     from: BackupState,
     to: BackupState,
     patch: &TransitionPatch,
-    expected_job: Option<&str>,
+    expected: Option<&ItemRecord>,
 ) -> Result<ItemRecord, StoreError> {
     if patch
         .temp_path
         .as_ref()
         .is_some_and(|path| !is_temp_path(path))
     {
-        return Err(StoreError::InvalidInput(
-            "temp path must be .opennas/tmp/<uuid>.part",
-        ));
+        return Err(StoreError::InvalidInput("invalid transfer temp path"));
     }
     if to == Transferring
         && (patch.executor == Some(Executor::Engine) && patch.external_job_id.is_some()
@@ -567,11 +751,18 @@ fn update_item_guarded(
             ":remote_path": patch.remote_path.as_ref().map(ToString::to_string),
             ":original_remote_path": patch.original_remote_path.as_ref().map(ToString::to_string),
             ":conflict_index": patch.conflict_index,
-            ":expected_job": expected_job,
+            ":expected_job": expected.and_then(|item| item.external_job_id.as_deref()),
+            ":expected_generation": expected.map(|item| item.claim_generation),
             ":executor": patch.executor.map(Executor::as_str),
             ":temp_path": patch.temp_path.as_ref().map(ToString::to_string),
             ":external_job_id": patch.external_job_id,
             ":etag": patch.etag,
+            ":final_etag": patch.final_etag,
+            ":orphaned_corrupt_path": patch.orphaned_corrupt_path.as_ref().map(ToString::to_string),
+            ":source_size": patch.refreshed_source.map(|(size, _)| i64::try_from(size)).transpose()
+                .map_err(|_| StoreError::InvalidInput("source size exceeds SQLite's integer range"))?,
+            ":source_mtime": patch.refreshed_source.map(|(_, mtime)| timestamp(mtime)).transpose()?,
+            ":preserve_attempt": patch.preserve_attempt,
             ":last_error_kind": error_kind,
             ":last_error_message": patch.last_error_message.as_ref().map(SanitizedErrorMessage::as_str),
             ":next_attempt_at": patch.next_attempt_at.map(timestamp).transpose()?,
@@ -580,19 +771,7 @@ fn update_item_guarded(
         ItemRecord::from_row,
     ).optional()?;
     let Some(item) = item else {
-        let actual: Option<String> = conn
-            .query_row(
-                "SELECT state FROM items WHERE id = ?1",
-                [id.to_string()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let actual = actual
-            .as_deref()
-            .map(BackupState::from_db_str)
-            .transpose()
-            .map_err(|_| StoreError::Corrupt)?;
-        return Err(StoreError::Conflict { actual });
+        return Err(state_conflict(conn, id)?);
     };
     if hash.is_some() && hash != item.local_sha256 {
         return Err(StoreError::InvalidInput(
@@ -606,6 +785,37 @@ fn update_item_guarded(
         params![id.to_string(), from.as_str(), to.as_str(), at, error_kind],
     )?;
     Ok(item)
+}
+
+fn check_transition_lease(
+    conn: &Connection,
+    lease: Option<Lease>,
+    item: &ItemRecord,
+) -> Result<(), StoreError> {
+    if matches!(item.state, Transferring | Interrupted)
+        && item.executor == Some(Executor::External)
+        && item.external_job_id.is_some()
+    {
+        // An extension can resolve its own external claim without coordinating the engine.
+        return Ok(());
+    }
+    check_lease(conn, Some(lease.ok_or(StoreError::LeaseLost)?))
+}
+
+fn state_conflict(conn: &Connection, id: Uuid) -> Result<StoreError, StoreError> {
+    let actual: Option<String> = conn
+        .query_row(
+            "SELECT state FROM items WHERE id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let actual = actual
+        .as_deref()
+        .map(BackupState::from_db_str)
+        .transpose()
+        .map_err(|_| StoreError::Corrupt)?;
+    Ok(StoreError::Conflict { actual })
 }
 
 #[cfg(test)]

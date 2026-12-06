@@ -211,6 +211,21 @@ async fn bad_webdav_credentials_pause_the_queue() {
     assert_eq!(status.backed_up(), 0);
 }
 
+fn set_dav_fixture_mtime(path: &opennas_core::RemotePath, mtime: &str) {
+    // Apache emits weak validators for new files. Set the timestamp of the
+    // synthetic file inside the loopback fixture to test both cases deterministically.
+    let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target = format!("/srv/dav/test/{path}");
+    let status = std::process::Command::new("docker")
+        .current_dir(project)
+        .args([
+            "compose", "exec", "-T", "webdav", "touch", "-c", "-t", mtime, &target,
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 #[tokio::test]
 async fn quarantine_move_requires_unchanged_source_and_preserves_the_destination() {
     use opennas_core::RemotePath;
@@ -235,18 +250,18 @@ async fn quarantine_move_requires_unchanged_source_and_preserves_the_destination
 
     let item = f.store("backup.db").get(id).unwrap().unwrap();
     let source = item.remote_path.unwrap();
+    set_dav_fixture_mtime(&source, "200001010000.00");
     let entry = f.transport.stat(&source).await.unwrap().unwrap();
-    assert!(entry.etag.is_some());
+    let final_etag = entry.etag.as_deref().unwrap();
+    assert!(!final_etag.starts_with("W/"));
     let proof =
         || OwnedRemoteObject::from_owned_record(source.clone(), id, item.owned_remote).unwrap();
     let dir = RemotePath::parse(".opennas/quarantine").unwrap();
     let target = RemotePath::parse(&format!("{dir}/{}", Uuid::new_v4())).unwrap();
     f.transport.ensure_dir_all(&dir).await.unwrap();
-    let mut changed = entry.clone();
-    changed.etag = Some("\"stale-etag\"".into());
     assert_eq!(
         f.transport
-            .quarantine_owned(proof(), &changed, &target)
+            .quarantine_owned(proof(), &entry, "\"stale-etag\"", &target)
             .await
             .unwrap(),
         MoveOutcome::DestinationExists
@@ -255,11 +270,90 @@ async fn quarantine_move_requires_unchanged_source_and_preserves_the_destination
     assert!(f.transport.stat(&target).await.unwrap().is_none());
     assert_eq!(
         f.transport
-            .quarantine_owned(proof(), &entry, &target)
+            .quarantine_owned(proof(), &entry, final_etag, &target)
             .await
             .unwrap(),
         MoveOutcome::Moved
     );
     assert!(f.transport.stat(&source).await.unwrap().is_none());
     assert!(f.transport.stat(&target).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn f1_docker_preserves_replacement_with_or_without_a_recorded_validator() {
+    use bytes::Bytes;
+    use futures_util::stream;
+    use opennas_protocol::PutCondition;
+
+    for record_validator in [true, false] {
+        let f = Fixture::new(None);
+        let engine = f.engine("backup.db").await;
+        Fixture::write_photo(f.source.path(), b"original fixture");
+        let id = engine
+            .enqueue_file(f.source.path(), Path::new(PHOTO))
+            .await
+            .unwrap();
+        let plan = engine.plan_external(id, "fixture-job").await.unwrap();
+        let path = f
+            .store("backup.db")
+            .get(id)
+            .unwrap()
+            .unwrap()
+            .remote_path
+            .unwrap();
+        let put = |bytes: &'static [u8]| {
+            f.transport.put_stream(
+                &path,
+                Box::pin(stream::once(async move { Ok(Bytes::from_static(bytes)) })),
+                bytes.len() as u64,
+                PutCondition::IfNoneMatch,
+            )
+        };
+        put(b"original fixture").await.unwrap();
+        let mtime = if record_validator {
+            "200001010000.00"
+        } else {
+            "209901010000.00"
+        };
+        set_dav_fixture_mtime(&path, mtime);
+        let entry = f.transport.stat(&path).await.unwrap().unwrap();
+        assert_eq!(
+            !entry.etag.as_deref().unwrap().starts_with("W/"),
+            record_validator
+        );
+        engine
+            .report_external_outcome("fixture-job", plan.claim_generation, 201, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            f.store("backup.db")
+                .get(id)
+                .unwrap()
+                .unwrap()
+                .final_etag
+                .is_some(),
+            record_validator
+        );
+        let moved = path.with_conflict_suffix(99).unwrap();
+        assert_eq!(
+            f.transport.move_no_overwrite(&path, &moved).await.unwrap(),
+            opennas_protocol::MoveOutcome::Moved
+        );
+        put(b"independent fixture contents").await.unwrap();
+        engine
+            .run_until_idle(CancellationToken::new())
+            .await
+            .unwrap();
+        let (_, body) = f.transport.get_stream(&path).await.unwrap();
+        use futures_util::TryStreamExt;
+        let contents: Vec<_> = body.try_collect().await.unwrap();
+        assert_eq!(contents.concat(), b"independent fixture contents");
+        let item = f.store("backup.db").get(id).unwrap().unwrap();
+        assert_eq!(
+            item.remote_path,
+            Some(path.with_conflict_suffix(2).unwrap())
+        );
+        assert_eq!(item.orphaned_corrupt_path, Some(path));
+        assert_eq!(item.state, BackupState::Verified);
+    }
 }

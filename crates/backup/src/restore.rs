@@ -51,6 +51,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         request: RestoreRequest,
         cancel: CancellationToken,
     ) -> Result<RestoreSummary, BackupError> {
+        self.ensure_lease().await?;
         let root = blocking(move || {
             Ok(Arc::new(open_root(&std::path::absolute(
                 request.dest_root,

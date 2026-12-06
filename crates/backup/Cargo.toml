@@ -17,7 +17,7 @@ opennas-protocol = { path = "../protocol" }
 opennas-storage = { path = "../storage" }
 thiserror.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "sync"] }
+tokio = { workspace = true, features = ["fs", "io-util", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 tracing.workspace = true
 url.workspace = true

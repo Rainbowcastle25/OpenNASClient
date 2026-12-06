@@ -151,9 +151,14 @@ fn all_twenty_valid_transitions_update_the_item_and_append_one_event() {
     for (i, (from, to)) in valid.into_iter().enumerate() {
         let original = seed(&mut store, i as u128, from);
         let count = event_count(&store, original.id);
+        let generation = original.claim_generation;
         let result = step(&mut store, original, to, at);
         assert_eq!(result.state, to, "{from:?} -> {to:?}");
         assert_eq!(result.updated_at, at);
+        assert_eq!(
+            result.claim_generation,
+            generation + i64::from(matches!(to, Transferring | Verifying))
+        );
         assert_eq!(store.get(result.id).unwrap(), Some(result.clone()));
         assert_eq!(event_count(&store, result.id), count + 1);
         let event: (String, String, String, Option<String>) = store
@@ -442,7 +447,11 @@ fn reclaims_use_fresh_temp_paths_and_only_retryable_attempts_increment_the_count
         let mut first = store.claim_next(ClaimExecutor::Engine, NOW, 1).unwrap();
         assert_eq!(
             first.pop().unwrap().temp_path,
-            Some(temp_path(Uuid::from_u128(100)))
+            Some(path(&format!(
+                ".opennas/tmp/{}/{}.part",
+                store.device_id(),
+                Uuid::from_u128(100)
+            )))
         );
 
         let mut patch = TransitionPatch::new(NOW);
@@ -458,7 +467,11 @@ fn reclaims_use_fresh_temp_paths_and_only_retryable_attempts_increment_the_count
         let mut second = store.claim_next(ClaimExecutor::Engine, NOW, 1).unwrap();
         assert_eq!(
             second.pop().unwrap().temp_path,
-            Some(temp_path(Uuid::from_u128(101)))
+            Some(path(&format!(
+                ".opennas/tmp/{}/{}.part",
+                store.device_id(),
+                Uuid::from_u128(101)
+            )))
         );
     }
 }
@@ -486,6 +499,7 @@ fn external_claim_binds_the_os_job_to_its_planned_item() {
 #[test]
 fn crash_recovery_handles_all_states_and_respects_external_timeout_boundary() {
     let mut store = Store::open_in_memory().unwrap();
+    store.acquire_engine_lease(Uuid::nil(), NOW).unwrap();
     let items = BackupState::ALL
         .into_iter()
         .enumerate()
@@ -554,6 +568,7 @@ fn crash_recovery_handles_all_states_and_respects_external_timeout_boundary() {
 #[test]
 fn audit_failure_rolls_back_every_recovery_update_and_event() {
     let mut store = Store::open_in_memory().unwrap();
+    store.acquire_engine_lease(Uuid::nil(), NOW).unwrap();
     let engine = seed(&mut store, 1, Transferring);
     let verifying = seed(&mut store, 2, Verifying);
     store
@@ -573,6 +588,7 @@ fn audit_failure_rolls_back_every_recovery_update_and_event() {
 #[test]
 fn invalid_temp_paths_cannot_be_persisted_or_returned_for_cleanup() {
     let mut store = Store::open_in_memory().unwrap();
+    store.acquire_engine_lease(Uuid::nil(), NOW).unwrap();
     let queued = seed(&mut store, 1, Queued);
     let mut patch = patch_for(&queued, Transferring, NOW);
     patch.temp_path = Some(path(".opennas/tmp/foreign.part"));
@@ -890,13 +906,7 @@ fn stale_job_cannot_commit_an_outcome_against_a_new_transferring_claim() {
         .pop()
         .unwrap();
     assert!(matches!(
-        store.transition_guarded(
-            queued.id,
-            Transferring,
-            Uploaded,
-            TransitionPatch::new(NOW),
-            Some("old")
-        ),
+        store.transition_guarded(&old, Uploaded, TransitionPatch::new(NOW),),
         Err(StoreError::Conflict {
             actual: Some(Transferring)
         })
@@ -906,4 +916,95 @@ fn stale_job_cannot_commit_an_outcome_against_a_new_transferring_claim() {
         Err(StoreError::Conflict { .. })
     ));
     assert_eq!(store.get(queued.id).unwrap(), Some(current));
+}
+
+#[test]
+fn f2_f3_v2_migration_persists_identity_and_initializes_claim_facts() {
+    let db = TestDb::new();
+    let raw = Connection::open(db.path()).unwrap();
+    raw.execute_batch(include_str!("schema_v1.sql")).unwrap();
+    raw.execute_batch(include_str!("schema_v2.sql")).unwrap();
+    raw.execute("INSERT INTO schema_version VALUES (2)", [])
+        .unwrap();
+    let id = Uuid::from_u128(20).to_string();
+    let at = timestamp(NOW).unwrap();
+    raw.execute(
+        "INSERT INTO items (id, source_kind, source_id, source_size, source_mtime,
+              local_sha256, remote_path, state, executor, temp_path, claimed_at, created_at, updated_at)
+         VALUES (?1, 'file', ?1, 1, ?2, ?3, 'device/file', 'transferring', 'engine', ?4, ?2, ?2, ?2)",
+        params![id, at, HASH.to_string(), temp_path(Uuid::from_u128(21)).to_string()],
+    ).unwrap();
+    drop(raw);
+    let store = Store::open(db.path()).unwrap();
+    assert_eq!(
+        store
+            .conn
+            .query_row("SELECT version FROM schema_version", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    let read_identity = |store: &Store| {
+        store
+            .conn
+            .query_row(
+                "SELECT device_id FROM store_identity WHERE id = 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap()
+    };
+    let device_id = read_identity(&store);
+    assert_ne!(device_id, Uuid::nil());
+    let facts = store
+        .conn
+        .query_row(
+            "SELECT claim_generation, final_etag, orphaned_corrupt_path, needs_rescan,
+                final_write_pending, quarantine_path, cleanup_failures FROM items WHERE id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, bool>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, u32>(6)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(facts, (0, None, None, false, false, None, 0));
+    assert_eq!(read_identity(&Store::open(db.path()).unwrap()), device_id);
+    assert_ne!(read_identity(&Store::open_in_memory().unwrap()), device_id);
+}
+
+#[test]
+fn f3_heartbeat_extends_the_lease_and_previous_owner_cannot_renew_after_takeover() {
+    let db = TestDb::new();
+    let mut first = Store::open(db.path()).unwrap();
+    let mut next = Store::open(db.path()).unwrap();
+    assert!(matches!(
+        next.recover_after_crash(NOW),
+        Err(StoreError::LeaseLost)
+    ));
+    first.acquire_engine_lease(Uuid::from_u128(1), NOW).unwrap();
+    first
+        .renew_engine_lease(NOW + Duration::seconds(30))
+        .unwrap();
+    assert!(matches!(
+        next.acquire_engine_lease(Uuid::from_u128(2), NOW + Duration::seconds(150)),
+        Err(StoreError::LeaseBusy)
+    ));
+    next.acquire_engine_lease(Uuid::from_u128(2), NOW + Duration::seconds(151))
+        .unwrap();
+    assert!(matches!(
+        first.renew_engine_lease(NOW + Duration::seconds(152)),
+        Err(StoreError::LeaseLost)
+    ));
+    first.release_engine_lease().unwrap();
+    next.ensure_engine_lease().unwrap();
 }

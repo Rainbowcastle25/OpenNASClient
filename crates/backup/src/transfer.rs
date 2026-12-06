@@ -7,7 +7,7 @@ use opennas_core::{
 };
 use opennas_protocol::{
     ByteStream, MoveOutcome, OwnedRemoteObject, PutCondition, RemoteEntry, Transport,
-    TransportError,
+    TransportError, parse_etag,
 };
 use opennas_storage::{ItemRecord, StoreError, TransitionPatch};
 use time::Duration;
@@ -20,7 +20,10 @@ use crate::{
 };
 
 enum TransferOutcome {
-    Uploaded { etag: Option<String> },
+    Uploaded {
+        etag: Option<String>,
+        final_etag: Option<String>,
+    },
     Duplicate(RemoteEntry),
     Conflict,
 }
@@ -45,36 +48,36 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         cancel: &CancellationToken,
     ) -> Result<BackupState, BackupError> {
         let explicit = self.item_cancellation(item.id)?;
-        let result = tokio::select! {
-            biased;
-            () = explicit.cancelled() => {
-                self.mark_cancelled(&item).await?;
-                Ok(Cancelled)
-            },
-            () = cancel.cancelled() => self.transfer_error(&item, ErrorKind::Cancelled).await,
-            outcome = self.upload(&item) => match outcome {
-                Ok(TransferOutcome::Uploaded { etag }) => {
-                    let mut patch = TransitionPatch::new(self.clock.now());
-                    patch.etag = etag;
-                    self.change(&item, Uploaded, patch).await?;
-                    Ok(Uploaded)
-                }
-                Ok(TransferOutcome::Duplicate(entry)) => {
-                    self.accept_duplicate(&item, entry.etag).await
-                }
-                Ok(TransferOutcome::Conflict) => self.transfer_error(&item, ErrorKind::Conflict).await,
-                Err(BackupError::SourceChanged) => {
-                    self.fail(&item, ErrorKind::SourceChanged).await?;
-                    self.cleanup_best_effort(&item).await;
-                    let source = LocalSource::from_id(&item.source_id)?;
-                    if let Err(error) = self.enqueue_source(source).await {
-                        tracing::warn!(item_id = %item.id, kind = ?error.kind(), "Could not enqueue the changed source");
+        let result = async {
+            tokio::select! {
+                biased;
+                () = explicit.cancelled() => {
+                    self.mark_cancelled(&item).await?;
+                    Ok(Cancelled)
+                },
+                () = cancel.cancelled() => self.transfer_error(&item, ErrorKind::Cancelled).await,
+                outcome = self.upload(&item) => match outcome {
+                    Ok(TransferOutcome::Uploaded { etag, final_etag }) => {
+                        let mut patch = TransitionPatch::new(self.clock.now());
+                        patch.etag = etag;
+                        patch.final_etag = final_etag;
+                        self.change(&item, Uploaded, patch).await?;
+                        Ok(Uploaded)
                     }
-                    Ok(Failed)
-                }
-                Err(error) => self.transfer_error(&item, error.kind()).await,
-            },
-        };
+                    Ok(TransferOutcome::Duplicate(entry)) => {
+                        self.accept_duplicate(&item, entry.etag).await
+                    }
+                    Ok(TransferOutcome::Conflict) => self.transfer_error(&item, ErrorKind::Conflict).await,
+                    Err(BackupError::SourceChanged) => {
+                        let failed = self.fail(&item, ErrorKind::SourceChanged).await?;
+                        self.clean_after_failure(&failed).await?;
+                        Ok(Failed)
+                    }
+                    Err(error) => self.transfer_error(&item, error.kind()).await,
+                },
+            }
+        }
+        .await;
         self.forget_cancellation(item.id)?;
         result
     }
@@ -136,8 +139,15 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             return Err(BackupError::SourceChanged);
         }
 
+        let snapshot = item.clone();
+        let now = self.clock.now();
+        self.db(move |store| store.mark_final_write(&snapshot, now))
+            .await?;
         match self.transport.move_no_overwrite(temp, path).await? {
-            MoveOutcome::Moved => Ok(TransferOutcome::Uploaded { etag }),
+            MoveOutcome::Moved => Ok(TransferOutcome::Uploaded {
+                etag,
+                final_etag: self.capture_final_etag(path).await,
+            }),
             MoveOutcome::DestinationExists => match self.destination(item).await? {
                 Destination::Equal(entry) => {
                     self.clean_temp(Some(temp)).await?;
@@ -145,6 +155,17 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                 }
                 Destination::Vacant | Destination::Occupied => Ok(TransferOutcome::Conflict),
             },
+        }
+    }
+
+    pub(crate) async fn capture_final_etag(&self, path: &RemotePath) -> Option<String> {
+        match self.transport.stat(path).await {
+            Ok(Some(entry)) if !entry.is_dir => entry.etag.as_deref().and_then(strong_etag),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::debug!(kind = ?error.kind, "Could not capture the final write validator");
+                None
+            }
         }
     }
 
@@ -194,6 +215,12 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             ErrorKind::Conflict if item.conflict_index < crate::engine::MAX_CONFLICTS => {
                 Some(Duration::ZERO)
             }
+            ErrorKind::Transient
+                if item.attempt.saturating_add(1) >= MAX_ATTEMPTS
+                    && self.item(item.id).await?.final_write_pending =>
+            {
+                Some(Duration::ZERO)
+            }
             ErrorKind::Transient if item.attempt.saturating_add(1) < MAX_ATTEMPTS => self
                 .retry
                 .next_delay(item.attempt)
@@ -205,8 +232,8 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             self.change(item, Interrupted, patch).await?;
             Ok(Interrupted)
         } else {
-            self.change(item, Failed, patch).await?;
-            self.cleanup_best_effort(item).await;
+            let failed = self.change(item, Failed, patch).await?;
+            self.clean_after_failure(&failed).await?;
             Ok(Failed)
         }
     }
@@ -264,17 +291,12 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                 Ok(self.change(item, Verified, patch).await?.state)
             }
             Ok(Readback::Different(entry)) if item.owned_remote => {
-                match self.quarantine(item, &entry).await {
-                    Ok(MoveOutcome::Moved) => self.integrity_retry(item).await,
-                    // A rejected source precondition or occupied quarantine path
-                    // leaves both remote objects alone. Retry at another name.
-                    Ok(MoveOutcome::DestinationExists) => self.requeue(item, true).await,
-                    Err(BackupError::Transport(error)) if error.status == Some(404) => {
-                        self.integrity_retry(item).await
-                    }
-                    Err(error) => self.verification_error(item, error.kind()).await,
+                if item.final_etag.is_none() {
+                    return self.orphan_corrupt(item).await;
                 }
+                self.quarantine_and_retry(item, entry).await
             }
+            Ok(Readback::Replaced) if item.owned_remote => self.orphan_corrupt(item).await,
             Ok(Readback::Missing) if item.owned_remote => self.integrity_retry(item).await,
             Ok(Readback::Missing | Readback::Replaced | Readback::Different(_)) => {
                 self.requeue(item, true).await
@@ -299,23 +321,25 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         {
             return Ok(Readback::Match(hash));
         }
-        if let (Some(written), Some(observed)) = (strong_etag(&item.etag), strong_etag(&entry.etag))
-            && written != observed
-        {
-            return Ok(Readback::Replaced);
-        }
         Ok(Readback::Different(entry))
     }
 
-    async fn quarantine(
+    async fn quarantine_and_retry(
         &self,
         item: &ItemRecord,
-        entry: &RemoteEntry,
-    ) -> Result<MoveOutcome, BackupError> {
+        entry: RemoteEntry,
+    ) -> Result<BackupState, BackupError> {
+        let path = required_path(item)?;
+        // The readback entry supplies the exact href. Only the write-time validator
+        // can authorize a MOVE, even if the readback reports a different ETag.
+        let final_etag = item
+            .final_etag
+            .as_deref()
+            .ok_or(BackupError::InvalidRecord)?;
         let transfer = item
             .temp_path
             .as_ref()
-            .and_then(temp_object)
+            .and_then(|path| temp_object(self.device_id, path))
             .and_then(|object| {
                 object
                     .path()
@@ -326,32 +350,58 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                     .ok()
             })
             .unwrap_or(item.id);
-        let owned = OwnedRemoteObject::from_owned_record(
-            required_path(item)?.clone(),
-            transfer,
-            item.owned_remote,
-        )
-        .ok_or(BackupError::InvalidRecord)?;
+        let owned = OwnedRemoteObject::from_owned_record(path.clone(), transfer, item.owned_remote)
+            .ok_or(BackupError::InvalidRecord)?;
         let dir = RemotePath::parse(".opennas/quarantine")?;
-        let prefix = if item.temp_path.is_some() {
-            format!("{transfer}-")
+        let current = if item.quarantine_path.is_some() {
+            item.clone()
         } else {
-            // One external item can have more than one successful OS transfer.
-            format!("{transfer}-{}-", item.attempt)
+            let prefix = if item.temp_path.is_some() {
+                format!("{transfer}-")
+            } else {
+                format!("{transfer}-{}-", item.attempt)
+            };
+            let name = path.file_name().as_str();
+            let end = name.floor_char_boundary(255 - prefix.len());
+            let name = name[..end].trim_end_matches(['.', ' ']);
+            let destination = RemotePath::parse(&format!("{dir}/{prefix}{name}"))?;
+            if let Err(error) = self.transport.ensure_dir_all(&dir).await {
+                return self.verification_error(item, error.kind).await;
+            }
+            let snapshot = item.clone();
+            let now = self.clock.now();
+            self.db(move |store| store.persist_quarantine_intent(&snapshot, now, &destination))
+                .await?
         };
-        let name = entry.path.file_name().as_str();
-        let end = name.floor_char_boundary(255 - prefix.len());
-        let name = name[..end].trim_end_matches(['.', ' ']);
-        let destination = RemotePath::parse(&format!("{dir}/{prefix}{name}"))?;
-        self.transport.ensure_dir_all(&dir).await?;
-        Ok(self
+        let destination = current
+            .quarantine_path
+            .as_ref()
+            .ok_or(BackupError::InvalidRecord)?;
+        self.ensure_lease().await?;
+        match self
             .transport
-            .quarantine_owned(owned, entry, &destination)
-            .await?)
+            .quarantine_owned(owned, &entry, final_etag, destination)
+            .await
+        {
+            Ok(MoveOutcome::Moved) => self.integrity_retry(&current).await,
+            Ok(MoveOutcome::DestinationExists) => self.orphan_corrupt(&current).await,
+            Err(error) if error.status == Some(404) => self.integrity_retry(&current).await,
+            Err(error) => self.verification_error(&current, error.kind).await,
+        }
+    }
+
+    async fn orphan_corrupt(&self, item: &ItemRecord) -> Result<BackupState, BackupError> {
+        let mut patch = error_patch(self.clock.now(), ErrorKind::Integrity);
+        patch.orphaned_corrupt_path = Some(required_path(item)?.clone());
+        if item.attempt >= MAX_ATTEMPTS {
+            return Ok(self.change(item, Failed, patch).await?.state);
+        }
+        self.requeue_with_patch(item, true, patch).await
     }
 
     async fn integrity_retry(&self, item: &ItemRecord) -> Result<BackupState, BackupError> {
-        if item.attempt.saturating_add(1) >= MAX_ATTEMPTS {
+        let attempt = item.attempt + u32::from(item.quarantine_path.is_none());
+        if attempt >= MAX_ATTEMPTS {
             self.fail(item, ErrorKind::Integrity).await?;
             Ok(Failed)
         } else {
@@ -370,10 +420,14 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             ErrorKind::Cancelled | ErrorKind::AuthRequired | ErrorKind::StorageFull => {
                 Some(Duration::ZERO)
             }
-            ErrorKind::Transient if item.attempt.saturating_add(1) < MAX_ATTEMPTS => self
-                .retry
-                .next_delay(item.attempt)
-                .and_then(|delay| Duration::try_from(delay).ok()),
+            ErrorKind::Transient
+                if item.quarantine_path.is_some()
+                    || item.attempt.saturating_add(1) < MAX_ATTEMPTS =>
+            {
+                self.retry
+                    .next_delay(item.attempt.min(MAX_ATTEMPTS - 1))
+                    .and_then(|delay| Duration::try_from(delay).ok())
+            }
             _ => None,
         };
         if let Some(delay) = delay {
@@ -400,9 +454,11 @@ fn open_unchanged(
     }
 }
 
-fn strong_etag(etag: &Option<String>) -> Option<&str> {
-    etag.as_deref()
-        .filter(|tag| tag.starts_with('"') && tag.ends_with('"'))
+fn strong_etag(etag: &str) -> Option<String> {
+    (etag.len() <= 1024)
+        .then(|| parse_etag(etag))
+        .flatten()
+        .filter(|tag| !tag.starts_with("W/"))
 }
 
 async fn hash_body(mut body: ByteStream, max: u64) -> Result<Option<ContentHash>, BackupError> {

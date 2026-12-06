@@ -281,7 +281,7 @@ async fn streams_20_mib_and_never_clobbers_existing_files() {
             let destination = fixture_path("Device/Photos/Cafe\u{301}.bin");
             assert!(transport.stat(&destination).await.unwrap().is_none());
             let transfer_id = Uuid::from_u128(1);
-            let temp = OwnedRemoteObject::temp(transfer_id);
+            let temp = OwnedRemoteObject::temp(Uuid::nil(), transfer_id);
             transport
                 .ensure_dir_all(&temp.path().parent().unwrap())
                 .await
@@ -370,7 +370,7 @@ async fn streams_20_mib_and_never_clobbers_existing_files() {
             );
             assert!(transport.stat(&destination).await.unwrap().is_some());
 
-            let folder = OwnedRemoteObject::temp(Uuid::from_u128(2));
+            let folder = OwnedRemoteObject::temp(Uuid::nil(), Uuid::from_u128(2));
             let folder_path = folder.path().clone();
             transport.ensure_dir_all(&folder_path).await.unwrap();
             assert_eq!(
@@ -380,7 +380,7 @@ async fn streams_20_mib_and_never_clobbers_existing_files() {
             assert!(transport.stat(&folder_path).await.unwrap().unwrap().is_dir);
 
             transport.delete_owned(temp).await.unwrap();
-            let temp = OwnedRemoteObject::temp(transfer_id);
+            let temp = OwnedRemoteObject::temp(Uuid::nil(), transfer_id);
             assert!(transport.stat(temp.path()).await.unwrap().is_none());
             transport.delete_owned(temp).await.unwrap();
         })
