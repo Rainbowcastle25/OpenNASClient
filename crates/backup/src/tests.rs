@@ -4,7 +4,8 @@ use std::{collections::HashMap, fs, path::Path, sync::Arc};
 
 use bytes::Bytes;
 use opennas_core::{
-    Clock, ErrorKind, ManualClock, RemotePath, ZeroJitter, hash_reader, state::BackupState::*,
+    Clock, ErrorKind, ManualClock, RemotePath, ServerConfig, SystemClock, TrustConfig, ZeroJitter,
+    hash_reader, state::BackupState::*,
 };
 use opennas_protocol::{OwnedRemoteObject, Transport};
 use opennas_storage::{ClaimExecutor, Executor, Store, StoreError};
@@ -13,13 +14,174 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::{
-    BackupError, CancellationToken, Engine, EngineConfig, ItemId, RestoreRequest, RestoreSelection,
+    BackupError, CancellationToken, Engine, EngineConfig, ExternalReporter, ItemId, RestoreRequest,
+    RestoreSelection,
     testing::{FakeTransport, Fault, Gate, Operation},
 };
 
 type TestEngine = Engine<FakeTransport, ManualClock, ZeroJitter>;
 const ORIGINAL: &[u8] = b"original bytes";
 const DIFFERENT: &[u8] = b"modified bytes";
+
+#[tokio::test]
+async fn prehashed_assets_share_planning_and_are_reserved_for_the_external_executor() {
+    let f = Fixture::new().await;
+    let hash = hash_reader(ORIGINAL, 256).unwrap().0;
+    let enqueue = |kind: &str, id: &str, name: &'static str| {
+        f.engine.enqueue_prehashed(
+            kind.into(),
+            id.into(),
+            ORIGINAL.len() as u64,
+            f.engine.clock.now(),
+            hash,
+            name,
+        )
+    };
+    let first = enqueue("photo", "asset-1", "image.jpg").await.unwrap();
+    assert_eq!(
+        enqueue("photo", "asset-1", "new-hint.jpg").await.unwrap(),
+        first
+    );
+    let second = enqueue("photo", "asset-2", "image.jpg").await.unwrap();
+    assert_eq!(
+        f.path(first).await.to_string(),
+        "test-00000000/Photos/1970/01/image.jpg"
+    );
+    assert_eq!(
+        f.path(second).await.to_string(),
+        "test-00000000/Photos/1970/01/image (2).jpg"
+    );
+    for result in [
+        enqueue("file", "asset", "image.jpg").await,
+        enqueue("photo", "", "image.jpg").await,
+        enqueue("photo", "asset", "../image.jpg").await,
+    ] {
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+    f.run().await;
+    assert_eq!(f.engine.item(first).await.unwrap().state, Queued);
+    assert!(f.dav.calls(Operation::Put).is_empty());
+    let plan = f.engine.plan_external(first, "job").await.unwrap();
+    assert_eq!(plan.transfer_id, first);
+}
+
+#[tokio::test]
+async fn credential_free_reporting_fences_callbacks_and_defers_conflict_readback() {
+    let db = tempdir().unwrap();
+    let db_path = db.path().join("backup.sqlite");
+    let dav = FakeTransport::default();
+    let store = Store::open(&db_path).unwrap();
+    let device_id = store.device_id();
+    let engine = Engine::new(
+        store,
+        dav.clone(),
+        SystemClock,
+        ZeroJitter,
+        EngineConfig {
+            device_id,
+            device_label: "iPhone".into(),
+            ..EngineConfig::default()
+        },
+    );
+    engine.start().await.unwrap();
+    let id = engine
+        .enqueue_prehashed(
+            "photo".into(),
+            "asset".into(),
+            ORIGINAL.len() as u64,
+            OffsetDateTime::UNIX_EPOCH,
+            hash_reader(ORIGINAL, 256).unwrap().0,
+            "asset.jpg",
+        )
+        .await
+        .unwrap();
+    let plan = engine.plan_external(id, "os-job").await.unwrap();
+    let reporter = |label: &str| {
+        ExternalReporter::new(
+            Store::open(&db_path).unwrap(),
+            ServerConfig {
+                base_url: dav.base_url().clone(),
+                trust: TrustConfig::SystemRoots,
+                device_label: label.into(),
+            },
+        )
+        .unwrap()
+    };
+    let reporter_for_other_destination = reporter("other");
+    assert!(matches!(
+        reporter_for_other_destination
+            .report_external_outcome("os-job", plan.claim_generation, 201, None)
+            .await,
+        Err(BackupError::DestinationMismatch)
+    ));
+    let reporter = reporter("iPhone");
+    reporter
+        .report_external_outcome("os-job", plan.claim_generation + 1, 201, None)
+        .await
+        .unwrap();
+    assert_eq!(engine.item(id).await.unwrap().state, Transferring);
+    dav.seed_href(plan.url.path().into(), ORIGINAL);
+    reporter
+        .report_external_outcome("os-job", plan.claim_generation, 412, None)
+        .await
+        .unwrap();
+    reporter
+        .report_external_outcome(
+            "os-job",
+            plan.claim_generation,
+            201,
+            Some("\"stale\"".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(engine.item(id).await.unwrap().state, Interrupted);
+    assert!(dav.calls(Operation::Get).is_empty());
+    assert!(matches!(
+        engine
+            .plan_external_with_conflict_readback(id, "new-job")
+            .await,
+        Err(BackupError::ItemUnavailable)
+    ));
+    let run = engine
+        .verify_pending(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(run.verified, 1);
+    let item = engine.item(id).await.unwrap();
+    assert_eq!(
+        (item.state, item.owned_remote, item.attempt),
+        (Verified, false, 0)
+    );
+    assert_eq!(item.final_etag, None);
+
+    let id = engine
+        .enqueue_prehashed(
+            "photo".into(),
+            "second-asset".into(),
+            ORIGINAL.len() as u64,
+            OffsetDateTime::UNIX_EPOCH,
+            hash_reader(ORIGINAL, 256).unwrap().0,
+            "second.jpg",
+        )
+        .await
+        .unwrap();
+    let original = engine.plan_external(id, "conflicted-job").await.unwrap();
+    dav.seed_href(original.url.path().into(), DIFFERENT);
+    reporter
+        .report_external_outcome("conflicted-job", original.claim_generation, 412, None)
+        .await
+        .unwrap();
+    let retry = engine
+        .plan_external_with_conflict_readback(id, "retry-job")
+        .await
+        .unwrap();
+    assert!(retry.url.path().ends_with("/second%20(2).jpg"));
+    assert_eq!(engine.item(id).await.unwrap().attempt, 0);
+    let existing = RemotePath::from_href(dav.base_url(), original.url.as_str())
+        .unwrap()
+        .unwrap();
+    assert_eq!(dav.bytes(&existing).as_deref(), Some(DIFFERENT));
+}
 
 #[tokio::test]
 async fn r3_2_paused_cleanup_keeps_a_failed_delete_pending_with_backoff() {

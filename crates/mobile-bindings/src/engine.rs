@@ -1,0 +1,366 @@
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+};
+
+use opennas_backup::{
+    BackupError, CancellationToken, Engine, EngineConfig, ItemId, RestoreRequest, RestoreSelection,
+};
+use opennas_core::{Credentials, PathSegment, RandomJitter, Secret, ServerConfig, SystemClock};
+use opennas_protocol::{Transport, WebDavTransport};
+use opennas_storage::Store;
+use time::OffsetDateTime;
+
+use crate::{
+    AssetHasher, FfiError, FfiExternalCandidate, FfiRestoreSummary, FfiRunSummary, FfiServerConfig,
+    FfiStatus, FfiTransferPlan, MobileRuntime, local_path,
+};
+
+#[derive(Debug, uniffi::Object)]
+pub struct MobileEngine {
+    db_path: PathBuf,
+    config: ServerConfig,
+    runtime: Arc<MobileRuntime>,
+    starting: tokio::sync::Mutex<()>,
+    session: OnceLock<Arc<Session<WebDavTransport>>>,
+}
+
+#[uniffi::export]
+impl MobileEngine {
+    #[uniffi::constructor]
+    pub fn open(
+        db_path: String,
+        config: FfiServerConfig,
+        device_label: String,
+    ) -> Result<Arc<Self>, FfiError> {
+        let mut config = config.into_server_config()?;
+        PathSegment::parse(&format!("{device_label}-00000000")).map_err(BackupError::from)?;
+        config.device_label = device_label;
+        Ok(Arc::new(Self {
+            db_path: local_path(db_path)?,
+            config,
+            runtime: MobileRuntime::new()?,
+            starting: tokio::sync::Mutex::new(()),
+            session: OnceLock::new(),
+        }))
+    }
+
+    pub async fn start_session(
+        self: Arc<Self>,
+        username: String,
+        password: String,
+    ) -> Result<(), FfiError> {
+        let credentials = Credentials {
+            username,
+            password: Secret::new(password),
+        };
+        let runtime = Arc::clone(&self.runtime);
+        runtime
+            .dispatch(async move {
+                let _starting = self.starting.lock().await;
+                if self.session.get().is_some() {
+                    return Err(FfiError::SessionAlreadyStarted);
+                }
+                let transport = WebDavTransport::new(self.config.clone(), credentials)
+                    .map_err(BackupError::from)?;
+                let db_path = self.db_path.clone();
+                let store = tokio::task::spawn_blocking(move || Store::open(db_path))
+                    .await
+                    .map_err(|_| FfiError::runtime())?
+                    .map_err(BackupError::from)?;
+                let config = EngineConfig {
+                    device_id: store.device_id(),
+                    device_label: self.config.device_label.clone(),
+                    ..EngineConfig::default()
+                };
+                let engine = Engine::new(store, transport, SystemClock, RandomJitter, config);
+                engine.start().await?;
+                self.session
+                    .set(Arc::new(Session::new(engine)))
+                    .map_err(|_| FfiError::SessionAlreadyStarted)
+            })
+            .await
+    }
+
+    pub async fn status(&self) -> Result<FfiStatus, FfiError> {
+        let session = self.session()?;
+        self.runtime
+            .dispatch(async move { session.status().await })
+            .await
+    }
+
+    pub async fn resume(&self) -> Result<(), FfiError> {
+        let session = self.session()?;
+        self.runtime
+            .dispatch(async move { Ok(session.engine.resume().await?) })
+            .await
+    }
+
+    pub async fn cancel_item(&self, id: String) -> Result<(), FfiError> {
+        let session = self.session()?;
+        let id = parse_id(&id)?;
+        self.runtime
+            .dispatch(async move { Ok(session.engine.cancel_item(id).await?) })
+            .await
+    }
+
+    pub async fn run_until_idle(&self) -> Result<FfiRunSummary, FfiError> {
+        self.session()?.run_until_idle(&self.runtime).await
+    }
+
+    pub fn cancel_run(&self) -> Result<(), FfiError> {
+        self.session()?.cancel_run()
+    }
+
+    pub async fn verify_pending(&self) -> Result<FfiRunSummary, FfiError> {
+        let session = self.session()?;
+        self.runtime
+            .dispatch(async move {
+                Ok(session
+                    .engine
+                    .verify_pending(CancellationToken::new())
+                    .await?
+                    .into())
+            })
+            .await
+    }
+
+    pub async fn sweep_temp(&self) -> Result<u64, FfiError> {
+        let session = self.session()?;
+        self.runtime
+            .dispatch(async move { Ok(session.engine.sweep_temp().await? as u64) })
+            .await
+    }
+
+    pub fn begin_asset_hash(&self) -> Arc<AssetHasher> {
+        AssetHasher::new()
+    }
+
+    pub async fn enqueue_asset(
+        &self,
+        source_kind: String,
+        source_id: String,
+        size: u64,
+        mtime_unix: i64,
+        sha256_hex: String,
+        remote_name_hint: String,
+    ) -> Result<String, FfiError> {
+        let session = self.session()?;
+        self.runtime
+            .dispatch(async move {
+                session
+                    .enqueue_asset(
+                        source_kind,
+                        source_id,
+                        size,
+                        mtime_unix,
+                        sha256_hex,
+                        remote_name_hint,
+                    )
+                    .await
+            })
+            .await
+    }
+
+    pub async fn external_candidates(&self) -> Result<Vec<FfiExternalCandidate>, FfiError> {
+        let session = self.session()?;
+        self.runtime
+            .dispatch(async move {
+                Ok(session
+                    .engine
+                    .external_candidates()
+                    .await?
+                    .into_iter()
+                    .map(|(job_id, generation)| FfiExternalCandidate { job_id, generation })
+                    .collect())
+            })
+            .await
+    }
+
+    pub async fn plan_external(
+        &self,
+        item_id: String,
+        job_id: String,
+    ) -> Result<FfiTransferPlan, FfiError> {
+        let session = self.session()?;
+        self.runtime
+            .dispatch(async move { session.plan_external(item_id, job_id).await })
+            .await
+    }
+
+    pub async fn report_external_outcome(
+        &self,
+        job_id: String,
+        generation: i64,
+        status: u16,
+        etag: Option<String>,
+    ) -> Result<(), FfiError> {
+        let session = self.session()?;
+        self.runtime
+            .dispatch(async move {
+                Ok(session
+                    .engine
+                    .report_external_outcome(&job_id, generation, status, etag)
+                    .await?)
+            })
+            .await
+    }
+
+    pub async fn reconcile_external(
+        &self,
+        candidates: Vec<FfiExternalCandidate>,
+        active_job_ids: Vec<String>,
+    ) -> Result<u64, FfiError> {
+        let session = self.session()?;
+        let candidates: Vec<_> = candidates
+            .into_iter()
+            .map(|value| (value.job_id, value.generation))
+            .collect();
+        self.runtime
+            .dispatch(async move {
+                Ok(session
+                    .engine
+                    .reconcile_external(&candidates, &active_job_ids)
+                    .await? as u64)
+            })
+            .await
+    }
+
+    pub async fn restore_items(
+        &self,
+        ids: Vec<String>,
+        dest_dir: String,
+    ) -> Result<FfiRestoreSummary, FfiError> {
+        let session = self.session()?;
+        let ids = ids
+            .iter()
+            .map(|id| parse_id(id))
+            .collect::<Result<_, _>>()?;
+        let request = RestoreRequest {
+            selection: RestoreSelection::Items(ids),
+            dest_root: local_path(dest_dir)?,
+        };
+        self.runtime
+            .dispatch(async move {
+                Ok(session
+                    .engine
+                    .restore(request, CancellationToken::new())
+                    .await?
+                    .into())
+            })
+            .await
+    }
+}
+
+impl MobileEngine {
+    fn session(&self) -> Result<Arc<Session<WebDavTransport>>, FfiError> {
+        self.session.get().cloned().ok_or(FfiError::SessionRequired)
+    }
+}
+
+fn parse_id(id: &str) -> Result<ItemId, FfiError> {
+    id.parse()
+        .map_err(|_| FfiError::invalid("Invalid backup item ID"))
+}
+
+#[derive(Debug)]
+struct Session<T> {
+    engine: Engine<T, SystemClock, RandomJitter>,
+    active_run: Mutex<Option<CancellationToken>>,
+}
+
+impl<T: Transport + 'static> Session<T> {
+    fn new(engine: Engine<T, SystemClock, RandomJitter>) -> Self {
+        Self {
+            engine,
+            active_run: Mutex::new(None),
+        }
+    }
+
+    async fn status(&self) -> Result<FfiStatus, FfiError> {
+        Ok(self.engine.status().await?.into())
+    }
+
+    async fn run_until_idle(
+        self: &Arc<Self>,
+        runtime: &Arc<MobileRuntime>,
+    ) -> Result<FfiRunSummary, FfiError> {
+        let token = CancellationToken::new();
+        {
+            let mut active_run = self.active_run.lock().map_err(|_| FfiError::runtime())?;
+            if active_run.is_some() {
+                return Err(FfiError::RunInProgress);
+            }
+            *active_run = Some(token.clone());
+        }
+        let run = ActiveRun(Arc::clone(self));
+        let _cancel_on_drop = token.clone().drop_guard();
+        runtime
+            .dispatch(async move { Ok(run.session().engine.run_until_idle(token).await?.into()) })
+            .await
+    }
+
+    fn cancel_run(&self) -> Result<(), FfiError> {
+        if let Some(token) = self
+            .active_run
+            .lock()
+            .map_err(|_| FfiError::runtime())?
+            .as_ref()
+        {
+            token.cancel();
+        }
+        Ok(())
+    }
+
+    async fn enqueue_asset(
+        &self,
+        source_kind: String,
+        source_id: String,
+        size: u64,
+        mtime_unix: i64,
+        sha256_hex: String,
+        remote_name_hint: String,
+    ) -> Result<String, FfiError> {
+        let mtime = OffsetDateTime::from_unix_timestamp(mtime_unix)
+            .map_err(|_| FfiError::invalid("Invalid asset modification time"))?;
+        let hash = sha256_hex
+            .parse()
+            .map_err(|_| FfiError::invalid("Invalid asset SHA-256 hash"))?;
+        let id = self
+            .engine
+            .enqueue_prehashed(source_kind, source_id, size, mtime, hash, &remote_name_hint)
+            .await?;
+        Ok(id.to_string())
+    }
+
+    async fn plan_external(
+        &self,
+        item_id: String,
+        job_id: String,
+    ) -> Result<FfiTransferPlan, FfiError> {
+        Ok(self
+            .engine
+            .plan_external_with_conflict_readback(parse_id(&item_id)?, &job_id)
+            .await?
+            .into())
+    }
+}
+
+struct ActiveRun<T>(Arc<Session<T>>);
+
+impl<T> ActiveRun<T> {
+    fn session(&self) -> &Session<T> {
+        &self.0
+    }
+}
+
+impl<T> Drop for ActiveRun<T> {
+    fn drop(&mut self) {
+        if let Ok(mut active_run) = self.0.active_run.lock() {
+            *active_run = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

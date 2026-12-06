@@ -1,0 +1,49 @@
+name: iOS bindings
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'apps/ios/**'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - 'scripts/build-ios-bindings.sh'
+      - '.github/workflows/ios.yml'
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'apps/ios/**'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - 'scripts/build-ios-bindings.sh'
+      - '.github/workflows/ios.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bindings:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - name: Audit first-party Rust for unsafe
+        run: |
+          if grep -REn --include='*.rs' '(^|[^[:alnum:]_])unsafe([^[:alnum:]_]|$)' crates/mobile-bindings; then
+            exit 1
+          else
+            test "$?" -eq 1
+          fi
+      - name: Build XCFramework and generate Swift bindings
+        run: scripts/build-ios-bindings.sh
+      # TODO(P3-3): Run the unsigned xcodebuild simulator tests once apps/ios exists.

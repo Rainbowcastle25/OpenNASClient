@@ -18,6 +18,17 @@ allow = [
 ]
 exceptions = [
     { name = "winx", allow = ["Apache-2.0 WITH LLVM-exception"] }, # Windows filesystem support in cap-std.
+    { crate = "target-lexicon@0.13.6", allow = ["Apache-2.0 WITH LLVM-exception"] }, # Bindgen target triples.
+    # The ADR-0010 scaffolding and its optional Swift generator use MPL-2.0.
+    { crate = "uniffi@0.33.0", allow = ["MPL-2.0"] },
+    { crate = "uniffi_bindgen@0.33.0", allow = ["MPL-2.0"] },
+    { crate = "uniffi_core@0.33.0", allow = ["MPL-2.0"] },
+    { crate = "uniffi_internal_macros@0.33.0", allow = ["MPL-2.0"] },
+    { crate = "uniffi_macros@0.33.0", allow = ["MPL-2.0"] },
+    { crate = "uniffi_meta@0.33.0", allow = ["MPL-2.0"] },
+    { crate = "uniffi_parse_rs@0.33.0", allow = ["MPL-2.0"] },
+    { crate = "uniffi_pipeline@0.33.0", allow = ["MPL-2.0"] },
+    { crate = "uniffi_udl@0.33.0", allow = ["MPL-2.0"] },
 ]
 
 [bans]
