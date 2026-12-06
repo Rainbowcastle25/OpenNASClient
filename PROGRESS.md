@@ -60,3 +60,8 @@ Local verification used Rust 1.100.0 through mise and cargo-deny 0.22.3.
 The two seeded path properties each ran 512 cases. Adversarial unit cases cover literal and encoded dot segments, encoded separators, malformed UTF-8, mismatched origins, prefix siblings, Unicode expansion, and Windows device and drive names. The WebDAV integration suite is outside this core-only task's scope.
 
 `RemotePath::from_href` decodes each segment once, compares the decoded base before NFC normalization, and accepts one trailing slash on a collection href. `ServerConfig` checks the parsed base path for encoded separators and malformed escapes. Local restore rejects Windows-invalid names across platforms. HTTP 404 maps to `Permanent` under the state machine's fallback rule. The synchronous hash reader uses `buf_size` to limit each read within its fixed 256 KiB buffer. Retry jitter is additive up to the base delay, with a 15-minute cap on the result. The eight-attempt limit is reached first with the current constants.
+
+## 2026-12-06: P1-1 review (Opus)
+- Reviewed dd3cae0..1997a6b. Href containment, encoded separators, dot segments and the prefix-sibling base are correctly rejected. Secret redaction is tested. Re-ran `cargo test --locked`: passing.
+- Design gap found: NFC normalization means foreign NFD names can't be fetched by reconstructed URL. Fix scheduled in P1-3 (keep the raw href).
+- P1-2 (storage) and P1-3 (protocol) delegated in parallel.

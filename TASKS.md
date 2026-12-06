@@ -117,7 +117,7 @@ WebDAV client implementation, SQLite, hashing, and any app or UI code. Don't cre
 
 ---
 
-## P1-1: opennas-core domain types (status: in-progress (Sol))
+## P1-1: opennas-core domain types (status: done, reviewed by Opus 2026-12-06)
 
 **Spec:** `docs/architecture/engine-contracts.md`, section "P1-1 `opennas-core`". It's binding: implement every item and every invariant listed there.
 
@@ -133,6 +133,37 @@ WebDAV client implementation, SQLite, hashing, and any app or UI code. Don't cre
 
 **Verification:** fmt, clippy `-D warnings`, `cargo test --locked`, `cargo deny check`. Report the test counts.
 **Out of scope:** storage, protocol and backup crates.
+
+---
+
+## P1-2: opennas-storage (status: in-progress (Sol A))
+
+**Spec:** `docs/architecture/engine-contracts.md`, section "P1-2 `opennas-storage`", plus ADR-0004 and `backup-state-machine.md` (required facts table, crash recovery).
+**Files:** `crates/storage/src/**`. Deps: `rusqlite` (`bundled`), `uuid` (v4 + serde), `time`, `thiserror`, `tracing`. Use only types from `opennas-core`. Don't touch other crates. If core truly needs a change, flag it in the report rather than editing core.
+**Invariants to test explicitly:**
+- Every one of the 20 valid transitions succeeds through `Store::transition` when the required facts are present. Every invalid pair is rejected before SQL runs.
+- CAS: two `Store` handles on the same file DB race `claim_next` from separate threads. Each item is claimed exactly once, synchronized with a `Barrier` and not sleeps.
+- `Verified` is rejected when `verified_sha256 != local_sha256` (checked in SQL).
+- Recovery: an engine `Transferring` item becomes `Interrupted` with its temp path returned. An external `Transferring` item is untouched unless older than the timeout. `Verifying` becomes `Uploaded`. Every other state is untouched.
+- The partial unique index on `remote_path` blocks two live items targeting the same path, but allows one if the other is failed or cancelled.
+- Migrations are idempotent (opening twice is fine). A DB with a newer `schema_version` than the code fails closed.
+- `last_error_message` is length-capped (512 chars) when stored.
+**Verification:** fmt, clippy, `cargo test --locked`, `cargo deny check`.
+
+---
+
+## P1-3: opennas-protocol WebDAV transport (status: in-progress (Sol B))
+
+**Spec:** `docs/architecture/engine-contracts.md`, section "P1-3", plus ADR-0002 and ADR-0003. Security-sensitive: TLS verifier, XML parsing, href validation.
+**Files:** `crates/protocol/src/**`, and `tests/integration/tests/webdav_transport.rs`. Deps: `reqwest` (rustls, stream; no default features), `rustls`, `rustls-platform-verifier`, `quick-xml`, `bytes`, `futures-util`, `tokio`, `subtle` (or ring constant-time compare), `tracing`. Don't touch storage or backup.
+**Opus review notes (must handle):**
+- `RemotePath` NFC-normalizes names, but foreign files on the NAS may be NFD or otherwise unnormalized. `RemoteEntry` must therefore keep the **exact server href** (`raw_href: String`, validated to be under the base) and use it for GET and stat of listed entries. Otherwise restoring foreign files fails with 404. Our own uploads always use NFC.
+- In `list`, an entry whose name fails `RemotePath` validation (e.g. trailing dot) is **skipped and counted** (`ListOutcome { entries, skipped_invalid: usize }`). It must not fail the whole listing.
+- Pinned-leaf mode must still verify the TLS handshake signature with the default provider's algorithms. Test it with the Docker server: the right pin succeeds, a wrong pin fails, and system roots alone fail (the test CA isn't trusted). Use the leaf from `target/webdav-test/tls/server.pem`.
+- No auth header goes over a redirect. Redirects are disabled.
+- A 401 maps to `AuthRequired`, and a 507 (exhaust the 64 MiB tmpfs with a streamed body) maps to `StorageFull`.
+**Integration tests** (Docker): stat, list, ensure_dir_all (nested, idempotent), streaming put/get of a 20 MiB deterministic body without buffering it whole, `move_no_overwrite` → `DestinationExists`, PUT `IfNoneMatch` → conflict, `delete_owned` limited to temp paths, auth failure, the TLS pin cases, and storage full. Clean up after each test, and make sure tests that fill the disk can't break others: run them serially in one test, or use the `opennas-other` root.
+**Verification:** fmt, clippy, unit tests, deny, `scripts/webdav-test-env.sh test`.
 
 ---
 
