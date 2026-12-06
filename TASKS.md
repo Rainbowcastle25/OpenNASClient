@@ -253,7 +253,7 @@ Update the docs (state machine, engine contracts, ADR-0009 cross-references) whe
 
 ---
 
-## P2-1: Gate B integration suite (status: in-progress (Sol))
+## P2-1: Gate B integration suite (status: done dfa90d6; round-3 findings in P2-2)
 
 **Goal:** the Gate B suite from the project brief, run as one command (`scripts/webdav-test-env.sh test`). It must be 100% green, with no ignored or skipped tests, no `allow-failure`, and no retries-until-green. Opus signs off Gate B only on this suite's real output.
 
@@ -282,6 +282,21 @@ Update the docs (state machine, engine contracts, ADR-0009 cross-references) whe
 **CI:** the existing `integration` job runs this. Keep the total runtime under 10 minutes on ubuntu-24.04.
 **Docs:** add `docs/development/gate-b.md`, which maps each brief item → its test name.
 **Verification:** full fmt, clippy, unit, deny, then `scripts/webdav-test-env.sh test` twice in a row (to show determinism), then `down`. Report the counts from both runs.
+
+---
+
+## P2-2: Review round 3 fixes, the last blocker for Gate B (status: in-progress (Sol))
+
+These come from the round-3 review of `dfa90d6`. Each item needs a regression test that fails on the current code (named `r3_<n>_...`). Items 2 and 5 also strengthen the Gate B tests 7g and 7d.
+
+1. **Bind the store to its destination (High).** `store_identity` records a destination fingerprint: the normalized `base_url` (scheme, host, port, path) and the device folder. `Engine::start` compares it **before** recovery, status, dedup or any network call. A mismatch returns `BackupError::DestinationMismatch`, and the engine refuses to run. Changing the destination requires a new store (document this in engine-contracts). A store created before this migration adopts the first destination it's opened with (no released stores exist). Test: a store verified against `/dav/test/` and reopened against another root is refused, and `backed_up()` is never reported for the wrong root.
+2. **Clean up the partial upload while paused (7g).** When `StorageFull` or `AuthRequired` pauses the queue, the engine still tries to delete owned temp objects immediately: a 507 doesn't stop DELETE. If the delete fails, the cleanup obligation (with backoff) stays. Strengthen the Gate B 7g test: the fixture keeps a known partial `.part` at the item's actual temp path, and the test asserts it's gone **before** `resume()`.
+3. **Keep the quarantined copy recoverable.** When an owned object is quarantined, persist `quarantine_path` and `quarantine_sha256` (= the expected `local_sha256`). Don't clear them on requeue or on failure. Restore by item id: for a `Verified` item, use the final path. Otherwise, if a quarantined copy exists, stream it, hash it, and restore it **only if** the hash equals `local_sha256`, reporting it as `RestoredFromQuarantine`. `status()` must still never count it as backed up. Test: corrupt the verify GET and make the source disappear; restore by item id recovers byte-identical data from quarantine.
+4. **Direct NFD directory restore.** `RestoreRequest` accepts a `RemoteEntry` (from a listing) for the starting directory, so the exact href is used. Remove or validate any path that rebuilds the URL from an NFC `RemotePath` for foreign entries. Test: seed an NFD-named directory with the raw client, list it, then restore that entry directly. It succeeds.
+5. **Prove temp cleanup in 7d.** The fixture keeps a known partial object at the interrupted item's actual temp path, through the proxy holding the cut request's body prefix or a raw PUT to that exact path. Assert it disappears after the retry and sweep. Also confirm by mutation that the test **fails** with temp deletion disabled, and say in the report how this was checked.
+
+Update `docs/development/gate-b.md` (7d and 7g) and the engine contracts.
+**Verification:** fmt, clippy (default and all-features), `cargo test --locked`, deny, and `scripts/webdav-test-env.sh test` **twice**, then `down`. Report the counts from both runs.
 
 ---
 

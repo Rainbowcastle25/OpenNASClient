@@ -185,3 +185,7 @@ The source traversal regression initially failed with `assertion left == right f
 Apache returned a weak ETag immediately after a fresh MOVE, causing both initial corruption tests to report `Elapsed(())` while waiting for quarantine. The tests now backdate their fixture temp objects before MOVE so Apache emits the strong ETag required by the contract. The initial MOVE recovery assertions expected zero attempts and reported `left: 1, right: 0`. Both now assert the documented one-attempt charge on Interrupted → Queued and independently assert zero re-uploads and exactly one remote copy.
 
 The concurrent test stages both real uploads before controlling delivery order of the two final MOVE requests. The child recovery tests use actual SIGKILL at all three requested points on Linux. Gate B sign-off remains with Opus. Hosted CI remains unverified.
+
+## 2026-12-06: Gate B suite and review round 3 (Opus)
+- P2-1 is at dfa90d6. Opus re-ran it independently: fmt ok, clippy clean; 115 unit tests + 1 doctest; cargo deny ok; `scripts/webdav-test-env.sh test` gave 42 passed, 0 ignored, in 66.7 s.
+- Round 3 (Sol High) considers items 1–6, 7a–c, 7e, 7f, 7h and 7i adequately proven. Its confirmed findings: destination change falsely reports items as backed up (High); a partial upload persists until resume after a 507 (7g); a quarantined intact copy isn't restorable after a false mismatch; direct restore of an NFD directory returns 404; and 7d doesn't prove temp cleanup. **Gate B is held.** P2-2 delegated.
