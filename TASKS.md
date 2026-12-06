@@ -300,6 +300,29 @@ Update `docs/development/gate-b.md` (7d and 7g) and the engine contracts.
 
 ---
 
+## P3-1: UniFFI Swift bindings (status: in-progress (Sol))
+
+**Spec:** ADR-0010, `docs/architecture/engine-contracts.md` (external executor), ADR-0005 (iOS paths).
+**Files:** new `crates/mobile-bindings/` (add it to workspace members **and** default-members), `scripts/build-ios-bindings.sh`, `.github/workflows/ios.yml`, `docs/development/ios-bindings.md`. Don't modify the backup, storage or protocol crates except to make an already-public API usable from the facade. Flag any such change.
+**FFI API (UniFFI objects and records):**
+- `MobileEngine::open(db_path: String, config: FfiServerConfig, device_label: String) -> Result<Arc<MobileEngine>, FfiError>`, then `start_session(username: String, password: String)`. This takes the engine lock, runs recovery, and returns `EngineBusy` or `DestinationMismatch` as typed errors.
+- Methods: `status() -> FfiStatus` (counts per state, `backed_up`, `paused_reason`), `resume()`, `cancel_item(id)`, `run_until_idle()` (async, cancellable via `cancel_run()`), `verify_pending()`, `sweep_temp()`.
+- Photo sources: `begin_asset_hash() -> Arc<AssetHasher>` with `update(chunk: Vec<u8>)` and `finish() -> FfiHashResult`, then `enqueue_asset(source_kind, source_id, size, mtime_unix, sha256_hex, remote_name_hint)`. If the backup engine has no API for enqueueing a source that isn't a local file, add the **minimal** one in `opennas-backup` (`enqueue_prehashed`), keeping all planning and conflict logic in Rust, and test it there.
+- External executor: `external_candidates()`, `plan_external(item_id, job_id) -> FfiTransferPlan { url, method, headers }` (no credentials), `report_external_outcome(job_id, generation, status, etag)`, `reconcile_external(candidates, active_job_ids)`.
+- `ExternalReporter::open(db_path, config)` exposes only `report_external_outcome`, for the extension.
+- Restore: `restore_items(ids, dest_dir)` for the Files-app or exported-folder destination. Saving to the Photos library is Swift's job, after restore to a temp dir.
+**Tests (Rust, run on Linux):** facade unit tests with the backup crate's fake transport (`test-util`). The Docker integration test `tests/integration/tests/mobile_facade.rs` covers open → session → enqueue a prehashed asset (bytes provided through a test reader) → run → `Verified`. `uniffi-bindgen generate --language swift` produces Swift sources with no errors (output to `target/`, not committed).
+**CI (`ios.yml`, unverified until pushed):** `macos-15`, path filters (`crates/**`, `apps/ios/**`, `scripts/build-ios-bindings.sh`, `.github/workflows/ios.yml`), timeout 30, concurrency group, `permissions: contents: read`, SHA-pinned actions. Steps: rustup targets, build the XCFramework, generate the Swift sources. No signing. `apps/ios` doesn't exist yet. Leave a commented TODO for the `xcodebuild` simulator test step to be added in P3-3.
+**Verification:** fmt, clippy (all targets and features), `cargo test --locked`, deny, `scripts/webdav-test-env.sh test` then `down`, plus the bindgen generation command. Run `actionlint` on `ios.yml`.
+
+---
+
+## P3-0: UI mockups (status: in-progress (Terra))
+
+Following Rain's icon-first-design skill: create **only** `design-mockups/` (INVENTORY.md, `opennas-v1.html`, DECISIONS.md). There's no UI code until Rain approves.
+
+---
+
 ## Upcoming (specs written by Opus after Gate A review)
 - **P1-1** `opennas-core`: `RemotePath`, `ContentHash` + `StreamingHasher`, `Secret<T>`, `ErrorKind`, `Clock`/`Rng`, config validation (https-only).
 - **P1-2** `opennas-storage`: schema v1, migrations, compare-and-set transitions, recovery query.
