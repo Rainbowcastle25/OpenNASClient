@@ -41,3 +41,22 @@ CI prints Apache logs on every integration failure. In keeping with ADR-0008, on
 - Re-ran independently: clippy `-D warnings` was clean. `cargo test --locked`: 6 passed. `scripts/webdav-test-env.sh test`: 8 passed, 0 ignored.
 - **Gate A: PASSED locally.** Hosted CI is still unverified (TD-1).
 - P1-1 (core domain types) delegated to Sol.
+
+## 2026-12-06: P1-1 implementation (Sol)
+
+Local verification used Rust 1.100.0 through mise and cargo-deny 0.22.3.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` | Passed. |
+| `cargo check -p opennas-core --all-features` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed without warnings. |
+| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | Passed without warnings. |
+| `cargo test --locked` | 28 unit tests and 1 compile-fail doctest passed. 0 failed, 0 ignored. |
+| `cargo test --locked -p opennas-core --all-features` | 30 unit tests and 1 compile-fail doctest passed. 0 failed, 0 ignored. The feature tests exercise async hashing and the manual clock. |
+| `cargo deny check` and `cargo deny --all-features check` | Advisories, bans, licenses and sources passed. Warnings covered duplicate `base64`, `getrandom`, and `windows-sys` versions and the unused `BSD-2-Clause` allowance. The `--all-features` flag required placement before `check`. |
+| `git diff --check` | Passed. |
+
+The two seeded path properties each ran 512 cases. Adversarial unit cases cover literal and encoded dot segments, encoded separators, malformed UTF-8, mismatched origins, prefix siblings, Unicode expansion, and Windows device and drive names. The WebDAV integration suite is outside this core-only task's scope.
+
+`RemotePath::from_href` decodes each segment once, compares the decoded base before NFC normalization, and accepts one trailing slash on a collection href. `ServerConfig` checks the parsed base path for encoded separators and malformed escapes. Local restore rejects Windows-invalid names across platforms. HTTP 404 maps to `Permanent` under the state machine's fallback rule. The synchronous hash reader uses `buf_size` to limit each read within its fixed 256 KiB buffer. Retry jitter is additive up to the base delay, with a 15-minute cap on the result. The eight-attempt limit is reached first with the current constants.
