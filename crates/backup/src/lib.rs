@@ -89,7 +89,7 @@ impl BackupError {
         match self {
             Self::Store(error) => error.kind(),
             Self::Transport(error) => error.kind,
-            Self::Path(_) => ErrorKind::InvalidInput,
+            Self::Path(_) | Self::Local(io::ErrorKind::InvalidInput) => ErrorKind::InvalidInput,
             Self::Local(io::ErrorKind::StorageFull) => ErrorKind::StorageFull,
             Self::Local(io::ErrorKind::NotFound) | Self::ItemUnavailable => ErrorKind::NotFound,
             Self::SourceChanged => ErrorKind::SourceChanged,
