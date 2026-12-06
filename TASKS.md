@@ -331,6 +331,30 @@ Verify the frontend type check and build, the Tauri build, the standard Rust che
 
 ---
 
+## P3-2R: Desktop security review (status: in-progress (Sol reviewer))
+An independent review of `ff0163a` (the desktop File Workspace): credential flow, Tauri IPC commands, CSP and capabilities, path handling for pickers and restore, preview size limits.
+
+---
+
+## P3-3: iOS/iPadOS SwiftUI app (status: in-progress (Sol), branch `p3-3-ios`)
+
+**Design:** adapt the approved **File Workspace** (the desktop `apps/desktop/src/App.svelte` and `workspace.css` are the reference for structure, naming and states). iPad uses `NavigationSplitView` (destinations sidebar | folder list | inspector). iPhone uses a `NavigationStack` with the same hierarchy. It adds a **Photos backup** screen: library permission state, counts by engine state, and run/pause. Dark mode, Dynamic Type, VoiceOver labels. Only `Verified` is ever shown as backed up.
+**Specs:** ADR-0005 (background paths), ADR-0010 (FFI and credential boundary), `docs/development/ios-bindings.md`, `APPLE_SETUP.md`.
+**Structure:** `apps/ios/project.yml` (XcodeGen, so no hand-edited pbxproj is committed), `apps/ios/OpenNAS/` (the app), `apps/ios/BackgroundUpload/` (the `com.apple.photos.background-upload` extension, using `PHBackgroundResourceUploadJobExtension` behind `if #available(iOS 27, *)`), `apps/ios/Shared/` (code shared by app and extension), and `apps/ios/OpenNASTests/` (Swift Testing). The deployment target is iOS 26.0. The Rust XCFramework and the generated Swift come from `scripts/build-ios-bindings.sh`.
+**Native responsibilities (no backup logic in Swift):**
+- `KeychainStore`: generic password, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, with an access group placeholder for the extension (documented in APPLE_SETUP).
+- `PhotoLibraryScanner`: PhotoKit enumeration of asset resources (all resource types, including Live Photo paired video and RAW). Streams each resource's bytes through `PHAssetResourceManager.requestData` into the Rust `AssetHasher` in chunks, then `enqueue_asset`. It's behind a protocol so tests can use a fake.
+- `TransferPlanRequestBuilder`: `FfiTransferPlan` + Keychain credentials → `URLRequest` (adds `Authorization` here only). Unit tested: headers preserved, auth added, no credentials logged.
+- `BackgroundUploadCoordinator`: on iOS 27+, the PhotoKit upload jobs (≤ 20 active, acknowledge only after `report_external_outcome` succeeds, transfer id from the header rather than `job.resource`). Fallback: a background `URLSession` upload-from-file of an exported resource, with exported temp files deleted after reconciliation. `reconcile_external` uses the candidate snapshot API.
+- `BGProcessingTask` for `verify_pending`.
+- Restore: `restore_items` to a temp dir, then save to the Photos library with `PHAssetCreationRequest`, preserving the creation date and location. That last part is unverified without a device.
+- App Group container for the DB behind a build setting. The simulator/unsigned build falls back to the app container.
+**Tests (Swift Testing, simulator):** request builder, Keychain wrapper (simulator Keychain), a view-model state mapping that shows Verified-only "backed up" counts, and a scanner using a fake library feeding a fake hasher.
+**CI:** extend `.github/workflows/ios.yml`: `brew install xcodegen`, build the XCFramework, generate the bindings, `xcodegen generate`, then `xcodebuild test` on an available iPhone simulator, with `CODE_SIGNING_ALLOWED=NO`. Pick the simulator dynamically with `xcrun simctl list devices available -j`. Keep the path filters and the timeout. There's no macOS locally, so **the worker can't run any of this**. It must be written carefully, and Opus iterates via CI.
+**Labeling:** update `APPLE_SETUP.md` with a feature table: implemented / compiled / simulator-tested / unverified (device).
+
+---
+
 ## Upcoming (specs written by Opus after Gate A review)
 - **P1-1** `opennas-core`: `RemotePath`, `ContentHash` + `StreamingHasher`, `Secret<T>`, `ErrorKind`, `Clock`/`Rng`, config validation (https-only).
 - **P1-2** `opennas-storage`: schema v1, migrations, compare-and-set transitions, recovery query.
