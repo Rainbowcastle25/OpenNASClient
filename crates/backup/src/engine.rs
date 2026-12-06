@@ -60,7 +60,7 @@ pub struct Engine<T, C, J> {
     active: BlockingMutex<HashMap<ItemId, CancellationToken>>,
 }
 
-impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
+impl<T, C, J: JitterRng> Engine<T, C, J> {
     pub fn new(store: Store, transport: T, clock: C, jitter: J, mut config: EngineConfig) -> Self {
         config.concurrency = config.concurrency.clamp(1, 8);
         Self {
@@ -88,6 +88,27 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         .await
     }
 
+    fn device_folder(&self) -> Result<PathSegment, BackupError> {
+        let short = self.config.device_id.simple().to_string();
+        Ok(PathSegment::parse(&format!(
+            "{}-{}",
+            self.config.device_label,
+            &short[..8]
+        ))?)
+    }
+
+    pub(crate) fn fingerprint_for(&self, base_url: &url::Url) -> Result<ContentHash, BackupError> {
+        ServerConfig {
+            base_url: base_url.clone(),
+            trust: TrustConfig::SystemRoots,
+            device_label: String::new(),
+        }
+        .destination_fingerprint(&self.device_folder()?)
+        .map_err(|_| BackupError::InvalidRecord)
+    }
+}
+
+impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
     pub(crate) async fn item(&self, id: ItemId) -> Result<ItemRecord, BackupError> {
         self.db(move |store| store.get(id))
             .await?
@@ -150,23 +171,8 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         self.db(move |store| store.ensure_engine_owner(owner)).await
     }
 
-    fn device_folder(&self) -> Result<PathSegment, BackupError> {
-        let short = self.config.device_id.simple().to_string();
-        Ok(PathSegment::parse(&format!(
-            "{}-{}",
-            self.config.device_label,
-            &short[..8]
-        ))?)
-    }
-
     pub(crate) fn destination_fingerprint(&self) -> Result<ContentHash, BackupError> {
-        ServerConfig {
-            base_url: self.transport.base_url().clone(),
-            trust: TrustConfig::SystemRoots,
-            device_label: String::new(),
-        }
-        .destination_fingerprint(&self.device_folder()?)
-        .map_err(|_| BackupError::InvalidRecord)
+        self.fingerprint_for(self.transport.base_url())
     }
 
     pub async fn enqueue_file(
@@ -178,6 +184,44 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         let (root, rel) = (source_root.to_owned(), rel.to_owned());
         let source = blocking(move || LocalSource::new(&root, rel)).await?;
         self.plan_source(source, None).await
+    }
+
+    /// Queues already-hashed asset bytes for an external executor.
+    /// The `file` source kind is reserved for sources the engine can open itself.
+    pub async fn enqueue_prehashed(
+        &self,
+        source_kind: String,
+        source_id: String,
+        size: u64,
+        mtime: OffsetDateTime,
+        hash: ContentHash,
+        remote_name_hint: &str,
+    ) -> Result<ItemId, BackupError> {
+        self.ensure_lease().await?;
+        if source_kind == "file"
+            || [&source_kind, &source_id]
+                .into_iter()
+                .any(|value| value.is_empty() || value.chars().any(char::is_control))
+        {
+            return Err(StoreError::InvalidInput("invalid external source kind or ID").into());
+        }
+        let name = PathSegment::parse(remote_name_hint)?;
+        let original = RemotePath::parse(&format!(
+            "{}/Photos/{:04}/{:02}",
+            self.device_folder()?.as_str(),
+            mtime.year(),
+            u8::from(mtime.month()),
+        ))?
+        .join(&name)?;
+        let item = NewItem {
+            id: Uuid::new_v4(),
+            source_kind,
+            source_id,
+            source_size: size,
+            source_mtime: mtime,
+            created_at: self.clock.now(),
+        };
+        self.insert_plan(item, hash, original, None).await
     }
 
     async fn plan_source(
@@ -209,9 +253,19 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             ))
         })
         .await?;
-        let obligation = rescan.cloned();
+        self.insert_plan(item, hash, original, rescan.cloned())
+            .await
+    }
+
+    async fn insert_plan(
+        &self,
+        item: NewItem,
+        hash: ContentHash,
+        original: RemotePath,
+        obligation: Option<ItemRecord>,
+    ) -> Result<ItemId, BackupError> {
         self.db(move |store| {
-            let mut patch = TransitionPatch::new(now);
+            let mut patch = TransitionPatch::new(item.created_at);
             patch.local_sha256 = Some(hash);
             patch.original_remote_path = Some(original.clone());
             patch.rescan_failures = obligation.as_ref().map(|record| record.rescan_failures);

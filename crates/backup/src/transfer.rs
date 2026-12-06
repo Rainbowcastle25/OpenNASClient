@@ -231,36 +231,6 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         }
     }
 
-    pub(crate) fn transfer_error_patch(
-        &self,
-        item: &ItemRecord,
-        kind: ErrorKind,
-        final_write_pending: bool,
-    ) -> TransitionPatch {
-        let now = self.clock.now();
-        let mut patch = error_patch(now, kind);
-        let delay = match kind {
-            ErrorKind::AuthRequired | ErrorKind::StorageFull | ErrorKind::Cancelled => {
-                Some(Duration::ZERO)
-            }
-            ErrorKind::Conflict if item.conflict_index < crate::engine::MAX_CONFLICTS => {
-                Some(Duration::ZERO)
-            }
-            ErrorKind::Transient
-                if item.attempt.saturating_add(1) >= MAX_ATTEMPTS && final_write_pending =>
-            {
-                Some(Duration::ZERO)
-            }
-            ErrorKind::Transient if item.attempt.saturating_add(1) < MAX_ATTEMPTS => self
-                .retry
-                .next_delay(item.attempt)
-                .and_then(|delay| Duration::try_from(delay).ok()),
-            _ => None,
-        };
-        patch.next_attempt_at = delay.map(|delay| now + delay);
-        patch
-    }
-
     pub(crate) async fn drain_verification(
         &self,
         cancel: &CancellationToken,
@@ -555,4 +525,36 @@ async fn hash_body(mut body: ByteStream, max: u64) -> Result<Option<ContentHash>
         hasher.update(&chunk);
     }
     Ok(Some(hasher.finalize().0))
+}
+
+impl<T, C: Clock, J: JitterRng> Engine<T, C, J> {
+    pub(crate) fn transfer_error_patch(
+        &self,
+        item: &ItemRecord,
+        kind: ErrorKind,
+        final_write_pending: bool,
+    ) -> TransitionPatch {
+        let now = self.clock.now();
+        let mut patch = error_patch(now, kind);
+        let delay = match kind {
+            ErrorKind::AuthRequired | ErrorKind::StorageFull | ErrorKind::Cancelled => {
+                Some(Duration::ZERO)
+            }
+            ErrorKind::Conflict if item.conflict_index < crate::engine::MAX_CONFLICTS => {
+                Some(Duration::ZERO)
+            }
+            ErrorKind::Transient
+                if item.attempt.saturating_add(1) >= MAX_ATTEMPTS && final_write_pending =>
+            {
+                Some(Duration::ZERO)
+            }
+            ErrorKind::Transient if item.attempt.saturating_add(1) < MAX_ATTEMPTS => self
+                .retry
+                .next_delay(item.attempt)
+                .and_then(|delay| Duration::try_from(delay).ok()),
+            _ => None,
+        };
+        patch.next_attempt_at = delay.map(|delay| now + delay);
+        patch
+    }
 }
