@@ -368,7 +368,12 @@ impl Transport for WebDavTransport {
         }
 
         let mut request = self.request(Method::DELETE, url);
-        if let Some(etag) = metadata.etag.filter(|etag| !etag.starts_with("W/")) {
+        if let Some(etag) = object.temp_etag().or_else(|| {
+            metadata
+                .etag
+                .as_deref()
+                .filter(|etag| !etag.starts_with("W/"))
+        }) {
             request = request.header(header::IF_MATCH, etag);
         }
         let response = send(request).await?;

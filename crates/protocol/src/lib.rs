@@ -53,6 +53,7 @@ pub struct OwnedRemoteObject {
     path: RemotePath,
     device_id: Option<Uuid>,
     transfer_id: Uuid,
+    temp_etag: Option<String>,
 }
 
 impl OwnedRemoteObject {
@@ -65,6 +66,7 @@ impl OwnedRemoteObject {
             path,
             device_id: Some(device_id),
             transfer_id,
+            temp_etag: None,
         }
     }
 
@@ -73,7 +75,19 @@ impl OwnedRemoteObject {
             path,
             device_id: None,
             transfer_id,
+            temp_etag: None,
         })
+    }
+
+    pub fn with_temp_etag(mut self, etag: Option<&str>) -> Self {
+        self.temp_etag = etag
+            .and_then(parse_etag)
+            .filter(|tag| !tag.starts_with("W/"));
+        self
+    }
+
+    pub fn temp_etag(&self) -> Option<&str> {
+        self.temp_etag.as_deref()
     }
 
     pub fn path(&self) -> &RemotePath {

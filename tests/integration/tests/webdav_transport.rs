@@ -379,6 +379,16 @@ async fn streams_20_mib_and_never_clobbers_existing_files() {
             );
             assert!(transport.stat(&folder_path).await.unwrap().unwrap().is_dir);
 
+            let stale = OwnedRemoteObject::temp(Uuid::nil(), transfer_id)
+                .with_temp_etag(Some("\"stale-temp-validator\""));
+            assert_status(
+                transport.delete_owned(stale).await.unwrap_err(),
+                ErrorKind::Conflict,
+                412,
+            );
+            let (_, body) = transport.get_stream(temp.path()).await.unwrap();
+            assert_eq!(stream_hash(body).await, hash(SMALL_BODY));
+
             transport.delete_owned(temp).await.unwrap();
             let temp = OwnedRemoteObject::temp(Uuid::nil(), transfer_id);
             assert!(transport.stat(temp.path()).await.unwrap().is_none());
