@@ -317,7 +317,7 @@ Update `docs/development/gate-b.md` (7d and 7g) and the engine contracts.
 
 ---
 
-## P3-0: UI mockups (status: in-progress (Terra))
+## P3-0: UI mockups (status: review: waiting on Rain's approval of design-mockups/opennas-v1.html)
 
 Following Rain's icon-first-design skill: create **only** `design-mockups/` (INVENTORY.md, `opennas-v1.html`, DECISIONS.md). There's no UI code until Rain approves.
 
