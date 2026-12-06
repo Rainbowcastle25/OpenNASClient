@@ -217,3 +217,7 @@ Both DELETE mutations were reverted. Schema v5 adds destination binding for lega
 - Review history: 3 independent Sol High rounds (10 + 8 + 5 confirmed findings, all fixed with regression tests that failed first). ADR-0009 and its amendment were written along the way.
 - Every Gate B item 1–7i is mapped in `docs/development/gate-b.md`.
 - **Unverified:** hosted GitHub Actions (nothing pushed; TD-1), Windows runtime behaviour, and real UGREEN WebDAV behaviour (Gate D).
+
+## 2026-12-06: Phase 3 started (Opus)
+- P3-1 UniFFI bindings merged (4ab12b1). Opus re-ran on the merged tree: clippy `--all-features -D warnings` clean; 127 unit tests passed; `scripts/webdav-test-env.sh test` 47 passed; 0 ignored. Swift sources generate on Linux. **Swift compile, XCFramework and simulator: unverified** (no macOS here, nothing pushed).
+- P3-0 mockup `design-mockups/opennas-v1.html` (icon-first, Blueprint) is waiting on Rain's approval. No production UI code until approved (Rain's design rule).

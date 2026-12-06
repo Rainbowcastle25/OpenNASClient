@@ -300,7 +300,7 @@ Update `docs/development/gate-b.md` (7d and 7g) and the engine contracts.
 
 ---
 
-## P3-1: UniFFI Swift bindings (status: in-progress (Sol))
+## P3-1: UniFFI Swift bindings (status: done 4ab12b1; Swift compile unverified (needs macOS CI))
 
 **Spec:** ADR-0010, `docs/architecture/engine-contracts.md` (external executor), ADR-0005 (iOS paths).
 **Files:** new `crates/mobile-bindings/` (add it to workspace members **and** default-members), `scripts/build-ios-bindings.sh`, `.github/workflows/ios.yml`, `docs/development/ios-bindings.md`. Don't modify the backup, storage or protocol crates except to make an already-public API usable from the facade. Flag any such change.
