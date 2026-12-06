@@ -64,14 +64,15 @@ The engine records final-write intent before a MOVE. If the outcome is unknown, 
 
 - The engine deletes only canonical UUID temp files in its own `.opennas/tmp/<device-id>/` directory. A sweep skips paths referenced by active transfers and pending cleanup in that store. Temp paths from schema v2 lack a device namespace and stay untouched. DELETE carries `If-Match` whenever a strong temp validator is known.
 - A successful final write records `owned_remote`. After an engine MOVE, an immediate PROPFIND supplies a strong `final_etag` when available. For external writes, only the strong ETag reported from the original PUT response can supply `final_etag`. Quarantine requires a no-overwrite MOVE with that stored ETag in `If-Match`.
-- Before a quarantine MOVE, the engine persists the intended destination and increments the integrity attempt. Retrying a lost response uses the same intent and charge. An absent source can settle the previous MOVE without issuing another.
+- Before a quarantine MOVE, the engine persists the intended destination and increments the integrity attempt. Retrying a lost response uses the same intent and charge. When the source is absent, the engine checks the intended quarantine path to settle the previous MOVE without issuing another.
+- The retained quarantine path and expected local SHA-256 survive requeue, failure and verification. A later quarantine can supersede the retained path after its bytes match the expected hash. An item restore from quarantine also verifies the streamed bytes before publishing. The restore leaves the `Verified` count unchanged.
 - If the write validator is missing or the quarantine MOVE gets 412, the object stays in place. The item records `orphaned_corrupt_path` and charges an integrity attempt if the mismatch has yet to be charged. It re-plans with a suffix while the attempt budget allows. The final charged attempt ends in `Failed(Integrity)`. Unowned verification candidates never qualify for quarantine.
 
 ## Retry policy (deterministic)
 
 - Error classes: `Transient` (network, timeout, 5xx except 507, 408, 429), `AuthRequired` (401), `Forbidden` (403, permanent), `StorageFull` (507 / ENOSPC), `Conflict` (412 / 409), `Integrity` (hash mismatch), `SourceChanged`, `Permanent` (anything else 4xx, malformed responses).
 - Backoff for `Transient`: `min(2s × 2^attempt, 15 min)`. Jitter comes from an injectable RNG, which is the zero RNG in tests. The maximum is 8 attempts, after which the item goes to `Failed`.
-- `AuthRequired` and `StorageFull` **pause the whole queue** (a queue-level `PausedReason`) instead of burning per-item attempts. Items go back to `Interrupted` with the attempt count unchanged.
+- `AuthRequired` and `StorageFull` **pause the whole queue** (a queue-level `PausedReason`) instead of burning per-item attempts. Interrupted uploads keep the same attempt count. Their owned temp cleanup still runs, including retries with backoff while paused.
 - `Conflict` triggers re-planning (a new name) without counting as an attempt. It is capped at 100 suffixes, after which the item goes to `Failed`.
 - The first source-change rescan is due immediately. Repeated source changes back off across versions of the same source using the retry policy. The replacement version inherits the rescan failure count until it verifies.
 - Time comes from an injectable `Clock` trait so tests are deterministic.

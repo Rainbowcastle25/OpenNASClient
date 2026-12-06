@@ -189,3 +189,25 @@ The concurrent test stages both real uploads before controlling delivery order o
 ## 2026-12-06: Gate B suite and review round 3 (Opus)
 - P2-1 is at dfa90d6. Opus re-ran it independently: fmt ok, clippy clean; 115 unit tests + 1 doctest; cargo deny ok; `scripts/webdav-test-env.sh test` gave 42 passed, 0 ignored, in 66.7 s.
 - Round 3 (Sol High) considers items 1–6, 7a–c, 7e, 7f, 7h and 7i adequately proven. Its confirmed findings: destination change falsely reports items as backed up (High); a partial upload persists until resume after a 507 (7g); a quarantined intact copy isn't restorable after a false mismatch; direct restore of an NFD directory returns 404; and 7d doesn't prove temp cleanup. **Gate B is held.** P2-2 delegated.
+
+## 2026-12-06 P2-2 round-three fixes (Sol)
+
+| Item | Regression evidence and fix |
+| --- | --- |
+| 1 | `r3_1_verified_store_refuses_a_different_destination_root` initially started and reported one backed-up item against the other DAV root. The store now binds the normalized HTTPS collection and device folder under the OS lock before recovery. The v4 migration regression initially failed on the missing fingerprint column and now checks adoption and reopening. A core test covers default ports, host case and URL encoding while preserving distinct collection names. |
+| 2 | `r3_2_real_tmpfs_exhaustion_cleans_the_partial_before_resume` initially returned 207 for the seeded partial where 404 was required. `r3_2_paused_cleanup_keeps_a_failed_delete_pending_with_backoff` initially observed zero cleanup failures because the engine had never attempted cleanup. The engine attempts DELETE while paused and keeps failed cleanup pending with backoff. After the fix, temporarily bypassing the engine's DELETE call reproduced the 207 in 7g. |
+| 3 | `r3_3_restore_recovers_an_intact_quarantine_after_the_source_disappears` initially returned `ItemUnavailable`. The engine now persists the quarantine path and expected hash and publishes item restores only after a matching readback. The corrupt-copy companion checks `Integrity` and an empty restore target. The v5 migration regression initially failed on the missing intent column and now checks that an existing pending move and its attempt charge survive the migration. |
+| 4 | `r3_4_restores_a_listed_nfd_directory_directly` initially returned HTTP 404. The directory restore API now takes the listed entry and uses its exact href at every level. |
+| 5 | `r3_5_reset_mid_put_retries_once_and_sweep_leaves_no_partial_upload` passed with the existing engine. The test writes and reads the cut body prefix at the recorded temp path before retry. Temporarily bypassing the shared engine DELETE call made it fail with 207 at that path after retry and sweep, where 404 was required. |
+
+Both DELETE mutations were reverted. Schema v5 adds destination binding for legacy and new stores. Schema v6 preserves pending quarantine intent and adds retained-copy metadata. The [engine contracts](docs/architecture/engine-contracts.md), [state machine](docs/architecture/backup-state-machine.md) and [Gate B test map](docs/development/gate-b.md) describe the changes. The lease and concurrency fixtures now preserve the configured device folder and proxy URL respectively when reopening stores. Their initial full checks exposed these fixture mismatches after destination binding was enabled.
+
+| Command | Result |
+| --- | --- |
+| `mise x rust@1.100.0 -- cargo fmt --all --check` and `git diff --check` | Passed. |
+| `mise x rust@1.100.0 -- cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed without warnings, including a separate run with `--all-features`. |
+| `mise x rust@1.100.0 -- cargo test --locked` | 119 unit tests passed (51 backup, 30 core, 10 protocol, 28 storage), plus 1 compile-fail doctest. 0 failed and 0 ignored. |
+| `mise x rust@1.100.0 -- cargo deny check` | Advisories, bans, licenses and sources passed. Existing warnings cover five duplicate dependency versions and the unused BSD-2-Clause allowance. |
+| `scripts/webdav-test-env.sh test`, final run 1 | 46 passed, 0 failed, 0 ignored and 0 filtered out. Wall time 74.347 s. |
+| `scripts/webdav-test-env.sh test`, final run 2 | 46 passed, 0 failed, 0 ignored and 0 filtered out. Wall time 69.837 s. |
+| `scripts/webdav-test-env.sh down` | Passed after the consecutive runs. Docker removed the fixture container and network. |
