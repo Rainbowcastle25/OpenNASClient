@@ -22,15 +22,25 @@ dbg_macro = "deny"
 print_stdout = "deny"
 
 [workspace.dependencies]
+bytes = "1"
+futures-util = "0.3"
 hex = "0.4"
+httpdate = "1"
 percent-encoding = "2"
+quick-xml = "0.42"
 rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }
 sha2 = { version = "0.11", default-features = false }
+subtle = "2"
 thiserror = "2"
 time = "0.3"
 tokio = { version = "1", features = ["macros", "rt"] }
+tracing = "0.1"
 unicode-normalization = "0.1"
 url = "2"
+uuid = "1"
+x509-cert = { version = "0.3", default-features = false }
 zeroize = "1"
