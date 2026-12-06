@@ -136,7 +136,7 @@ WebDAV client implementation, SQLite, hashing, and any app or UI code. Don't cre
 
 ---
 
-## P1-2: opennas-storage (status: in-progress (Sol A))
+## P1-2: opennas-storage (status: done, reviewed by Opus 2026-12-06; merged 5618f29)
 
 **Spec:** `docs/architecture/engine-contracts.md`, section "P1-2 `opennas-storage`", plus ADR-0004 and `backup-state-machine.md` (required facts table, crash recovery).
 **Files:** `crates/storage/src/**`. Deps: `rusqlite` (`bundled`), `uuid` (v4 + serde), `time`, `thiserror`, `tracing`. Use only types from `opennas-core`. Don't touch other crates. If core truly needs a change, flag it in the report rather than editing core.

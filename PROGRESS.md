@@ -65,3 +65,8 @@ The two seeded path properties each ran 512 cases. Adversarial unit cases cover 
 - Reviewed dd3cae0..1997a6b. Href containment, encoded separators, dot segments and the prefix-sibling base are correctly rejected. Secret redaction is tested. Re-ran `cargo test --locked`: passing.
 - Design gap found: NFC normalization means foreign NFD names can't be fetched by reconstructed URL. Fix scheduled in P1-3 (keep the raw href).
 - P1-2 (storage) and P1-3 (protocol) delegated in parallel.
+
+## 2026-12-06: P1-2 review (Opus)
+- Merged p1-2-storage (5618f29) fast-forward. Reviewed the schema CHECK constraints (required facts per state, `verified_sha256 = local_sha256` enforced in SQL), CAS transition SQL, IMMEDIATE-transaction claim and recovery, and the append-only event triggers.
+- Re-ran `cargo test --locked`: 28 core + 20 storage unit tests + 1 doctest passed, 0 ignored.
+- Notes carried into P1-4: (a) `Interrupted → Queued` clears `temp_path`, so the backup crate must delete the temp object (or record it) before re-queueing, and must also run a periodic sweep of `.opennas/tmp/` for orphaned `.part` files not referenced by any live item; (b) a late external OS callback must be matched by `external_job_id`, not just the item id.
