@@ -6,7 +6,7 @@ use bytes::Bytes;
 use opennas_core::{
     Clock, ErrorKind, ManualClock, RemotePath, ZeroJitter, hash_reader, state::BackupState::*,
 };
-use opennas_protocol::OwnedRemoteObject;
+use opennas_protocol::{OwnedRemoteObject, Transport};
 use opennas_storage::{ClaimExecutor, Executor, Store, StoreError};
 use tempfile::{TempDir, tempdir};
 use time::{Duration, OffsetDateTime};
@@ -623,7 +623,12 @@ async fn directory_restore_keeps_exact_href_and_requires_a_trusted_hash() {
     let dest = tempdir().unwrap();
     let href = "/dav/test/foreign/Cafe%CC%81.txt";
     f.dav.seed_href(href.into(), ORIGINAL);
-    let directory = RemotePath::parse("foreign").unwrap();
+    let directory = f
+        .dav
+        .stat(&RemotePath::parse("foreign").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
     let req = |hashes_by_href| RestoreRequest {
         selection: RestoreSelection::RemoteDirectory {
             directory: directory.clone(),
@@ -1150,6 +1155,7 @@ async fn r2_9_f8_directory_restore_distinguishes_truncation_from_missing_hashes(
         .seed(&RemotePath::parse("Photos/a.jpg").unwrap(), ORIGINAL);
     f.dav
         .seed(&RemotePath::parse("Photos/b.jpg").unwrap(), ORIGINAL);
+    let directory = f.dav.stat(&dir).await.unwrap().unwrap();
     f.dav.inject(Operation::List, 1, Fault::ListingLimit(1));
     let dest = tempdir().unwrap();
     let hash = hash_reader(ORIGINAL, 32).unwrap().0;
@@ -1159,7 +1165,7 @@ async fn r2_9_f8_directory_restore_distinguishes_truncation_from_missing_hashes(
     let request = || RestoreRequest {
         dest_root: dest.path().to_owned(),
         selection: RestoreSelection::RemoteDirectory {
-            directory: dir.clone(),
+            directory: directory.clone(),
             hashes_by_href: HashMap::clone(&hashes_by_href),
         },
     };

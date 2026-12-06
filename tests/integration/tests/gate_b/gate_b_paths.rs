@@ -8,6 +8,57 @@ use opennas_protocol::Transport;
 use crate::fault_proxy::{Action, FaultProxy, Rule};
 
 #[tokio::test]
+async fn r3_4_restores_a_listed_nfd_directory_directly() {
+    let fixture = Fixture::new("nfd-directory");
+    let raw = fixture.env.raw();
+    let name = format!("{}-Cafe\u{301}", fixture.label);
+    let file = "original.txt";
+    let data = b"only the decomposed remote directory exists";
+    raw.seed(&format!("{name}/{file}"), data).await;
+    let transport = fixture
+        .env
+        .transport(fixture.env.base.clone(), &fixture.label, false);
+    let directory = transport
+        .list_base(10_000)
+        .await
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|entry| entry.path.to_string() == format!("{}-Café", fixture.label))
+        .unwrap();
+    assert!(directory.is_dir);
+    assert!(
+        directory
+            .raw_href()
+            .to_ascii_lowercase()
+            .contains("cafe%cc%81")
+    );
+    let children = transport.list_entry(&directory, 10).await.unwrap().entries;
+    assert_eq!(children.len(), 1);
+
+    let engine = fixture.engine();
+    engine.start().await.unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let summary = engine
+        .restore(
+            RestoreRequest {
+                selection: RestoreSelection::RemoteDirectory {
+                    directory: directory.clone(),
+                    hashes_by_href: HashMap::from([(children[0].raw_href().into(), hash(data))]),
+                },
+                dest_root: dest.path().to_owned(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!((summary.restored, summary.already_present), (1, 0));
+    let restored = dest.path().join(directory.path.to_string()).join(file);
+    assert_eq!(fs::read(&restored).unwrap(), data);
+    assert_eq!(hash_file(&restored), hash(data));
+}
+
+#[tokio::test]
 async fn malformed_and_foreign_propfind_hrefs_are_omitted_from_listing_and_restore() {
     let fixture = Fixture::new("hrefs");
     let directory = format!("{}/Files", fixture.folder());
@@ -51,6 +102,14 @@ async fn malformed_and_foreign_propfind_hrefs_are_omitted_from_listing_and_resto
 
     let path = RemotePath::parse(&directory).unwrap();
     let transport = fixture.env.transport(proxy.url(), &fixture.label, false);
+    let entry = transport
+        .list(&path.parent().unwrap(), 10)
+        .await
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|entry| entry.path == path)
+        .unwrap();
     let listing = transport.list(&path, 10).await.unwrap();
     assert_eq!(listing.skipped_invalid, 5);
     assert!(!listing.truncated);
@@ -69,7 +128,7 @@ async fn malformed_and_foreign_propfind_hrefs_are_omitted_from_listing_and_resto
         .restore(
             RestoreRequest {
                 selection: RestoreSelection::RemoteDirectory {
-                    directory: path,
+                    directory: entry,
                     hashes_by_href: HashMap::new(),
                 },
                 dest_root: dest.clone(),

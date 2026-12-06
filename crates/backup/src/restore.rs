@@ -34,7 +34,7 @@ pub enum RestoreSelection {
     /// The caller supplies trusted manifest hashes keyed by exact server href.
     /// A file without a manifest hash may use this store's verified hash.
     RemoteDirectory {
-        directory: RemotePath,
+        directory: RemoteEntry,
         hashes_by_href: HashMap<String, ContentHash>,
     },
 }
@@ -81,28 +81,27 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                 directory,
                 hashes_by_href,
             } => {
-                let mut pending = vec![(None, directory)];
-                while let Some((entry, path)) = pending.pop() {
+                if !directory.is_dir {
+                    return Err(BackupError::InvalidRecord);
+                }
+                directory.path.to_local_relative()?;
+                let mut pending = vec![directory];
+                while let Some(directory) = pending.pop() {
                     let listing = tokio::select! {
                         biased;
                         () = cancel.cancelled() => return Err(BackupError::Cancelled),
-                        result = async {
-                            match entry {
-                                Some(entry) => self.transport.list_entry(&entry, LIST_LIMIT).await,
-                                None => self.transport.list(&path, LIST_LIMIT).await,
-                            }
-                        } => result?,
+                        result = self.transport.list_entry(&directory, LIST_LIMIT) => result?,
                     };
                     if listing.truncated {
                         return Err(BackupError::ListingTruncated);
                     }
                     for entry in listing.entries {
-                        if entry.path.parent().as_ref() != Some(&path) {
+                        if entry.path.parent().as_ref() != Some(&directory.path) {
                             return Err(BackupError::InvalidRecord);
                         }
                         entry.path.to_local_relative()?;
                         if entry.is_dir {
-                            pending.push((Some(entry.clone()), entry.path));
+                            pending.push(entry);
                         } else {
                             let hash = match hashes_by_href.get(entry.raw_href()) {
                                 Some(hash) => *hash,
