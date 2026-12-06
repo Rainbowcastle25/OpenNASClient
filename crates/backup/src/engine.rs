@@ -564,6 +564,9 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                         Ok(())
                     })
                     .await?;
+                    if kind.pauses_queue() {
+                        self.clean_item_temp(item, cancel).await?;
+                    }
                     return Ok(Some(Interrupted));
                 }
             }
