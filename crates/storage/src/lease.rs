@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions, TryLockError};
 
-use rusqlite::{Connection, params};
+use opennas_core::ContentHash;
+use rusqlite::{Connection, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{Store, StoreError};
@@ -15,9 +16,26 @@ pub(crate) struct Lease {
 
 impl Store {
     pub fn acquire_engine_lease(&mut self, owner: Uuid) -> Result<(), StoreError> {
+        self.acquire_lease(owner, None)
+    }
+
+    pub fn acquire_engine_lease_for_destination(
+        &mut self,
+        owner: Uuid,
+        destination: ContentHash,
+    ) -> Result<(), StoreError> {
+        self.acquire_lease(owner, Some(destination))
+    }
+
+    fn acquire_lease(
+        &mut self,
+        owner: Uuid,
+        destination: Option<ContentHash>,
+    ) -> Result<(), StoreError> {
         if let Some(lease) = &self.lease {
             if lease.owner == owner {
-                return check_lease(&self.conn, Some(lease));
+                check_lease(&self.conn, Some(lease))?;
+                return bind_destination(&self.conn, destination);
             }
             return Err(StoreError::LeaseBusy);
         }
@@ -39,12 +57,17 @@ impl Store {
         } else {
             None
         };
-        let generation = self.conn.query_row(
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        bind_destination(&tx, destination)?;
+        let generation = tx.query_row(
             "UPDATE engine_lease SET owner_id = ?1, generation = generation + 1
              WHERE id = 1 RETURNING generation",
             [owner.to_string()],
             |row| row.get(0),
         )?;
+        tx.commit()?;
         self.lease = Some(Lease {
             owner,
             generation,
@@ -59,6 +82,35 @@ impl Store {
             Some(self.lease.as_ref().ok_or(StoreError::LeaseLost)?),
         )
     }
+
+    pub fn ensure_engine_owner(&self, owner: Uuid) -> Result<(), StoreError> {
+        if self.lease.as_ref().is_none_or(|lease| lease.owner != owner) {
+            return Err(StoreError::LeaseLost);
+        }
+        self.ensure_engine_lease()
+    }
+
+    pub fn destination_matches(&self, destination: ContentHash) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT destination_fingerprint IS ?1 FROM store_identity WHERE id = 1",
+            [destination.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+}
+
+fn bind_destination(conn: &Connection, destination: Option<ContentHash>) -> Result<(), StoreError> {
+    if let Some(destination) = destination {
+        let changed = conn.execute(
+            "UPDATE store_identity SET destination_fingerprint = ?1
+             WHERE id = 1 AND (destination_fingerprint IS NULL OR destination_fingerprint = ?1)",
+            [destination.to_string()],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::DestinationMismatch);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn check_lease(conn: &Connection, lease: Option<&Lease>) -> Result<(), StoreError> {

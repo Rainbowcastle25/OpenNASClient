@@ -132,6 +132,13 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             tracing::debug!("Ignored a completion for an unknown or stale external job");
             return Ok(());
         };
+        let destination = self.destination_fingerprint()?;
+        if !self
+            .db(move |store| store.destination_matches(destination))
+            .await?
+        {
+            return Err(BackupError::DestinationMismatch);
+        }
         let now = self.clock.now();
         let outcome = match status {
             200..=299 => {

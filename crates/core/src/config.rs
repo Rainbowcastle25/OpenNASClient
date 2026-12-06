@@ -1,8 +1,9 @@
 use std::fmt;
 
-use url::Url;
+use percent_encoding::percent_decode_str;
+use url::{Position, Url};
 
-use crate::{ContentHash, PathError, path::validate_base_path};
+use crate::{ContentHash, PathError, PathSegment, StreamingHasher, path::validate_base_path};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServerConfig {
@@ -65,6 +66,27 @@ impl ServerConfig {
         }
         Ok(())
     }
+
+    /// Identify the collection and device folder independently of authentication or TLS trust.
+    pub fn destination_fingerprint(
+        &mut self,
+        device_folder: &PathSegment,
+    ) -> Result<ContentHash, ConfigError> {
+        self.validate()?;
+        let base = &self.base_url;
+        let path = percent_decode_str(base.path())
+            .decode_utf8()
+            .map_err(|_| ConfigError::InvalidBasePath(PathError::InvalidCharacter))?;
+        // URL validation rules out embedded NULs. Preserve exact decoded Unicode
+        // in the collection name as href validation does.
+        let mut hasher = StreamingHasher::new();
+        hasher.update(base[..Position::BeforePath].as_bytes());
+        hasher.update(b"\0");
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(device_folder.as_str().as_bytes());
+        Ok(hasher.finalize().0)
+    }
 }
 
 #[cfg(test)]
@@ -96,6 +118,32 @@ mod tests {
             assert_eq!(config.validate(), Ok(()));
             assert_eq!(config.base_url.as_str(), expected);
         }
+    }
+
+    #[test]
+    fn r3_1_destination_uses_normalized_url_and_exact_device_folder() {
+        let folder = PathSegment::parse("Backup-00000000").unwrap();
+        let fingerprint = |url| config(url).destination_fingerprint(&folder).unwrap();
+        let original = fingerprint("https://nas.test/dav/café/");
+        assert_eq!(
+            original,
+            fingerprint("https://NAS.test:443/dav/%63af%c3%a9")
+        );
+        for different in [
+            "https://nas.test/dav/cafe%cc%81/",
+            "https://nas.test/dav/other/",
+            "https://nas.test:8443/dav/café/",
+            "https://other.test/dav/café/",
+        ] {
+            assert_ne!(original, fingerprint(different));
+        }
+        let other_folder = PathSegment::parse("Other-00000000").unwrap();
+        assert_ne!(
+            original,
+            config("https://nas.test/dav/café/")
+                .destination_fingerprint(&other_folder)
+                .unwrap()
+        );
     }
 
     #[test]

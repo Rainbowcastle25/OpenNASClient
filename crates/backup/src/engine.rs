@@ -6,7 +6,8 @@ use std::{
 
 use futures_util::future::join_all;
 use opennas_core::{
-    Clock, ErrorKind, JitterRng, PathSegment, RemotePath, RetryPolicy, hash_reader,
+    Clock, ContentHash, ErrorKind, JitterRng, PathSegment, RemotePath, RetryPolicy, ServerConfig,
+    TrustConfig, hash_reader,
     state::BackupState::{self, *},
 };
 use opennas_protocol::{OwnedRemoteObject, Transport};
@@ -111,14 +112,18 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         }
         let now = self.clock.now();
         let owner = self.owner_id;
+        let destination = self.destination_fingerprint()?;
         let report = self
             .db(move |store| {
-                store.acquire_engine_lease(owner)?;
+                store.acquire_engine_lease_for_destination(owner, destination)?;
                 store.recover_after_crash(now)
             })
             .await
             .map_err(|error| match error {
                 BackupError::Store(StoreError::LeaseBusy) => BackupError::EngineBusy,
+                BackupError::Store(StoreError::DestinationMismatch) => {
+                    BackupError::DestinationMismatch
+                }
                 error => error,
             })?;
         for path in &report.temp_paths {
@@ -141,7 +146,27 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
     }
 
     pub(crate) async fn ensure_lease(&self) -> Result<(), BackupError> {
-        self.db(|store| store.ensure_engine_lease()).await
+        let owner = self.owner_id;
+        self.db(move |store| store.ensure_engine_owner(owner)).await
+    }
+
+    fn device_folder(&self) -> Result<PathSegment, BackupError> {
+        let short = self.config.device_id.simple().to_string();
+        Ok(PathSegment::parse(&format!(
+            "{}-{}",
+            self.config.device_label,
+            &short[..8]
+        ))?)
+    }
+
+    pub(crate) fn destination_fingerprint(&self) -> Result<ContentHash, BackupError> {
+        ServerConfig {
+            base_url: self.transport.base_url().clone(),
+            trust: TrustConfig::SystemRoots,
+            device_label: String::new(),
+        }
+        .destination_fingerprint(&self.device_folder()?)
+        .map_err(|_| BackupError::InvalidRecord)
     }
 
     pub async fn enqueue_file(
@@ -160,8 +185,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         source: LocalSource,
         rescan: Option<&ItemRecord>,
     ) -> Result<ItemId, BackupError> {
-        let short = self.config.device_id.simple().to_string();
-        let device = PathSegment::parse(&format!("{}-{}", self.config.device_label, &short[..8]))?;
+        let device = self.device_folder()?;
         let original = source.remote_path(&device)?;
         let id = Uuid::new_v4();
         let now = self.clock.now();

@@ -13,6 +13,8 @@ pub enum StoreError {
     LeaseFile(std::io::ErrorKind),
     #[error("the backup engine does not hold the store lock")]
     LeaseLost,
+    #[error("the backup store belongs to a different destination")]
+    DestinationMismatch,
     #[error("a live item already targets that remote path")]
     RemotePathConflict,
     #[error("this item ID or source version already exists")]

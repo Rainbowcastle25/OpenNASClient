@@ -66,6 +66,8 @@ pub enum BackupError {
     BlockingTask,
     #[error("another backup engine holds the store lock")]
     EngineBusy,
+    #[error("the backup store belongs to a different destination")]
+    DestinationMismatch,
     #[error("backup recovery must run before starting work")]
     RecoveryRequired,
     #[error("the backup item is unavailable in the required state")]

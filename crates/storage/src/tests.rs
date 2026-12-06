@@ -928,6 +928,60 @@ fn stale_job_cannot_commit_an_outcome_against_a_new_transferring_claim() {
 }
 
 #[test]
+fn r3_1_v4_migration_preserves_identity_with_an_unbound_destination() {
+    let db = TestDb::new();
+    let raw = Connection::open(db.path()).unwrap();
+    for schema in [
+        include_str!("schema_v1.sql"),
+        include_str!("schema_v2.sql"),
+        include_str!("schema_v3.sql"),
+        include_str!("schema_v4.sql"),
+    ] {
+        raw.execute_batch(schema).unwrap();
+    }
+    raw.execute("INSERT INTO schema_version VALUES (4)", [])
+        .unwrap();
+    let device = Uuid::from_u128(21);
+    raw.execute(
+        "INSERT INTO store_identity (id, device_id) VALUES (1, ?1)",
+        [device.to_string()],
+    )
+    .unwrap();
+    drop(raw);
+
+    let mut store = Store::open(db.path()).unwrap();
+    assert_eq!(store.device_id(), device);
+    let fingerprint: Option<String> = store
+        .conn
+        .query_row(
+            "SELECT destination_fingerprint FROM store_identity WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(fingerprint, None);
+    let owner = Uuid::from_u128(22);
+    store
+        .acquire_engine_lease_for_destination(owner, HASH)
+        .unwrap();
+    drop(store);
+
+    let mut reopened = Store::open(db.path()).unwrap();
+    let different = ContentHash::from_bytes([7; 32]);
+    assert!(matches!(
+        reopened.acquire_engine_lease_for_destination(owner, different),
+        Err(StoreError::DestinationMismatch)
+    ));
+    assert!(matches!(
+        reopened.ensure_engine_lease(),
+        Err(StoreError::LeaseLost)
+    ));
+    reopened
+        .acquire_engine_lease_for_destination(owner, HASH)
+        .unwrap();
+}
+
+#[test]
 fn f2_f3_v2_migration_persists_identity_and_initializes_claim_facts() {
     let db = TestDb::new();
     let raw = Connection::open(db.path()).unwrap();

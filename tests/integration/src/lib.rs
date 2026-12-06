@@ -119,8 +119,12 @@ impl Environment {
     pub fn transport(&self, base: Url, label: &str, wrong_password: bool) -> WebDavTransport {
         assert_eq!(base.scheme(), "https");
         assert_eq!(base.host_str(), Some("127.0.0.1"));
-        assert_eq!(base.path(), self.base.path());
-        let mut credentials = self.credentials.clone();
+        let mut credentials = if base.path() == self.other_base.path() {
+            self.other_credentials.clone()
+        } else {
+            assert_eq!(base.path(), self.base.path());
+            self.credentials.clone()
+        };
         if wrong_password {
             credentials.password = Secret::new("synthetic-incorrect-password".into());
         }

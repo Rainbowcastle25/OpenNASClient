@@ -2,7 +2,7 @@
 
 use std::{fs, path::Path};
 
-use opennas_backup::{CancellationToken, ItemId, RestoreRequest, RestoreSelection};
+use opennas_backup::{BackupError, CancellationToken, ItemId, RestoreRequest, RestoreSelection};
 use opennas_core::{ErrorKind, state::BackupState};
 use opennas_integration_tests::{
     Environment, Fixture, SIZES, Snapshot, generate, hash, hash_file, run, seed,
@@ -137,6 +137,36 @@ async fn reopened_store_reports_all_verified_hashes() {
         records
     );
     fixture.assert_backups(&corpus.ids).await;
+}
+
+#[tokio::test]
+async fn r3_1_verified_store_refuses_a_different_destination_root() {
+    let fixture = Fixture::new("destination");
+    let name = "verified.bin";
+    fixture.seed(name, b"verified only in the original DAV root");
+    let engine = fixture.engine();
+    engine.start().await.unwrap();
+    let id = fixture.enqueue(&engine, name).await;
+    assert_eq!(run(&engine).await.verified, 1);
+    assert_eq!(engine.status().await.unwrap().backed_up(), 1);
+    drop(engine);
+    let original = fixture.item(id);
+    let other = fixture.env.other();
+    assert!(other.snapshot(&fixture.folder()).await.is_empty());
+    let wrong = fixture.engine_to(fixture.env.base.join("../other/").unwrap(), false);
+    let start = wrong.start().await;
+    let status = wrong.status().await;
+    assert!(
+        matches!(start, Err(BackupError::DestinationMismatch)) && status.is_err(),
+        "start: {start:?}, backed_up: {:?}",
+        status.as_ref().map(|status| status.backed_up())
+    );
+    assert_eq!(fixture.item(id), original);
+    assert!(other.snapshot(&fixture.folder()).await.is_empty());
+    drop(wrong);
+    let reopened = fixture.engine();
+    reopened.start().await.unwrap();
+    assert_eq!(reopened.status().await.unwrap().backed_up(), 1);
 }
 
 #[tokio::test]
