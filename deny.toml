@@ -1,0 +1,28 @@
+[advisories]
+version = 2
+unmaintained = "workspace"
+
+[licenses]
+confidence-threshold = 0.9
+# Include the WebDAV smoke client's dependencies.
+include-dev = true
+allow = [
+    "Apache-2.0",          # OpenNAS and dual-licensed Rust libraries.
+    "MIT",                 # Permissive licenses used by the Rust ecosystem.
+    "BSD-2-Clause",        # Permissive BSD option allowed by the supply-chain policy.
+    "BSD-3-Clause",        # Permissive license used by platform support crates.
+    "ISC",                 # Permissive license used by ring.
+    "Unicode-3.0",         # Unicode data and code used by ICU4X and related crates.
+    "Zlib",                # Permissive license option used by tinyvec.
+    "CDLA-Permissive-2.0", # Mozilla root certificate data in webpki-roots.
+]
+
+[bans]
+multiple-versions = "warn"
+multiple-versions-include-dev = true
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
