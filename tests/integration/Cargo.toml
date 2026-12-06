@@ -8,8 +8,14 @@ publish.workspace = true
 repository.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
+futures-util.workspace = true
+opennas-core = { path = "../../crates/core" }
+opennas-protocol = { path = "../../crates/protocol" }
 reqwest.workspace = true
-tokio.workspace = true
+rustls.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+uuid.workspace = true
 
 [lints]
 workspace = true
