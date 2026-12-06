@@ -10,7 +10,7 @@ const TEST_DAV: &str = "/dav/test/";
 pub const TEMP_PART: &str = "/dav/test/.opennas/tmp/*/*.part";
 
 #[tokio::test]
-async fn reset_mid_put_retries_once_and_sweep_leaves_no_partial_upload() {
+async fn r3_5_reset_mid_put_retries_once_and_sweep_leaves_no_partial_upload() {
     let fixture = Fixture::new("reset");
     let name = "interrupted.bin";
     generate(&fixture.source.join(name), 1024 * 1024);
@@ -53,12 +53,22 @@ async fn reset_mid_put_retries_once_and_sweep_leaves_no_partial_upload() {
             .upstream_status
             .is_some_and(|status| (200..300).contains(&status))
     );
+    let old_temp = failed.temp_path.unwrap().to_string();
+    assert_eq!(hits[0].path, format!("{TEST_DAV}{old_temp}"));
+    let bytes = fs::read(fixture.source.join(name)).unwrap();
+    let raw = fixture.env.raw();
+    raw.seed(&old_temp, &bytes[..limit]).await;
+    assert_eq!(raw.get(&old_temp).await.as_ref(), &bytes[..limit]);
 
     fixture.clock.advance(time::Duration::seconds(2));
     let retried = run(&engine).await;
     assert_eq!((retried.uploaded, retried.verified), (1, 1));
     assert_eq!(fixture.item(id).attempt, 1);
     engine.sweep_temp().await.unwrap();
+    assert_eq!(
+        raw.propfind(&old_temp, "0").await.status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
     fixture.assert_no_temps().await;
     fixture.assert_backups(&[(id, name)]).await;
 }
