@@ -14,3 +14,6 @@ The `owned_remote` flag alone isn't proof that the object now at a final path is
 ## Consequences
 - Servers that don't give strong ETags (some do) never auto-quarantine. Corrupt uploads stay visible at their original path and are flagged in the UI. That is safe by default: nothing is lost, the user just sees some clutter.
 - Schema v3 migration. No released databases exist yet, so v2 → v3 doesn't need a data migration beyond adding the new columns and tables.
+
+## Residual risk (accepted 2026-12-06)
+The validator comes from a PROPFIND made *after* the MOVE. A foreign replacement that lands inside that sub-second window would be recorded as ours. Getting rid of the window would need the write response to return a validator, which WebDAV doesn't guarantee. If it happens, the worst case is that the foreign object is moved into `.opennas/quarantine/`. It is never deleted. Revisit if a target server returns an ETag on the MOVE response.
