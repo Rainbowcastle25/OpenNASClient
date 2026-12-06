@@ -96,3 +96,33 @@ Storage v2 persists the original destination and conflict index, remembers used 
 Restore uses a directory-relative no-clobber hard link after hash verification. The destination filesystem must support hard links. Local source paths are UTF-8. A directory restore needs a trusted manifest hash or a verified SQLite hash for each file. The temp sweep uses the coordinating store's live references. Verification here was on Linux. Windows, actual NAS behavior, and Gate B sign-off remain pending.
 
 `cap-std` and `cap-fs-ext` provide no-follow filesystem operations with directory handles. `tokio-util` supplies cancellation tokens and streaming reads. `tempfile` is a development dependency for isolated local fixtures. The cargo-deny exception is scoped to the Windows dependency `winx` and its Apache-2.0 license with LLVM exception.
+
+## 2026-12-06 P1-5 review fixes (Sol)
+
+Local verification used Rust 1.100.0 through mise, cargo-deny, and the loopback Apache 2.4.71 Docker fixture.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` and `git diff --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed without warnings. |
+| `cargo test --locked` | 103 unit tests passed (40 backup, 29 core, 10 protocol, 24 storage), plus 1 compile-fail doctest. 0 failed, 0 ignored. |
+| `cargo deny check` | Advisories, bans, licenses and sources passed. Warnings covered duplicate `base64`, `getrandom`, `io-lifetimes`, `syn`, and `windows-sys` versions and the unused `BSD-2-Clause` allowance. |
+| `scripts/webdav-test-env.sh test` | 19 passed (6 backup, 8 smoke, 5 protocol), 0 failed, 0 ignored. |
+| `scripts/webdav-test-env.sh down` | Passed. The fixture container and network were removed. `docker compose ps` showed no running fixture. |
+
+| Finding | Regression evidence on the P1-4 baseline |
+| --- | --- |
+| 1 | The fake transport and Docker regressions both saw the replacement moved and the original bytes written at its former path. The passing tests cover a missing validator in the fake transport and strong and weak Apache validators. Apache fixture mtimes are set explicitly for deterministic ETags. |
+| 2 | The second store swept one live temp belonging to the first store. The v2 migration regression also confirmed the baseline stayed at schema 2. |
+| 3 | The late upload commit succeeded against the new claim. The passing tests exercise an actual second lease holder, recovery and re-claim, and renewal through the timeout boundary. |
+| 4 | Publishing succeeded after the staged file entry was substituted. |
+| 5 | The lost final MOVE at the retry limit produced `Failed`. The passing tests also cover cancellation after placement and crash recovery with an outstanding final-write intent. |
+| 6 | The expired job stayed `Transferring` during a scheduler pass. The passing tests also reconcile the OS job set and exercise job and generation guards from a non-holder. |
+| 7 | An mtime-only change left the existing version `Failed`. The passing tests also restart with a persisted rescan obligation. |
+| 8 | A listing with another valid child gave no truncation indication. The passing tests also check the explicit directory-restore error. |
+| 9 | A failed temp DELETE returned a transport error from the scheduler before the unrelated item could run. |
+| 10 | The attempt count was zero when the quarantine MOVE started. The passing tests also restart after a lost quarantine response and confirm that the count stays at one. |
+
+The v3 migration adds the store identity and engine lease, item claim generations, write and quarantine intent, final and orphan metadata, rescan obligations and temp cleanup backoff. The tests reopen a v2 store and exercise all 81 state pairs. The config-supplied ID still controls the final destination prefix. The SQLite-generated UUID scopes temporary files, and legacy unscoped files are preserved. Existing tests now take a second store lease for simulated restarts and check removal of temp bytes using their actual uploaded path after the reference is cleared. No tests were skipped. The state machine, module contracts, architecture overview, threat model and tech-debt register describe the changed behavior and accepted residual risks.
+
+The write validator follows ADR-0009 and comes from a separate PROPFIND. The tests verify protection against replacement after that observation. A replacement between the final write and its PROPFIND would require a validator tied to the write response to distinguish. Windows and physical devices were outside the local verification.

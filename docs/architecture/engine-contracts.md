@@ -46,13 +46,14 @@ These are binding interface contracts for the Phase 1–2 tasks. Signatures are 
   - Partial unique index on `remote_path` where `state NOT IN ('failed','cancelled')`, so two live items can never target the same remote path.
   - `item_events(id INTEGER PK, item_id, from_state, to_state, at, error_kind NULL)` is an append-only audit trail.
   - `queue_state(id INTEGER PK CHECK(id=1), paused_reason TEXT NULL)`.
-- `Store::transition(id, expected_from, to, patch: TransitionPatch) -> Result<ItemRecord, StoreError>`:
-  1. In one `IMMEDIATE` transaction it validates `expected_from.can_transition_to(to)`.
-  2. It runs `UPDATE ... WHERE id=? AND state=?`. Zero rows gives `StoreError::Conflict { actual }`.
+- Schema v3 adds the persistent `store_identity` and `engine_lease` rows. Item rows gain `claim_generation`, `final_etag`, `orphaned_corrupt_path`, `final_write_pending`, `quarantine_path`, `needs_rescan` and `cleanup_failures`.
+- `Store::transition_guarded(expected: &ItemRecord, to, patch: TransitionPatch) -> Result<ItemRecord, StoreError>`:
+  1. In one `IMMEDIATE` transaction it validates `expected.state.can_transition_to(to)`.
+  2. It runs an `UPDATE` comparing the ID, expected state and claim generation, plus the OS job ID for external work. Zero rows gives `StoreError::Conflict { actual }`.
   3. It applies the patch fields and inserts an event.
   4. Required facts per state (see the state machine doc's table) are checked, and a missing fact returns `StoreError::MissingFact`. `Verified` requires `verified_sha256 == local_sha256`, and the check happens **inside SQL**.
 - `Store::claim_next(executor, now, limit) -> Vec<ItemRecord>` atomically moves `Queued` items to `Transferring` (oldest first, where `next_attempt_at <= now`).
-- `Store::recover_after_crash(now) -> RecoveryReport` follows the recovery steps in the state machine doc in one transaction and returns the temp paths to clean.
+- `Store::recover_after_crash(now) -> RecoveryReport` follows the recovery steps in the state machine doc in one transaction under the engine lease and returns the temp paths to clean.
 - Query helpers: `counts_by_state()`, `list_by_state(state, page)`, `find_by_source(...)`, `pending_external()`.
 - Tests cover every transition through the store, CAS conflicts (two connections racing to claim the same item, where exactly one wins), recovery for each state, the partial unique index, migration idempotence, and that a `Verified` transition fails if the hashes differ.
 
@@ -61,7 +62,7 @@ These are binding interface contracts for the Phase 1–2 tasks. Signatures are 
 - `#[async_trait]`-free async trait (native async fn in traits, Rust 2024) `Transport`:
   ```rust
   async fn stat(&self, p: &RemotePath) -> Result<Option<RemoteEntry>, TransportError>;
-  async fn list(&self, dir: &RemotePath, limit: usize) -> Result<Vec<RemoteEntry>, TransportError>;
+  async fn list(&self, dir: &RemotePath, limit: usize) -> Result<ListOutcome, TransportError>;
   async fn ensure_dir_all(&self, dir: &RemotePath) -> Result<(), TransportError>;
   async fn put_stream(&self, p: &RemotePath, body: ByteStream, len: u64, cond: PutCondition) -> Result<PutOutcome, TransportError>;
   async fn get_stream(&self, p: &RemotePath) -> Result<(RemoteEntry, ByteStream), TransportError>;
@@ -69,7 +70,7 @@ These are binding interface contracts for the Phase 1–2 tasks. Signatures are 
   async fn delete_owned(&self, obj: OwnedRemoteObject) -> Result<(), TransportError>;
   ```
 - `RemoteEntry { path, is_dir, len: Option<u64>, etag: Option<String>, modified: Option<OffsetDateTime> }`.
-- `OwnedRemoteObject` has private fields and is constructible only via `OwnedRemoteObject::temp(transfer_id)`, which maps to `.opennas/tmp/<uuid>.part`, and `OwnedRemoteObject::from_owned_record(path, transfer_id, owned: bool)`, which returns `None` if `!owned`. Quarantine is a `move_no_overwrite` into `.opennas/quarantine/`.
+- `OwnedRemoteObject` has private fields and is constructible only via `OwnedRemoteObject::temp(device_id, transfer_id)`, which maps to `.opennas/tmp/<device-id>/<transfer-uuid>.part`, and `OwnedRemoteObject::from_owned_record(path, transfer_id, owned: bool)`, which returns `None` if `!owned`. Quarantine uses `Overwrite: F` and requires `If-Match` with the strong validator captured after the final write.
 - `TransportError { kind: ErrorKind, status: Option<u16>, message: SanitizedString }`. Messages never include URLs with userinfo, auth headers or bodies.
 - `WebDavTransport::new(ServerConfig, Credentials)` builds a reqwest client with rustls, timeouts (connect 10 s, read idle 60 s), no redirects across hosts (redirects disabled; a 3xx gives `Permanent`), and a TLS verifier per `TrustConfig`. Pinned mode uses a custom rustls `ServerCertVerifier` that compares the leaf SHA-256 in constant time (`subtle` or `ring`'s constant-time compare) and still verifies handshake signatures via the default crypto provider.
 - The multistatus parser (quick-xml) caps the body at 8 MiB and 10,000 entries per listing. Namespace-aware (`DAV:`). Unknown props are ignored. Each `href` goes through `RemotePath::from_href`, and entries outside the base are dropped and counted (logged as a warning).
@@ -83,12 +84,13 @@ These are binding interface contracts for the Phase 1–2 tasks. Signatures are 
 - Engine executor per item:
   1. Re-stat the source. If the size or mtime changed, `SourceChanged` → re-hash and re-plan as a new item.
   2. Run `ensure_dir_all`.
-  3. Run `put_stream` to temp, hashing on the fly. If the on-the-fly hash differs from `local_sha256`, the source changed during the upload, so fail the item and delete the temp object.
-  4. Run `move_no_overwrite`. `DestinationExists` → stat and compare: equal hash → verify existing; different → conflict suffix and re-plan (no attempt increment).
+  3. Run `put_stream` to temp, hashing on the fly. If the on-the-fly hash differs from `local_sha256`, the source changed during the upload, so fail the item with a durable rescan obligation and schedule cleanup of the temp object.
+  4. Persist final-write intent and run `move_no_overwrite`. `DestinationExists` → stat and compare: equal hash → verify existing; different → conflict suffix and re-plan (no attempt increment).
   5. `Uploaded`, `owned_remote = true`.
-  6. Verify by streaming GET and hashing. Match → `Verified`. Mismatch → quarantine, then `Queued` with attempt + 1.
-- Restore opens the selected root and each destination directory without following symlinks. It streams GET to a `.opennas-restore-<uuid>.part` sibling of the target. After checking the SHA-256, it publishes the file with a no-clobber hard link and removes the temp name. Both operations use the open directory handle. An equal existing file is skipped. A different file gets a conflict suffix. Directory restores preserve the remote hierarchy under the selected root and fetch each entry by its exact href. Each file requires a verified store hash or a trusted manifest hash keyed by exact href.
-- External executor API: `plan_external(item_id, job_id) -> TransferPlan { transfer_id, url, method: "PUT", headers: [("If-None-Match","*"),("X-OpenNAS-Transfer-Id",..)] }`, plus `report_external_outcome(job_id, status, etag)` and `list_external_in_flight()`. Used job IDs stay reserved in SQLite so a late callback cannot attach to a new claim.
+  6. Verify by streaming GET and hashing. A match gives `Verified`. On a mismatch, charge the attempt and persist quarantine intent before issuing a conditional MOVE. A missing validator or a rejected precondition preserves the object and records its path before re-planning. An unknown final-write result is checked by stat and hash before applying the retry limit.
+- Restore opens the selected root and each destination directory without following symlinks. It stages each file in a private `dest_root/.opennas-restore-<uuid>/` directory with mode 0700 on Unix. It hashes the streamed GET and checks that the staging entry still identifies the verified file before publishing by no-clobber hard link. Cleanup removes the private directory through its open handle. An equal existing file is skipped. A different file gets a conflict suffix.
+- Directory restores fetch entries by exact href and require a verified store hash or trusted manifest hash. A listing with omitted children returns `BackupError::ListingTruncated`. `ListOutcome::truncated` covers caller limits and bounded WebDAV metadata limits.
+- `plan_external(item_id, job_id)` returns a credential-free conditional PUT plan with its `claim_generation`. The OS integration passes that generation to `report_external_outcome(job_id, claim_generation, status, etag)`. Reporting is available without the engine lease and resolves only that job generation. The lease holder can call `list_external_in_flight` and `reconcile_external(active_job_ids)`. Used job IDs stay reserved in SQLite.
 - Gate B tests map 1:1 to the project brief's Gate B list.
 
-Call `recover()` before scheduling work. Pass cancelled tokens through the scheduler so it can settle its claims. `sweep_temp()` uses the current store's live temp references, so run it only when that store coordinates the remote temp namespace. Local file sources retain the selected root and the relative UTF-8 path in their source identity. Restore destinations need a filesystem that supports hard links.
+Call `start()` before scheduling work. `recover()` is an alias. Pass cancelled tokens through the scheduler so it can settle its claims. `sweep_temp()` uses the current store's live temp references and the device UUID saved in that store. Cleanup failures schedule the affected item for another attempt while other items proceed. Local file sources retain the selected root and the relative UTF-8 path in their source identity. Restore destinations need a filesystem that supports hard links.

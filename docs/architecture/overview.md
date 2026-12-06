@@ -56,7 +56,7 @@ Dependencies only point downward. `core` depends on no other workspace crate. `p
 The engine supports two transfer executors for the same durable state machine.
 
 1. **Engine executor (desktop, iOS foreground):** Rust reads the local file through a streaming reader, uploads it via `Transport`, verifies it and records each state transition.
-2. **External executor (iOS background):** Rust *plans* the transfer (remote path, conflict decision, the expected SHA-256 computed from bytes Swift streams into the Rust hasher) and returns a `TransferPlan` (URL path, method, required headers *excluding* credentials). Swift hands the plan to a PhotoKit background-upload job or a background `URLSession` task, then reports the outcome back (`report_external_outcome(transfer_id, http_status, etag?)`). Rust then performs verification (read-after-write) when the app next has execution time. Crash recovery never resets externally executed transfers to `Interrupted` on its own, because the OS may still be running them. They are resolved only by reconciliation or an explicit timeout policy.
+2. **External executor (iOS background):** Rust *plans* the transfer (remote path, conflict decision, the expected SHA-256 computed from bytes Swift streams into the Rust hasher) and returns a `TransferPlan` (URL path, method, required headers *excluding* credentials). Swift hands the plan to a PhotoKit background-upload job or a background `URLSession` task, then reports the outcome back (`report_external_outcome(job_id, claim_generation, http_status, etag?)`). Rust then performs verification (read-after-write) when the app next has execution time. Crash recovery never resets externally executed transfers to `Interrupted` on its own, because the OS may still be running them. They are resolved only by reconciliation or an explicit timeout policy.
 
 See [backup-state-machine.md](backup-state-machine.md) for states and recovery, and [ADR-0002](../decisions/0002-webdav-safe-write-protocol.md) for the write protocol.
 
@@ -68,7 +68,7 @@ See [backup-state-machine.md](backup-state-machine.md) for states and recovery, 
     Photos/YYYY/MM/<original filename>      human-readable, conflict-suffixed
     Files/<mirrored relative path>          desktop folder backups
   .opennas/
-    tmp/<transfer-uuid>.part                engine-owned temp uploads
+    tmp/<device-id>/<transfer-uuid>.part                engine-owned temp uploads
     quarantine/<transfer-uuid>-<name>       our own uploads that failed verification
     manifests/<device-id>/<timestamp>.json  exported backup manifests (Phase 2)
 ```
@@ -77,7 +77,7 @@ Filenames are preserved where possible. When a name collides with an existing re
 
 ## Concurrency model
 
-- SQLite is accessed through `rusqlite` on a dedicated blocking thread/connection pool (WAL mode, `synchronous=FULL` for state tables). Every state change is a single transaction that checks the expected prior state (compare-and-set), so two workers can never both claim a record.
+- SQLite is accessed through `rusqlite` on a dedicated blocking thread/connection pool (WAL mode, `synchronous=FULL` for state tables). Worker state changes compare the expected state and claim generation in one transaction. A renewable SQLite lease gives recovery and scheduling one coordinator per store.
 - Network I/O runs on Tokio. The scheduler claims and drains bounded batches (default 2, max 8).
 - Cancellation uses `tokio_util::sync::CancellationToken`. A cancelled transfer becomes `Interrupted` (retryable) or `Cancelled` (user intent). It is never left in `Transferring`.
 
