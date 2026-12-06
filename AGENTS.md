@@ -80,4 +80,4 @@ If `cargo` complains about no toolchain (mise shims), run it via `mise x rust@1.
 Write or supersede an ADR first, and get Opus review before implementing. Changes to the state machine need an updated `backup-state-machine.md` and an updated exhaustive transition test in the same commit.
 
 ## Git and remote
-Commit locally on feature branches. **Don't push, open PRs or publish releases** until the repo owner explicitly authorizes it (project instruction, 2026-12-06).
+Work on feature branches. Since 2026-12-06 the owner has authorized Opus to push feature branches and open PRs so that hosted CI runs. **Merging to `main` and publishing releases still need the owner's explicit OK.** Workers (Sol) never push.
