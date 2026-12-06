@@ -10,10 +10,13 @@ repository.workspace = true
 [dev-dependencies]
 bytes.workspace = true
 futures-util.workspace = true
+opennas-backup = { path = "../../crates/backup" }
 opennas-core = { path = "../../crates/core" }
 opennas-protocol = { path = "../../crates/protocol" }
+opennas-storage = { path = "../../crates/storage" }
 reqwest.workspace = true
 rustls.workspace = true
+tempfile = "3"
 tokio = { workspace = true, features = ["sync"] }
 uuid.workspace = true
 

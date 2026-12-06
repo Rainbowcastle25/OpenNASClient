@@ -16,6 +16,9 @@ allow = [
     "Zlib",                # Permissive license option used by tinyvec.
     "CDLA-Permissive-2.0", # Mozilla root certificate data in webpki-roots.
 ]
+exceptions = [
+    { name = "winx", allow = ["Apache-2.0 WITH LLVM-exception"] }, # Windows filesystem support in cap-std.
+]
 
 [bans]
 multiple-versions = "warn"
