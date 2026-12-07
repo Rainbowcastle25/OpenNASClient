@@ -355,7 +355,7 @@ These come from the P3-2R review of `ff0163a`. Each item needs a regression test
 
 ---
 
-## P3-3F: iOS review fixes (status: in-progress (Sol), branch `p3-3-ios`)
+## P3-3F: iOS review fixes (status: done 34e13d2; macOS CI 18/18 simulator tests green)
 
 These come from the Sol High review of `cbc023f`. Design: **ADR-0005 Amendment 1**. Rust-side changes need Rust tests. Swift-side changes need Swift Testing tests where they're logic, using fakes for the OS.
 1. **Redirect detection:** report a `response.url` mismatch with the plan as a failure, and surface an alert. Document the residual risk. A test uses a fake completion with a redirected URL.
@@ -373,7 +373,7 @@ These come from the Sol High review of `cbc023f`. Design: **ADR-0005 Amendment 1
 
 ---
 
-## P3-3: iOS/iPadOS SwiftUI app (status: in-progress (Sol), branch `p3-3-ios`)
+## P3-3: iOS/iPadOS SwiftUI app (status: done; merged into p3-file-workspace; device behaviour is Gate D)
 
 **Design:** adapt the approved **File Workspace** (the desktop `apps/desktop/src/App.svelte` and `workspace.css` are the reference for structure, naming and states). iPad uses `NavigationSplitView` (destinations sidebar | folder list | inspector). iPhone uses a `NavigationStack` with the same hierarchy. It adds a **Photos backup** screen: library permission state, counts by engine state, and run/pause. Dark mode, Dynamic Type, VoiceOver labels. Only `Verified` is ever shown as backed up.
 **Specs:** ADR-0005 (background paths), ADR-0010 (FFI and credential boundary), `docs/development/ios-bindings.md`, `APPLE_SETUP.md`.

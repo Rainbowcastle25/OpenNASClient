@@ -7,8 +7,8 @@
 | Phase 1 | Core types, SQLite storage, WebDAV transport | Done |
 | Phase 2 | Backup engine: queue, retry, recovery, verification, conflicts, restore, external executor | Done |
 | **Gate B** | Full integration suite 100% green (see the project brief, items 1–7) | **Passed locally 2026-12-06** (hosted CI unverified) |
-| Phase 3 | UniFFI Swift bindings, Tauri desktop app (Svelte 5), SwiftUI app, unsigned simulator CI | In progress |
-| **Gate C** | End-to-end desktop + simulator validation | |
+| Phase 3 | UniFFI Swift bindings, Tauri desktop app (Svelte 5), SwiftUI app, unsigned simulator CI | Built; hosted CI green on Linux, Windows and macOS |
+| **Gate C** | End-to-end desktop + simulator validation | Partial (iOS simulator E2E not automated yet) |
 | Gate D | Physical iPhone/iPad + real UGREEN NAS validation (after the user gets an Apple Developer account) | Post-finals |
 
 ## Deferred (don't scaffold)
