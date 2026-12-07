@@ -336,7 +336,7 @@ An independent review of `ff0163a` (the desktop File Workspace): credential flow
 
 ---
 
-## P3-2F: Desktop review fixes (status: in-progress (Sol))
+## P3-2F: Desktop review fixes (status: done 257e9c9; Opus re-verified clippy + 131 unit)
 
 These come from the P3-2R review of `ff0163a`. Each item needs a regression test that fails first (Rust host tests, `crates/*` tests, or Svelte check plus a small Vitest test where it's UI logic).
 
