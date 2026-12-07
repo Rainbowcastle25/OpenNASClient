@@ -50,6 +50,18 @@ impl FfiServerConfig {
     }
 }
 
+#[derive(uniffi::Record)]
+pub struct FfiNasAccount {
+    pub base_url: String,
+    pub id: String,
+}
+
+impl fmt::Debug for FfiNasAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiNasAccount").finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiErrorKind {
     Transient,

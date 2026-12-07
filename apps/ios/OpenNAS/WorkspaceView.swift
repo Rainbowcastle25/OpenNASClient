@@ -42,6 +42,12 @@ struct WorkspaceView: View {
                 stack
             }
         }
+        .onChange(of: model.account?.id) { previous, _ in
+            guard previous != nil else { return }
+            folders = []
+            inspected = nil
+            if path.last == .destination(.connection) { path = [.destination(.connection)] }
+        }
         .alert("OpenNAS", isPresented: Binding(
             get: { model.message != nil },
             set: { if !$0 { model.message = nil } }
@@ -89,10 +95,11 @@ struct WorkspaceView: View {
                         } label: {
                             Label("Folder path", systemImage: "point.3.connected.trianglepath.dotted")
                         }
+                        .accessibilityLabel("Folder path")
                     }
                 }
             case .photos: PhotosBackupView(model: model)
-            case .backup: VerifiedBackupsView(model: model)
+            case .backup: VerifiedBackupsView(model: model).id(model.account?.id)
             case .connection: ConnectionView(model: model)
             case nil: ContentUnavailableView("Select a destination", systemImage: "sidebar.left")
             }
@@ -125,7 +132,7 @@ struct WorkspaceView: View {
                 case .destination(.photos):
                     PhotosBackupView(model: model)
                 case .destination(.backup):
-                    VerifiedBackupsView(model: model)
+                    VerifiedBackupsView(model: model).id(model.account?.id)
                 case .destination(.connection):
                     ConnectionView(model: model)
                 case .folder(let folder):
@@ -425,7 +432,8 @@ private struct VerifiedBackupsView: View {
     }
 
     private func metadata(for item: FfiWorkspaceItem) -> PhotoResource? {
-        guard let id = UUID(uuidString: item.id), let storage = try? SharedStorage() else { return nil }
+        guard let id = UUID(uuidString: item.id), let account = model.account,
+              let storage = try? SharedStorage().forAccount(account.id) else { return nil }
         return try? storage.read(PhotoResource.self, from: storage.file(id, in: storage.assets))
     }
 

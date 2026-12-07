@@ -1,17 +1,19 @@
 # Apple setup
 
-P3-3 targets iOS and iPadOS 26.0 or later. The unsigned simulator build uses the app container and its own Keychain.
+P3-3 targets iOS and iPadOS 26.0 or later. The ad hoc–signed simulator build uses the app container and its own Keychain.
+
+PR #2 previously built the app and extension entry point and passed four Swift tests on Xcode 26.3. The account-scoped storage and background reconciliation changes still need a simulator CI run. The PhotoKit job code and signed App Group configuration require a device build.
 
 | Feature | Implemented | Compiled | Simulator-tested | Unverified on device |
 | --- | --- | --- | --- | --- |
-| File Workspace on iPhone and iPad, HTTPS browsing and inspector | Yes | Pending macOS CI | Pending | Layout, Dynamic Type and VoiceOver |
-| Generic-password Keychain and transfer requests | Yes | Pending macOS CI | Tests written | Shared device access group |
-| Streaming Photos scan and Verified-only counts | Yes | Pending macOS CI | Fake-library and state tests written | Real library resources and iCloud downloads |
-| Background URLSession and reconciliation | Yes | Pending macOS CI | Pending | Suspension, relaunch and large file exports |
-| iOS 27 PhotoKit upload extension | Yes | Pending Xcode 27 | Device required | Extension registration, scheduling, response handling and acknowledgement |
-| Background verification | Yes | Pending macOS CI | Pending | BGProcessingTask launch and expiration |
-| Restore verified media with creation date and location | Yes | Pending macOS CI | Pending | Photos import and metadata fidelity |
-| App Group database and upload plan handoff | Yes | Pending signed build | Device required | Cross-process storage and locking |
+| File Workspace on iPhone and iPad, HTTPS browsing and inspector | Yes | Baseline CI | Live browsing and navigation pending | Layout, Dynamic Type and VoiceOver |
+| Account-scoped Keychain and SQLite, authenticated transfer requests | Yes | Baseline CI for Keychain and requests. Account changes pending | Baseline Keychain and request tests passed. Account isolation tests pending | Shared device access group and account switching |
+| Streaming Photos scan and Verified-only counts | Yes | Baseline CI | Fake-library scan and Verified-only tests passed | Real library resources and iCloud downloads |
+| Background URLSession and reconciliation | Yes | Baseline CI. Account routing pending | Export cleanup tests pending. OS transfer path pending | Suspension, relaunch and large file exports |
+| iOS 27 PhotoKit upload extension | Yes | Entry point only on Xcode 26.3. PhotoKit APIs pending Xcode 27 | Job cap and acknowledgement tests pending. PhotoKit requires a device | Registration, scheduling, response handling and acknowledgement |
+| Background verification | Yes | Baseline CI | Pending | BGProcessingTask launch and expiration |
+| Restore verified media with creation date and location | Yes | Baseline CI | Pending | Photos import and metadata fidelity |
+| App Group database and upload plan handoff | Yes | Device configuration pending | App-container storage tests pending | Cross-process storage and locking |
 
 ## Simulator build
 
@@ -25,10 +27,11 @@ apps/ios/generate-project.sh target/ios-bindings.YOUR_OUTPUT
 xcrun simctl list devices available
 xcodebuild -project apps/ios/OpenNAS.xcodeproj -scheme OpenNAS \
   -destination 'platform=iOS Simulator,id=YOUR_SIMULATOR_UDID' \
-  -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test
+  -parallel-testing-enabled NO \
+  CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= test
 ```
 
-The GitHub Actions job selects an installed iPhone simulator and runs the same test command. It uses Xcode 26.3, which compiles the URLSession fallback and the guarded extension entry point. The PhotoKit job implementation requires Xcode 27.
+The GitHub Actions job selects an installed iPhone simulator and runs the same test command. It uses Xcode 26.3 and ad hoc signing so the simulator test host can access its Keychain without a development team. The PhotoKit job implementation requires Xcode 27.
 
 ## Device signing and capabilities
 
@@ -51,6 +54,7 @@ Keep development certificates and profiles in Xcode. CI signing stays disabled. 
 - [ ] Enable the PhotoKit extension with full library access and inspect the job lifecycle in Resource Upload Test Mode.
 - [ ] Confirm Apple accepts the configured base and that the NAS honors WebDAV conditional PUT. Use a direct collection URL and check redirects with both Apple-managed upload APIs.
 - [ ] Check acknowledgement, lost callbacks, 412 conflicts and authentication failures. PhotoKit exposes terminal state, headers and sanitized errors. URLSession supplies the HTTP status.
+- [ ] Switch NAS usernames with uploads active and check that callbacks update the submitting account. Reopen that account and verify the uploaded items.
 - [ ] Back up a large video (> 4 GiB) with URLSession while the app is suspended. Confirm the relaunch hook records completion and removes the export.
 - [ ] Verify OS trust for the NAS. Use a publicly trusted certificate or install and trust your NAS CA on the device. Both background executors use system trust.
 - [ ] Check App Group database locking, shared Keychain access after first unlock and BGProcessingTask verification when the app is suspended.

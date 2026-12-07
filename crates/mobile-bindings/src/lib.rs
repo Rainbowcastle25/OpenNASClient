@@ -7,6 +7,7 @@ mod types;
 use std::{future::Future, path::PathBuf, sync::Arc};
 
 use opennas_backup::{BackupError, ExternalReporter as BackupReporter};
+use opennas_core::StreamingHasher;
 use opennas_storage::Store;
 use tokio::runtime::{Builder, Runtime};
 
@@ -15,6 +16,24 @@ pub use engine::MobileEngine;
 pub use types::*;
 
 uniffi::setup_scaffolding!();
+
+/// Use the same validated URL serialization and digest as the desktop profile.
+#[uniffi::export]
+pub fn identify_nas_account(
+    config: FfiServerConfig,
+    username: String,
+) -> Result<FfiNasAccount, FfiError> {
+    let config = config.into_server_config()?;
+    let base_url = config.base_url.to_string();
+    let mut hasher = StreamingHasher::new();
+    hasher.update(base_url.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(username.as_bytes());
+    Ok(FfiNasAccount {
+        base_url,
+        id: hasher.finalize().0.to_string(),
+    })
+}
 
 #[derive(Debug, uniffi::Object)]
 pub struct ExternalReporter {
@@ -100,5 +119,28 @@ impl Drop for MobileRuntime {
             // UniFFI can release the final reference on an async executor.
             runtime.shutdown_background();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nas_account_identity_uses_the_normalized_url_and_exact_username() -> Result<(), FfiError> {
+        let config = FfiServerConfig {
+            base_url: "https://127.0.0.1:443/dav".into(),
+            trust: FfiTrustConfig::SystemRoots,
+            device_label: "iOS".into(),
+        };
+        let account = identify_nas_account(config.clone(), "fixture".into())?;
+        assert_eq!(account.base_url, "https://127.0.0.1/dav/");
+        assert_eq!(
+            account.id,
+            "90daeab5e94bd9c952c08064fca48c84e97650373048498815d678fdcfda742b"
+        );
+        let other = identify_nas_account(config, "Fixture".into())?;
+        assert_ne!(account.id, other.id);
+        Ok(())
     }
 }

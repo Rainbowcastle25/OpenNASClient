@@ -31,16 +31,43 @@ struct NASDestination: Codable, Equatable, Sendable {
         endpoint = url
     }
 
+    init(validatedAddress: String) throws {
+        guard let url = URL(string: validatedAddress) else { throw AppIssue.invalidServer }
+        endpoint = url
+    }
+
     var config: FfiServerConfig {
-        FfiServerConfig(baseUrl: endpoint.absoluteString, trust: .systemRoots, deviceLabel: Self.deviceLabel)
+        Self.config(endpoint.absoluteString)
+    }
+
+    static func config(_ address: String) -> FfiServerConfig {
+        FfiServerConfig(baseUrl: address, trust: .systemRoots, deviceLabel: deviceLabel)
+    }
+}
+
+struct NASAccount: Codable, Equatable, Sendable {
+    let id: String
+    let destination: NASDestination
+
+    init(address: String, username: String) throws {
+        let config = NASDestination.config(address.trimmingCharacters(in: .whitespacesAndNewlines))
+        let profile = try identifyNasAccount(config: config, username: username)
+        id = profile.id
+        destination = try NASDestination(validatedAddress: profile.baseUrl)
+    }
+
+    static func isValidID(_ id: String) -> Bool {
+        id.utf8.count == 64 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 }
 
 struct SharedStorage: Sendable {
     let root: URL
-    var database: URL { root.appendingPathComponent("backup.sqlite3") }
+    var database: URL { root.appendingPathComponent("backup-\(root.lastPathComponent).sqlite3") }
+    private var selection: URL { root.appendingPathComponent("selected-account.json") }
+    private var profile: URL { root.appendingPathComponent("account.json") }
     var photos: URL { root.appendingPathComponent("photo-plans", isDirectory: true) }
-    var completions: URL { root.appendingPathComponent("upload-completions", isDirectory: true) }
+    var completions: URL { root.appendingPathComponent("account-upload-completions", isDirectory: true) }
     var exports: URL { root.appendingPathComponent("upload-exports", isDirectory: true) }
     var assets: URL { root.appendingPathComponent("asset-metadata", isDirectory: true) }
 
@@ -56,24 +83,50 @@ struct SharedStorage: Sendable {
         container = try files.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                   appropriateFor: nil, create: true)
         #endif
+        try self.init(container: container)
+    }
+
+    init(container: URL) throws {
         var directory = container.appendingPathComponent("OpenNAS", isDirectory: true)
-        try files.createDirectory(at: directory, withIntermediateDirectories: true,
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                   attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try directory.setResourceValues(values)
         root = directory
-        for subdirectory in [photos, completions, exports, assets] {
-            try files.createDirectory(at: subdirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: completions, withIntermediateDirectories: true)
+    }
+
+    private init(root: URL) { self.root = root }
+
+    func forAccount(_ id: String) throws -> SharedStorage {
+        guard NASAccount.isValidID(id) else { throw AppIssue.invalidServer }
+        let directory = root.appendingPathComponent("accounts", isDirectory: true)
+            .appendingPathComponent(id, isDirectory: true)
+        let storage = SharedStorage(root: directory)
+        for subdirectory in [storage.photos, storage.exports, storage.assets] {
+            try FileManager.default.createDirectory(at: subdirectory, withIntermediateDirectories: true)
         }
+        return storage
     }
 
-    func destination() throws -> NASDestination? {
-        try read(NASDestination.self, from: root.appendingPathComponent("destination.json"))
+    func selectedAccount() throws -> NASAccount? {
+        guard let id = try read(String.self, from: selection) else { return nil }
+        guard let account = try account(id) else { throw AppIssue.keychain }
+        return account
     }
 
-    func save(_ destination: NASDestination) throws {
-        try write(destination, to: root.appendingPathComponent("destination.json"))
+    func account(_ id: String) throws -> NASAccount? {
+        let storage = try forAccount(id)
+        guard let account = try read(NASAccount.self, from: storage.profile),
+              account.id == id else { return nil }
+        return account
+    }
+
+    func select(_ account: NASAccount) throws {
+        let storage = try forAccount(account.id)
+        try write(account, to: storage.profile)
+        try write(account.id, to: selection)
     }
 
     func queueEnabled() throws -> Bool {
@@ -121,5 +174,16 @@ struct SharedStorage: Sendable {
 
     func export(_ id: UUID) -> URL {
         exports.appendingPathComponent(id.uuidString.lowercased())
+    }
+
+    func cleanExports(activeJobIDs: Set<String>, claimedJobIDs: Set<String>) throws {
+        let entries = try FileManager.default.contentsOfDirectory(at: exports, includingPropertiesForKeys: nil)
+        for path in entries {
+            let name = path.lastPathComponent
+            if let id = UUID(uuidString: name), name == id.uuidString.lowercased(),
+               !activeJobIDs.contains(name), !claimedJobIDs.contains(name) {
+                try delete(path)
+            }
+        }
     }
 }

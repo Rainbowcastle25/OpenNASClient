@@ -68,7 +68,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         let work = Task { @MainActor in
             let model = WorkspaceModel.shared
             let succeeded = await model.maintain(verify: true, fill: true)
-            if model.queueEnabled || (model.status?.count(.uploaded) ?? 0) > 0 { scheduleVerification() }
+            let status = model.status
+            if model.queueEnabled || (status?.count(.transferring) ?? 0) > 0 || (status?.count(.uploaded) ?? 0) > 0 {
+                scheduleVerification()
+            }
             task.setTaskCompleted(success: succeeded)
         }
         task.expirationHandler = {

@@ -10,10 +10,12 @@ struct NASCredentials: Codable, Equatable, CustomStringConvertible, CustomDebugS
 }
 
 struct KeychainStore {
+    let account: NASAccount
     var service = "OpenNAS.WebDAV"
     var accessGroup: String? = SharedConfiguration.value("OpenNASKeychainGroup")
 
     func save(_ credentials: NASCredentials) throws {
+        try checkAccount(credentials)
         let data = try JSONEncoder().encode(credentials)
         let attributes: [String: Any] = [
             kSecValueData as String: data,
@@ -38,7 +40,9 @@ struct KeychainStore {
         if status == errSecItemNotFound { return nil }
         try check(status)
         guard let data = result as? Data else { throw AppIssue.keychain }
-        return try JSONDecoder().decode(NASCredentials.self, from: data)
+        let credentials = try JSONDecoder().decode(NASCredentials.self, from: data)
+        try checkAccount(credentials)
+        return credentials
     }
 
     func delete() throws {
@@ -50,10 +54,15 @@ struct KeychainStore {
         var result: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: "nas-session"
+            kSecAttrAccount as String: account.id
         ]
         if let accessGroup { result[kSecAttrAccessGroup as String] = accessGroup }
         return result
+    }
+
+    private func checkAccount(_ credentials: NASCredentials) throws {
+        let identity = try NASAccount(address: account.destination.endpoint.absoluteString, username: credentials.username)
+        guard identity.id == account.id else { throw AppIssue.keychain }
     }
 
     private func check(_ status: OSStatus) throws {

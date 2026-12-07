@@ -1,9 +1,18 @@
 import Foundation
 
-private struct UploadCompletion: Codable {
+struct UploadCompletion: Codable {
+    let accountID: String
     let identity: TransferIdentity
     let status: UInt16
     let etag: String?
+
+    func reconcile(in storage: SharedStorage, journal: URL, report: () async throws -> Void) async throws {
+        try await report()
+        // A terminal callback releases the export once Rust has accepted its outcome.
+        // Keep the journal until deletion succeeds so relaunch can retry cleanup.
+        try storage.delete(storage.export(identity.jobID))
+        try storage.delete(journal)
+    }
 }
 
 final class BackgroundSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -11,7 +20,8 @@ final class BackgroundSessionDelegate: NSObject, URLSessionTaskDelegate, @unchec
     var didFinishEvents: (@Sendable () -> Void)?
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let request = task.originalRequest, let identity = TransferIdentity(request) else { return }
+        guard let request = task.originalRequest, let identity = TransferIdentity(request),
+              let accountID = TransferPlanRequestBuilder.accountID(in: request) else { return }
         let response = task.response as? HTTPURLResponse
         let status: UInt16
         if error == nil, let response, response.url == request.url, let code = UInt16(exactly: response.statusCode) {
@@ -21,7 +31,7 @@ final class BackgroundSessionDelegate: NSObject, URLSessionTaskDelegate, @unchec
             status = 503
         }
         let completion = UploadCompletion(
-            identity: identity, status: status,
+            accountID: accountID, identity: identity, status: status,
             etag: (200..<300).contains(status) ? response?.value(forHTTPHeaderField: "ETag") : nil
         )
         if let storage = try? SharedStorage() {
@@ -63,37 +73,54 @@ final class BackgroundUploadCoordinator {
 
     func restoreSession() { _ = session }
 
-    func reconcile(engine: MobileEngine, storage: SharedStorage) async throws -> Int {
+    func reconcile(
+        engine: MobileEngine, account: NASAccount, storage: SharedStorage, shared: SharedStorage
+    ) async throws -> Int {
+        // Fence missing-job recovery against claims made after the OS snapshot.
         let candidates = try await engine.externalCandidates()
         let tasks = await session.allTasks
-        let taskIDs = Set(tasks.compactMap(\.taskDescription))
-        let photoIDs = try storage.files(in: storage.photos).map { $0.0.uuidString.lowercased() }
-
-        for (id, path) in try storage.files(in: storage.completions) {
-            guard let completion = try storage.read(UploadCompletion.self, from: path),
-                  completion.identity.jobID == id else { continue }
-            try await engine.reportExternalOutcome(
-                jobId: completion.identity.jobKey, generation: completion.identity.generation,
-                status: completion.status, etag: completion.etag
-            )
-            try storage.delete(path)
+        let liveTasks = tasks.compactMap { task -> (accountID: String, jobID: String)? in
+            guard let request = task.originalRequest,
+                  let accountID = TransferPlanRequestBuilder.accountID(in: request),
+                  let identity = TransferIdentity(request) else { return nil }
+            return (accountID, identity.jobKey)
         }
+        let taskIDs = liveTasks.filter { $0.accountID == account.id }.map { $0.jobID }
+        let photoPlans = try storage.files(in: storage.photos)
+        let photoIDs = Set(photoPlans.map { $0.0.uuidString.lowercased() })
 
-        let activeIDs = taskIDs.union(photoIDs)
+        try await reconcileCompletions(shared: shared)
+        let activeIDs = Set(taskIDs).union(photoIDs)
         _ = try await engine.reconcileExternal(candidates: candidates, activeJobIds: Array(activeIDs))
         let stillClaimed = Set(try await engine.externalCandidates().map(\.jobId))
-        for path in try FileManager.default.contentsOfDirectory(at: storage.exports, includingPropertiesForKeys: nil) {
-            let name = path.lastPathComponent
-            if UUID(uuidString: name) != nil, !activeIDs.contains(name), !stillClaimed.contains(name) {
-                try storage.delete(path)
+        try storage.cleanExports(activeJobIDs: activeIDs, claimedJobIDs: stillClaimed)
+        // Expired handoffs stop occupying app queue capacity even if PhotoKit
+        // was disabled and never came back to process them.
+        for (id, path) in photoPlans where !stillClaimed.contains(id.uuidString.lowercased()) {
+            try storage.delete(path)
+        }
+        return Set(liveTasks.map { $0.jobID }).union(photoIDs.intersection(stillClaimed)).count
+    }
+
+    func reconcileCompletions(shared: SharedStorage) async throws {
+        for (id, path) in try shared.files(in: shared.completions) {
+            guard let completion = try shared.read(UploadCompletion.self, from: path),
+                  completion.identity.jobID == id,
+                  let account = try shared.account(completion.accountID) else { continue }
+            let storage = try shared.forAccount(account.id)
+            let reporter = try ExternalReporter.open(dbPath: storage.database.path, config: account.destination.config)
+            try await completion.reconcile(in: storage, journal: path) {
+                try await reporter.reportExternalOutcome(
+                    jobId: completion.identity.jobKey, generation: completion.identity.generation,
+                    status: completion.status, etag: completion.etag
+                )
             }
         }
-        return activeIDs.count
     }
 
     func submit(
         _ item: FfiWorkspaceItem, resource: PhotoResource, engine: MobileEngine,
-        storage: SharedStorage, usePhotoKit: Bool, credentials: NASCredentials
+        storage: SharedStorage, usePhotoKit: Bool, account: NASAccount, credentials: NASCredentials
     ) async throws -> Bool {
         try Task.checkCancellation()
         let jobID = UUID()
@@ -113,17 +140,21 @@ final class BackgroundUploadCoordinator {
                     to: storage.file(jobID, in: storage.photos)
                 )
             } else {
-                let request = try TransferPlanRequestBuilder().request(for: plan, jobID: jobID, credentials: credentials)
+                let request = try TransferPlanRequestBuilder().request(
+                    for: plan, jobID: jobID, accountID: account.id, credentials: credentials
+                )
                 let file = storage.export(jobID)
                 try await PhotoKitLibrary().export(resource, to: file)
                 try Task.checkCancellation()
                 guard try storage.queueEnabled() else { throw CancellationError() }
                 let upload = session.uploadTask(with: request, fromFile: file)
-                upload.taskDescription = jobID.uuidString.lowercased()
                 upload.resume()
             }
             return true
         } catch is CancellationError {
+            let candidate = FfiExternalCandidate(jobId: jobID.uuidString.lowercased(), generation: plan.claimGeneration)
+            _ = try await engine.reconcileExternal(candidates: [candidate], activeJobIds: [])
+            try storage.delete(storage.export(jobID))
             throw CancellationError()
         } catch {
             // Allocation succeeded in Rust but we never submitted the request to the OS.

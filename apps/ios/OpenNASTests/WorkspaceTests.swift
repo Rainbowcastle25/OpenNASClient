@@ -11,11 +11,15 @@ import Testing
         claimGeneration: 9
     )
     let credentials = NASCredentials(username: "synthetic-user", password: "synthetic-password")
-    let request = try TransferPlanRequestBuilder().request(for: plan, jobID: job, credentials: credentials)
+    let account = try NASAccount(address: "https://127.0.0.1/webdav/", username: credentials.username)
+    let request = try TransferPlanRequestBuilder().request(
+        for: plan, jobID: job, accountID: account.id, credentials: credentials
+    )
     #expect(request.httpMethod == "PUT")
     #expect(request.url?.absoluteString == plan.url)
     for (header, value) in plan.headers { #expect(request.value(forHTTPHeaderField: header) == value) }
     #expect(TransferIdentity(request) == TransferIdentity(itemID: item, jobID: job, generation: 9))
+    #expect(TransferPlanRequestBuilder.accountID(in: request) == account.id)
     let authorization = "Basic " + Data("synthetic-user:synthetic-password".utf8).base64EncodedString()
     #expect(request.value(forHTTPHeaderField: "Authorization") == authorization)
     let diagnostics = String(reflecting: credentials) + String(reflecting: plan)
@@ -25,17 +29,55 @@ import Testing
 }
 
 @Test func keychainRoundTripsUpdatesAndDeletesGenericPassword() throws {
-    let keychain = KeychainStore(service: "OpenNAS.test." + UUID().uuidString, accessGroup: nil)
-    defer { try? keychain.delete() }
+    let address = "https://127.0.0.1/dav"
+    let account = try NASAccount(address: address, username: "fixture")
+    let other = try NASAccount(address: address, username: "another")
+    let service = "OpenNAS.test." + UUID().uuidString
+    let keychain = KeychainStore(account: account, service: service, accessGroup: nil)
+    let otherKeychain = KeychainStore(account: other, service: service, accessGroup: nil)
+    defer {
+        try? keychain.delete()
+        try? otherKeychain.delete()
+    }
     #expect(try keychain.load() == nil)
     let initial = NASCredentials(username: "fixture", password: "first")
     try keychain.save(initial)
     #expect(try keychain.load() == initial)
+    #expect(try otherKeychain.load() == nil)
+    let otherCredentials = NASCredentials(username: "another", password: "independent")
+    try otherKeychain.save(otherCredentials)
     let updated = NASCredentials(username: "fixture", password: "second")
     try keychain.save(updated)
     #expect(try keychain.load() == updated)
+    #expect(try otherKeychain.load() == otherCredentials)
     try keychain.delete()
     #expect(try keychain.load() == nil)
+    #expect(try otherKeychain.load() == otherCredentials)
+}
+
+@Test func accountIdentityMatchesDesktopAndIsolatesStorage() throws {
+    let (container, shared) = try testStorage()
+    defer { try? FileManager.default.removeItem(at: container) }
+    let account = try NASAccount(address: "HTTPS://127.0.0.1:443/dav", username: "fixture")
+    let normalized = try NASAccount(address: "https://127.0.0.1/dav/", username: "fixture")
+    let other = try NASAccount(address: "https://127.0.0.1/dav/", username: "Fixture")
+    let differentCollection = try NASAccount(address: "https://127.0.0.1/other/", username: "fixture")
+
+    #expect(account == normalized)
+    #expect(account.id == "90daeab5e94bd9c952c08064fca48c84e97650373048498815d678fdcfda742b")
+    #expect(account.id != other.id)
+    #expect(account.id != differentCollection.id)
+    let storage = try shared.forAccount(account.id)
+    let otherStorage = try shared.forAccount(other.id)
+    #expect(storage.database.lastPathComponent == "backup-\(account.id).sqlite3")
+    #expect(storage.database != otherStorage.database)
+    try storage.setQueueEnabled(true)
+    #expect(try storage.queueEnabled())
+    #expect(try otherStorage.queueEnabled() == false)
+    try shared.select(account)
+    try shared.select(other)
+    #expect(try shared.selectedAccount() == other)
+    #expect(try shared.account(account.id) == account)
 }
 
 @Test func backedUpCountUsesOnlyVerifiedState() {
@@ -68,7 +110,7 @@ import Testing
     #expect(Set(queued.map(\.sourceID)).count == 3)
 }
 
-private func resource(type: Int, filename: String) -> PhotoResource {
+func resource(type: Int, filename: String) -> PhotoResource {
     PhotoResource(assetID: "asset", type: type, ordinal: 0, filename: filename,
                   contentType: "public.data", modifiedAt: nil, createdAt: nil, location: nil)
 }

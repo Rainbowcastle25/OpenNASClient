@@ -36,7 +36,8 @@ struct BackupStatus {
 final class WorkspaceModel {
     static let shared = WorkspaceModel()
 
-    private(set) var destination: NASDestination?
+    private(set) var account: NASAccount?
+    var destination: NASDestination? { account?.destination }
     private(set) var status: BackupStatus?
     private(set) var working = false
     private(set) var queueEnabled = false
@@ -70,25 +71,34 @@ final class WorkspaceModel {
         defer { finishWork() }
         message = nil
         do {
-            let storage = try SharedStorage()
-            let next = try NASDestination(address)
-            guard destination == nil || destination == next else { throw FfiError.DestinationMismatch }
+            let shared = try SharedStorage()
             let credentials = NASCredentials(username: username, password: password)
             guard !username.isEmpty, !username.contains(":"), !password.isEmpty,
                   !username.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
             else { throw AppIssue.keychain }
-            engine = nil
-            let candidate = try openEngine(storage: storage, destination: next)
+            let next = try NASAccount(address: address, username: username)
+            let storage = try shared.forAccount(next.id)
+            // Rotating the password needs to release the existing lease on this store.
+            if account?.id == next.id {
+                engine = nil
+                status = nil
+            }
+            let candidate = try openEngine(storage: storage, account: next)
             try await candidate.connectSession(username: credentials.username, password: credentials.password)
-            try KeychainStore().save(credentials)
-            try storage.save(next)
+            let nextStatus = BackupStatus(snapshot: try await candidate.status())
+            let nextQueueEnabled = try storage.queueEnabled()
+            try KeychainStore(account: next).save(credentials)
+            try shared.select(next)
             engine = candidate
-            destination = next
-            queueEnabled = try storage.queueEnabled()
-            status = BackupStatus(snapshot: try await candidate.status())
+            account = next
+            queueEnabled = nextQueueEnabled
+            status = nextStatus
+            unreadable = 0
+            needsReconciliation = true
             return true
         } catch {
             message = Self.safeMessage(error)
+            if engine == nil { needsReconciliation = true }
             return false
         }
     }
@@ -111,8 +121,9 @@ final class WorkspaceModel {
     }
 
     func pause() {
+        guard let account else { return }
         do {
-            try SharedStorage().setQueueEnabled(false)
+            try SharedStorage().forAccount(account.id).setQueueEnabled(false)
             queueEnabled = false
             scanTask?.cancel()
             try engine?.cancelRun()
@@ -139,6 +150,7 @@ final class WorkspaceModel {
     func enterBackgroundEvents() async {
         // Reconcile promptly on a background URLSession wake. The processing task
         // owns network verification and filling the next batch.
+        needsReconciliation = true
         _ = await maintain(verify: false, fill: false)
         AppDelegate.scheduleVerification()
     }
@@ -150,9 +162,15 @@ final class WorkspaceModel {
         needsReconciliation = false
         defer { finishWork() }
         do {
-            let storage = try SharedStorage()
-            guard let engine = try await loadEngine(storage) else { return true }
-            try await service(engine: engine, storage: storage, verify: verify, fill: fill)
+            let shared = try SharedStorage()
+            guard let account = try shared.selectedAccount() else {
+                try await uploads.reconcileCompletions(shared: shared)
+                return true
+            }
+            let storage = try shared.forAccount(account.id)
+            let engine = try await loadEngine(storage, account: account)
+            try await service(engine: engine, account: account, storage: storage, shared: shared,
+                              verify: verify, fill: fill)
             return !Task.isCancelled
         } catch is CancellationError {
             return false
@@ -163,13 +181,14 @@ final class WorkspaceModel {
     }
 
     private func scanAndQueue() async {
-        guard let engine, !working else { return }
+        guard let engine, let account, !working else { return }
         working = true
         unreadable = 0
         message = nil
         defer { finishWork() }
         do {
-            let storage = try SharedStorage()
+            let shared = try SharedStorage()
+            let storage = try shared.forAccount(account.id)
             try storage.setQueueEnabled(true)
             queueEnabled = true
             try await engine.resume()
@@ -184,10 +203,12 @@ final class WorkspaceModel {
                 try storage.write(resource, to: storage.file(itemID, in: storage.assets))
                 scanned += 1
                 if scanned == 1 || scanned.isMultiple(of: 20) {
-                    try await service(engine: engine, storage: storage, verify: needsReconciliation, fill: true)
+                    try await service(engine: engine, account: account, storage: storage, shared: shared,
+                                      verify: needsReconciliation, fill: true)
                 }
             }
-            try await service(engine: engine, storage: storage, verify: true, fill: true)
+            try await service(engine: engine, account: account, storage: storage, shared: shared,
+                              verify: true, fill: true)
         } catch is CancellationError {
             status = try? BackupStatus(snapshot: await engine.status())
         } catch {
@@ -197,9 +218,12 @@ final class WorkspaceModel {
         AppDelegate.scheduleVerification()
     }
 
-    private func service(engine: MobileEngine, storage: SharedStorage, verify: Bool, fill: Bool) async throws {
+    private func service(
+        engine: MobileEngine, account: NASAccount, storage: SharedStorage, shared: SharedStorage,
+        verify: Bool, fill: Bool
+    ) async throws {
         needsReconciliation = false
-        let active = try await uploads.reconcile(engine: engine, storage: storage)
+        let active = try await uploads.reconcile(engine: engine, account: account, storage: storage, shared: shared)
         if verify {
             try await withTaskCancellationHandler {
                 try Task.checkCancellation()
@@ -210,16 +234,17 @@ final class WorkspaceModel {
         }
         status = BackupStatus(snapshot: try await engine.status())
         if fill, queueEnabled, canReadPhotos, status?.pauseMessage == nil {
-            try await submitReady(engine: engine, storage: storage, capacity: max(0, 20 - active))
+            try await submitReady(engine: engine, account: account, storage: storage, capacity: max(0, 20 - active))
             status = BackupStatus(snapshot: try await engine.status())
         }
         if needsReconciliation { AppDelegate.scheduleVerification() }
     }
 
-    private func submitReady(engine: MobileEngine, storage: SharedStorage, capacity: Int) async throws {
-        guard capacity > 0, let destination,
-              let credentials = try KeychainStore().load() else { return }
-        let usePhotoKit = PhotoUploadAvailability.enable(for: destination)
+    private func submitReady(
+        engine: MobileEngine, account: NASAccount, storage: SharedStorage, capacity: Int
+    ) async throws {
+        guard capacity > 0, let credentials = try KeychainStore(account: account).load() else { return }
+        let usePhotoKit = PhotoUploadAvailability.enable(for: account.destination)
         var remaining = capacity
         for interrupted in [true, false] {
             var offset: UInt32 = 0
@@ -241,7 +266,7 @@ final class WorkspaceModel {
                     }
                     if try await uploads.submit(
                         item, resource: resource, engine: engine, storage: storage,
-                        usePhotoKit: usePhotoKit, credentials: credentials
+                        usePhotoKit: usePhotoKit, account: account, credentials: credentials
                     ) {
                         remaining -= 1
                         submitted += 1
@@ -253,20 +278,21 @@ final class WorkspaceModel {
         }
     }
 
-    private func loadEngine(_ storage: SharedStorage) async throws -> MobileEngine? {
-        if let engine { return engine }
-        destination = try storage.destination()
+    private func loadEngine(_ storage: SharedStorage, account: NASAccount) async throws -> MobileEngine {
+        if let engine, self.account?.id == account.id { return engine }
+        engine = nil
+        status = nil
+        self.account = account
         queueEnabled = try storage.queueEnabled()
-        guard let destination else { return nil }
-        guard let credentials = try KeychainStore().load() else { throw AppIssue.keychain }
-        let candidate = try openEngine(storage: storage, destination: destination)
+        guard let credentials = try KeychainStore(account: account).load() else { throw AppIssue.keychain }
+        let candidate = try openEngine(storage: storage, account: account)
         try await candidate.startSession(username: credentials.username, password: credentials.password)
         engine = candidate
         return candidate
     }
 
-    private func openEngine(storage: SharedStorage, destination: NASDestination) throws -> MobileEngine {
-        let config = destination.config
+    private func openEngine(storage: SharedStorage, account: NASAccount) throws -> MobileEngine {
+        let config = account.destination.config
         return try MobileEngine.open(dbPath: storage.database.path, config: config, deviceLabel: config.deviceLabel)
     }
 

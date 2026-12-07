@@ -7,6 +7,7 @@ import Synchronization
 
 @available(iOS 27, *)
 final class BackgroundUploadExtension: PHBackgroundResourceUploadJobExtension {
+    private static let processing = Atomic(false)
     private let terminating = Atomic(false)
 
     required init() {}
@@ -16,91 +17,83 @@ final class BackgroundUploadExtension: PHBackgroundResourceUploadJobExtension {
     }
 
     func processJobs() async -> PHBackgroundResourceUploadProcessingResult {
-        guard #available(iOS 27, *) else { return .completed }
+        guard !Self.processing.exchange(true, ordering: .acquiringAndReleasing) else { return .processing }
+        defer { Self.processing.store(false, ordering: .releasing) }
         do {
-            let storage = try SharedStorage()
-            guard let destination = try storage.destination(), PhotoUploadAvailability.contains(destination.endpoint)
-            else { return .completed }
-            let reporter = try ExternalReporter.open(dbPath: storage.database.path, config: destination.config)
-            let library = PHPhotoLibrary.shared()
-            let jobs = currentJobs()
+            let shared = try SharedStorage()
+            let store = PhotoKitJobStore()
+            let jobs = store.currentJobs()
+            var batch = PhotoJobBatch(store: store, activeCount: jobs.count)
+            var activeKeys: Set<String> = []
 
-            // A create can commit before the extension records submission. Adopt it by
-            // the job identity in the request before attempting to create anything.
-            for job in jobs.values {
+            for job in jobs {
                 try checkTermination()
-                guard let identity = TransferIdentity(job.destination) else { continue }
+                guard let identity = TransferIdentity(job.destination),
+                      let accountID = TransferPlanRequestBuilder.accountID(in: job.destination),
+                      let account = try shared.account(accountID) else { continue }
+                let storage = try shared.forAccount(account.id)
                 let file = storage.file(identity.jobID, in: storage.photos)
+                activeKeys.insert(identity.jobKey)
+                // Adopt a job that PhotoKit created before its submission was journaled.
                 if var pending = try storage.read(PhotoUploadPlan.self, from: file), !pending.submitted {
                     pending.submitted = true
                     try storage.write(pending, to: file)
                 }
-            }
+                guard job.state == .succeeded || job.state == .failed else { continue }
 
-            var outstanding = jobs.count
-            for job in jobs.values where job.state == .succeeded || job.state == .failed {
-                try checkTermination()
-                guard let identity = TransferIdentity(job.destination) else { continue }
-                // PhotoKit exposes a terminal state, headers and a sanitized error.
-                // It does not expose the HTTP status. Preserve the ETag only on success.
-                let authenticatedFailure = (job.error as? URLError)?.code == .userAuthenticationRequired
-                let status: UInt16 = job.state == .succeeded ? 200 : (authenticatedFailure ? 401 : 503)
-                try await reporter.reportExternalOutcome(
-                    jobId: identity.jobKey, generation: identity.generation, status: status,
-                    etag: job.state == .succeeded ? job.responseHeaderFields?["etag"] : nil
-                )
-
-                // Acknowledge only after Rust records the generation-fenced outcome.
-                try await library.performChanges {
-                    guard let change = PHAssetResourceUploadJobChangeRequest(for: job) else { return }
-                    change.acknowledge()
-                }
-                if currentJobs()[job.localIdentifier] == nil {
-                    try storage.delete(storage.file(identity.jobID, in: storage.photos))
-                    outstanding -= 1
+                // PhotoKit exposes terminal state, headers and a sanitized error.
+                let succeeded = job.state == .succeeded
+                let authFailed = (job.error as? URLError)?.code == .userAuthenticationRequired
+                let reporter = try ExternalReporter.open(dbPath: storage.database.path, config: account.destination.config)
+                if try await batch.acknowledge(job, after: {
+                    try await reporter.reportExternalOutcome(
+                        jobId: identity.jobKey, generation: identity.generation,
+                        status: succeeded ? 200 : (authFailed ? 401 : 503),
+                        etag: succeeded ? job.responseHeaderFields?["etag"] : nil
+                    )
+                }) {
+                    try storage.delete(file)
                 }
             }
 
+            guard let account = try shared.selectedAccount(),
+                  PhotoUploadAvailability.contains(account.destination.endpoint) else {
+                return batch.activeCount > 0 ? .processing : .completed
+            }
+            let storage = try shared.forAccount(account.id)
             for (jobID, file) in try storage.files(in: storage.photos) {
                 try checkTermination()
-                guard let pending = try storage.read(PhotoUploadPlan.self, from: file) else { continue }
-                if pending.submitted {
-                    if !jobs.values.contains(where: { TransferIdentity($0.destination)?.jobID == jobID }) {
-                        try storage.delete(file)
-                    }
+                guard let pending = try storage.read(PhotoUploadPlan.self, from: file), pending.jobID == jobID else {
                     continue
                 }
-                guard outstanding < min(20, PHAssetResourceUploadJob.jobLimit),
-                      try storage.queueEnabled(),
-                      let credentials = try KeychainStore().load()
-                else { break }
+                if pending.submitted {
+                    if !activeKeys.contains(jobID.uuidString.lowercased()) { try storage.delete(file) }
+                    continue
+                }
+                guard batch.hasCapacity, try storage.queueEnabled(),
+                      try shared.selectedAccount()?.id == account.id,
+                      let credentials = try KeychainStore(account: account).load() else { break }
 
                 let request = try TransferPlanRequestBuilder().request(
-                    for: pending.plan, jobID: jobID, credentials: credentials
+                    for: pending.plan, jobID: jobID, accountID: account.id, credentials: credentials
                 )
                 guard let url = request.url, PhotoUploadAvailability.contains(url),
                       let identity = TransferIdentity(request) else { throw AppIssue.invalidRequest }
-                let resource: PHAssetResource
                 do {
-                    resource = try pending.asset.resolve()
+                    guard try await batch.create(request, resource: pending.asset) else { break }
                 } catch AppIssue.sourceUnavailable {
+                    let reporter = try ExternalReporter.open(dbPath: storage.database.path, config: account.destination.config)
                     try await reporter.reportExternalOutcome(
                         jobId: identity.jobKey, generation: identity.generation, status: 503, etag: nil
                     )
                     try storage.delete(file)
                     continue
                 }
-                try await library.performChanges {
-                    _ = PHAssetResourceUploadJobChangeRequest.creationRequestForJob(
-                        destination: request, resource: resource
-                    )
-                }
                 var submitted = pending
                 submitted.submitted = true
                 try storage.write(submitted, to: file)
-                outstanding += 1
             }
-            return outstanding > 0 ? .processing : .completed
+            return batch.activeCount > 0 ? .processing : .completed
         } catch PHPhotosError.limitExceeded {
             return .processing
         } catch is CancellationError {
@@ -111,10 +104,18 @@ final class BackgroundUploadExtension: PHBackgroundResourceUploadJobExtension {
     }
 
     private func checkTermination() throws {
+        try Task.checkCancellation()
         if terminating.load(ordering: .acquiring) { throw CancellationError() }
     }
+}
 
-    private func currentJobs() -> [String: PHAssetResourceUploadJob] {
+@available(iOS 27, *)
+private struct PhotoKitJobStore: PhotoJobStore {
+    private let library = PHPhotoLibrary.shared()
+
+    var jobLimit: Int { PHAssetResourceUploadJob.jobLimit }
+
+    func currentJobs() -> [PHAssetResourceUploadJob] {
         var jobs: [String: PHAssetResourceUploadJob] = [:]
         for action: PHAssetResourceUploadJob.Action in [.process, .retry, .acknowledge] {
             let result = PHAssetResourceUploadJob.fetchJobs(action: action, options: nil)
@@ -123,7 +124,24 @@ final class BackgroundUploadExtension: PHBackgroundResourceUploadJobExtension {
                 jobs[job.localIdentifier] = job
             }
         }
-        return jobs
+        return Array(jobs.values)
+    }
+
+    func acknowledge(_ job: PHAssetResourceUploadJob) async throws -> Bool {
+        try await library.performChanges {
+            guard let change = PHAssetResourceUploadJobChangeRequest(for: job) else { return }
+            change.acknowledge()
+        }
+        return !currentJobs().contains { $0.localIdentifier == job.localIdentifier }
+    }
+
+    func create(_ request: URLRequest, resource: PhotoResource) async throws {
+        let assetResource = try resource.resolve()
+        try await library.performChanges {
+            _ = PHAssetResourceUploadJobChangeRequest.creationRequestForJob(
+                destination: request, resource: assetResource
+            )
+        }
     }
 }
 #endif

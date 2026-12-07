@@ -29,10 +29,19 @@ struct TransferIdentity: Codable, Equatable, Sendable {
 }
 
 struct TransferPlanRequestBuilder {
-    func request(for plan: FfiTransferPlan, jobID: UUID, credentials: NASCredentials) throws -> URLRequest {
+    static let accountHeader = "X-OpenNAS-Account-Id"
+
+    static func accountID(in request: URLRequest) -> String? {
+        guard let id = request.value(forHTTPHeaderField: accountHeader), NASAccount.isValidID(id) else { return nil }
+        return id
+    }
+
+    func request(
+        for plan: FfiTransferPlan, jobID: UUID, accountID: String, credentials: NASCredentials
+    ) throws -> URLRequest {
         guard let url = URL(string: plan.url), url.scheme == "https", url.host != nil,
               url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
-              plan.method == "PUT", plan.claimGeneration > 0,
+              plan.method == "PUT", plan.claimGeneration > 0, NASAccount.isValidID(accountID),
               plan.headers["If-None-Match"] == "*",
               let transferID = plan.headers[TransferIdentity.transferHeader], UUID(uuidString: transferID) != nil,
               !credentials.username.contains(":"),
@@ -45,6 +54,7 @@ struct TransferPlanRequestBuilder {
         for (header, value) in plan.headers { request.setValue(value, forHTTPHeaderField: header) }
         request.setValue(jobID.uuidString.lowercased(), forHTTPHeaderField: TransferIdentity.jobHeader)
         request.setValue(String(plan.claimGeneration), forHTTPHeaderField: TransferIdentity.generationHeader)
+        request.setValue(accountID, forHTTPHeaderField: Self.accountHeader)
         let basic = Data("\(credentials.username):\(credentials.password)".utf8).base64EncodedString()
         request.setValue("Basic \(basic)", forHTTPHeaderField: "Authorization")
         return request
