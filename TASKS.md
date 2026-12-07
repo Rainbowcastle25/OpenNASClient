@@ -331,8 +331,27 @@ Verify the frontend type check and build, the Tauri build, the standard Rust che
 
 ---
 
-## P3-2R: Desktop security review (status: in-progress (Sol reviewer))
+## P3-2R: Desktop security review (status: done; fixes in P3-2F)
 An independent review of `ff0163a` (the desktop File Workspace): credential flow, Tauri IPC commands, CSP and capabilities, path handling for pickers and restore, preview size limits.
+
+---
+
+## P3-2F: Desktop review fixes (status: in-progress (Sol))
+
+These come from the P3-2R review of `ff0163a`. Each item needs a regression test that fails first (Rust host tests, `crates/*` tests, or Svelte check plus a small Vitest test where it's UI logic).
+
+1. **Bind the store to the account (High).** The keyring entry and the SQLite filename are keyed by `sha256(normalized_url + "\n" + username)`. A password rotation keeps the same store, and a different username gets a different store. Test: two usernames on the same URL never share verified records. Write down in `docs/development/ios-bindings.md` that iOS must use the same keying, so that the P3-3 worker or Opus picks it up.
+2. **Every verified backup must be restorable (High).** Restore name validation becomes platform-specific. On Unix, any name `RemotePath` accepts is restorable. On Windows (and through a cfg-independent `portable_restore_name()` function that's unit tested on all platforms), reserved characters and device names map to a safe name: replace each reserved char with `_`, append `_` to device names, and apply the conflict-suffix logic if the mapped name collides. The restore summary reports any renamed items (original → restored name). Don't change backup planning. Test it in `crates/backup`, with `notes:today.txt` restoring on Linux as-is and via the portable mapping.
+3. **Preview bounds.** At most one preview in flight, and a newer request cancels the older one (a request id, plus a token checked in Rust). Read the image dimensions from the header before sending anything (the `imagesize` crate). Reject anything above 40 megapixels. Return the bytes through `tauri::ipc::Response` (binary) instead of base64. Remove the `base64` dependency if it's no longer used.
+4. **Duplicate hrefs in listings:** dedupe in `opennas-protocol` listing parsing. Keep the first entry, and count conflicting duplicates in a new `ListOutcome.duplicates` field. Protocol unit test. The desktop list keys by exact href.
+5. **Certificate trust lives in the native layer.**
+   - Save the trust policy (system roots or a pinned fingerprint) with the native credential profile at `--save-credentials` time.
+   - `connect` from the webview can't supply or replace a pin.
+   - On a TLS failure, show the sanitized transport message. For a certificate change, show a **native** `rfd` dialog with the new leaf SHA-256, subject and validity. The user must confirm there before the new pin is stored (per ADR-0003).
+   - Tests cover the command validation: a webview-supplied pin is rejected.
+6. **Windows IPC and CI:** set `app.windows[].useHttpsScheme: true` (or the Tauri 2 equivalent) so the CSP matches. Add a `desktop-windows` job (`windows-2025`, not required, path-filtered on `apps/desktop/**`) that runs `npm ci`, `npm run check` and `cargo build -p opennas-desktop --locked`.
+
+**Verification:** `npm run check`; the debug Tauri build; fmt, clippy and `cargo test --locked`; deny; `scripts/webdav-test-env.sh test`, then `down`; and `actionlint`.
 
 ---
 

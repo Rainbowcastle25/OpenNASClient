@@ -241,3 +241,7 @@ The approved text-led File Workspace is implemented in Tauri 2 and Svelte 5. The
 The Linux desktop smoke used the native credential store and file pickers with the Docker fixture. It connected over HTTPS, browsed the collection, uploaded and verified a PNG, reopened the app with the persisted verified record, and restored the PNG. The restored SHA-256 matched both the original and verified hashes in SQLite. `scripts/webdav-test-env.sh down` stopped and removed the fixture.
 
 The Linux CI job now builds the frontend and installs the native build dependencies before workspace clippy. Windows desktop, hosted CI, vendor-specific NAS integrations, and the SwiftUI app remain unverified or pending. See [desktop setup](docs/development/desktop.md).
+
+## 2026-12-06: First hosted CI (PR #1)
+- Branch `p3-file-workspace` pushed (owner authorized PRs). **Hosted CI, first run:** fmt-clippy, test, deny, integration (Docker WebDAV) and test-windows all **passed** on GitHub-hosted runners. The macOS `bindings` job was queued at the time of writing.
+- P3-2R desktop review (Sol High) confirmed 6 findings (account-keyed store, restorable names, preview bounds, duplicate hrefs, certificate rotation UX, Windows IPC scheme) and 1 plausible one (webview-controlled pin). P3-2F delegated.
