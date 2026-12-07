@@ -2,6 +2,8 @@
 
 The `opennas-mobile` crate exports `MobileEngine`, `AssetHasher` and `ExternalReporter` through UniFFI. The app and extension use the same SQLite path in their shared container. Use an absolute database path and the same WebDAV collection and device label in both processes. The generated interfaces follow [ADR-0010](../decisions/0010-uniffi-bindings.md) and the [iOS upload strategy](../decisions/0005-ios-background-upload-feasibility.md).
 
+The iOS app and extension must derive both the Keychain profile key and the SQLite filename from `sha256(normalized_url + "\n" + username)`, matching the desktop client. Use the validated, serialized HTTPS collection URL with a trailing slash and the username exactly as entered. Hash the UTF-8 bytes and use the hexadecimal digest. Password rotation keeps the existing database. Two usernames for the same collection use separate databases.
+
 ## Build and generate
 
 On macOS with Xcode and its iOS SDK, install the targets and run the build script from the workspace root.

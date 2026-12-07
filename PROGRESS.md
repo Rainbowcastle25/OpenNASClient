@@ -241,3 +241,33 @@ The approved text-led File Workspace is implemented in Tauri 2 and Svelte 5. The
 The Linux desktop smoke used the native credential store and file pickers with the Docker fixture. It connected over HTTPS, browsed the collection, uploaded and verified a PNG, reopened the app with the persisted verified record, and restored the PNG. The restored SHA-256 matched both the original and verified hashes in SQLite. `scripts/webdav-test-env.sh down` stopped and removed the fixture.
 
 The Linux CI job now builds the frontend and installs the native build dependencies before workspace clippy. Windows desktop, hosted CI, vendor-specific NAS integrations, and the SwiftUI app remain unverified or pending. See [desktop setup](docs/development/desktop.md).
+
+## 2026-12-06: First hosted CI (PR #1)
+- Branch `p3-file-workspace` pushed (owner authorized PRs). **Hosted CI, first run:** fmt-clippy, test, deny, integration (Docker WebDAV) and test-windows all **passed** on GitHub-hosted runners. The macOS `bindings` job was queued at the time of writing.
+- P3-2R desktop review (Sol High) confirmed 6 findings (account-keyed store, restorable names, preview bounds, duplicate hrefs, certificate rotation UX, Windows IPC scheme) and 1 plausible one (webview-controlled pin). P3-2F delegated.
+
+## 2026-12-06: P3-2F desktop review fixes (Sol)
+
+| Finding | Regression evidence and fix |
+| --- | --- |
+| 1. Account scope | `usernames_at_the_same_collection_never_share_verified_records` initially found one verified row under both accounts. The system credential profile and SQLite filename now use the same URL-and-username digest. `native_profile_preserves_the_account_id_across_password_and_trust_changes` checks the profile format and stable ID. The iOS bindings guide records the same keying rule. |
+| 2. Restore names | `verified_unix_name_with_a_colon_restores_unchanged` initially failed with `InvalidRestoreName`. Restore keeps valid Unix names, maps Windows-reserved names before suffixing, and returns the original and actual paths. `portable_restore_names_map_reserved_characters_and_windows_devices` and `portable_restore_applies_conflict_suffix_after_mapping_and_reports_the_name` exercise the mapping on any platform. |
+| 3. Preview limits | `newer_preview_cancels_the_previous_transfer_before_starting` initially observed an overlapping transfer and `preview_rejects_a_small_png_with_excessive_dimensions` initially accepted the oversized PNG. Rust serializes cancellable requests, parses JPEG/PNG dimensions and returns binary IPC. Companion tests cover a stale request and an image at the pixel limit. |
+| 4. Duplicate hrefs | `duplicate_hrefs_keep_first_metadata_and_leave_room_for_distinct_entries` initially returned the same href twice. The parser preserves the first entry, counts conflicting repetitions and applies the limit to unique hrefs. The desktop reports conflicts and keys rows by exact href. |
+| 5. Trust | `connect_rejects_webview_supplied_pin` initially accepted the pin. The native profile owns trust. A rejected pinned handshake reports sanitized text and supplies certificate details for a native confirmation dialog. The existing `custom_ca_and_pinned_leaf_connect_but_wrong_pin_and_system_roots_fail` integration test now checks the changed leaf details and sanitized message. |
+| 6. Windows IPC | `windows_webview_uses_the_ipc_scheme_allowed_by_csp` initially found HTTP selected with HTTPS allowed by CSP. The main window now uses the HTTPS scheme. A separate, non-required `desktop-windows` workflow builds changes under `apps/desktop/**` on `windows-2025`. |
+
+| Command | Result |
+| --- | --- |
+| `npm ci` and `npm run check` in `apps/desktop` | Passed. Svelte reported 0 errors and 0 warnings. npm reported 0 vulnerabilities. |
+| `mise x rust@1.100.0 -- npm run tauri -- build --debug --no-bundle --ci -- --locked` | Passed. Built the frontend and Linux debug desktop application. |
+| `mise x rust@1.100.0 -- cargo fmt --all --check` and `git diff --check` | Passed. |
+| `mise x rust@1.100.0 -- cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
+| `mise x rust@1.100.0 -- cargo test --locked` | 130 unit tests passed (56 backup, 30 core, 5 mobile, 11 protocol, 28 storage) plus 1 compile-fail doctest. 0 failed, 0 ignored. |
+| `mise x rust@1.100.0 -- cargo test --locked -p opennas-desktop` | 8 passed, 0 failed, 0 ignored. |
+| `mise x rust@1.100.0 -- cargo deny check` | Advisories, bans, licenses and sources passed. 29 duplicate dependency warnings and 5 unused license allowance or exception warnings. |
+| `scripts/webdav-test-env.sh test`, then `down` | 47 passed, 0 failed, 0 ignored. The Docker fixture and network were removed. |
+| `mise x actionlint@1.7.8 -- actionlint` | Passed. |
+| `harness check` | Exit 0, UNWIRED. The repo has no `tools/playtest/` configuration. |
+
+An automated Linux WebKit smoke with isolated Secret Service and the loopback Docker fixture verified that dismissing the native certificate prompt leaves the original pin set, confirming the prompt permits connection, and restarting uses the saved replacement. It also verified that an oversized PNG is rejected and that binary IPC renders a valid PNG. Windows runtime and the new hosted job remain unverified. The desktop adds `imagesize` for header-only image dimension checks, reuses `tempfile` for isolated database tests, and drops its direct `base64` dependency. Collection-only databases from earlier desktop builds stay in place. Save credentials again to open the new account-scoped store. Certificate changes during an open session require reconnecting from a fresh process.

@@ -12,7 +12,13 @@ export interface Entry {
 export interface Listing {
   entries: Entry[];
   skippedInvalid: number;
+  duplicates: number;
   truncated: boolean;
+}
+
+export interface Connection {
+  host: string;
+  pinned: boolean;
 }
 
 export interface Status {
@@ -29,9 +35,10 @@ export interface VerifiedFile {
 }
 
 export const api = {
-  connect: (endpoint: string, pin: string | null) => invoke<string>('connect', { endpoint, pin }),
+  connect: (endpoint: string) => invoke<Connection>('connect', { endpoint }),
   browse: (href: string | null) => invoke<Listing>('browse', { href }),
-  preview: (href: string) => invoke<string>('preview_file', { href }),
+  preview: (href: string | null, requestId: number) =>
+    invoke<ArrayBuffer | number[]>('preview_file', { href, requestId }),
   status: () => invoke<Status>('backup_status'),
   verified: (offset: number) => invoke<VerifiedFile[]>('verified_files', { offset }),
   chooseFiles: () => invoke<number>('choose_backup_files'),

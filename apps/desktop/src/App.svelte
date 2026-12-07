@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { api, type Entry, type Listing, type Status, type VerifiedFile } from './api';
 
   const library = [
@@ -25,8 +26,8 @@
 
   let current = $state<View>('files');
   let endpoint = $state('');
-  let pin = $state('');
   let host = $state('');
+  let pinned = $state(false);
   let search = $state('');
   let notice = $state('');
   let error = $state('');
@@ -77,8 +78,25 @@
     return typeof reason === 'string' ? reason : 'OpenNAS could not complete this request.';
   }
 
+  function resetPreview() {
+    if (preview) URL.revokeObjectURL(preview);
+    preview = '';
+    previewError = '';
+    return ++previewVersion;
+  }
+
+  function clearSelection() {
+    if (!selected) return;
+    selected = null;
+    // The cancellation only invalidates older Rust requests.
+    void api.preview(null, resetPreview()).catch(() => {});
+  }
+
+  onDestroy(clearSelection);
+
   async function loadFolder(next: Entry[]) {
     const version = ++browseVersion;
+    clearSelection();
     loading = true;
     error = '';
     try {
@@ -86,8 +104,7 @@
       if (version !== browseVersion) return;
       listing = result;
       location = next;
-      selected = null;
-      ++previewVersion;
+      clearSelection();
     } catch (reason) {
       if (version === browseVersion) error = message(reason);
     } finally {
@@ -120,6 +137,7 @@
   function navigate(view: View) {
     search = '';
     error = '';
+    if (current !== view) clearSelection();
     current = view;
     if (!host) return;
     if (view === 'backup') void loadVerified(0);
@@ -136,17 +154,22 @@
       return;
     }
     selected = entry;
-    preview = '';
-    previewError = '';
-    const version = ++previewVersion;
-    if (!previewable.test(entry.name)) return;
+    const version = resetPreview();
+    if (!previewable.test(entry.name)) {
+      void api.preview(null, version).catch(() => {});
+      return;
+    }
     if (entry.bytes !== null && entry.bytes > 4 * 1024 * 1024) {
+      void api.preview(null, version).catch(() => {});
       previewError = 'The image exceeds the 4 MiB preview limit.';
       return;
     }
     try {
-      const data = await api.preview(entry.href);
-      if (version === previewVersion) preview = data;
+      const data = await api.preview(entry.href, version);
+      if (version !== previewVersion) return;
+      const bytes = data instanceof ArrayBuffer ? data : new Uint8Array(data);
+      const type = /\.png$/i.test(entry.name) ? 'image/png' : 'image/jpeg';
+      preview = URL.createObjectURL(new Blob([bytes], { type }));
     } catch (reason) {
       if (version === previewVersion) previewError = message(reason);
     }
@@ -167,7 +190,9 @@
   }
 
   const connect = () => perform(async () => {
-    host = await api.connect(endpoint.trim(), pin.trim() || null);
+    const connection = await api.connect(endpoint.trim());
+    host = connection.host;
+    pinned = connection.pinned;
     navigate('files');
     await Promise.all([loadFolder([]), refreshStatus()]);
   });
@@ -248,7 +273,6 @@
         <h2>Connect your NAS</h2>
         <p>OpenNAS connects to your WebDAV collection over HTTPS.</p>
         <label>WebDAV collection URL<input type="url" placeholder="https://nas.example/dav/" autocomplete="off" bind:value={endpoint} required></label>
-        <details><summary>Certificate fingerprint</summary><label>Leaf certificate SHA-256<input bind:value={pin} placeholder="64 hexadecimal characters" autocomplete="off"></label></details>
         <p>Save the account in the system credential store using OpenNAS’s <code>--save-credentials</code> command.</p>
         <button class="button primary" disabled={busy}>{busy ? 'Connecting…' : 'Connect'}</button>
       </form>
@@ -269,6 +293,9 @@
           </div>
           {#if listing?.truncated || listing?.skippedInvalid}
             <p class="message">The server returned an incomplete listing. {listing.skippedInvalid || ''} {listing.skippedInvalid ? 'invalid entries omitted.' : ''}</p>
+          {/if}
+          {#if listing?.duplicates}
+            <p class="message">Conflicting server entries omitted: {listing.duplicates}</p>
           {/if}
           {#if visibleEntries.length}
             <table aria-label="Files in the current folder">
@@ -335,7 +362,7 @@
     {:else}
       <section class="panels" aria-label={title}>
         {#if current === 'control'}
-          <div class="panel"><h2>Connection</h2><p class="online">Connected to {host} via HTTPS.</p><p>TLS trust: {pin.trim() ? 'Pinned certificate' : 'System certificate store'}</p><p>Restart OpenNAS to connect to another collection.</p></div>
+          <div class="panel"><h2>Connection</h2><p class="online">Connected to {host} via HTTPS.</p><p>TLS trust: {pinned ? 'Pinned certificate' : 'System certificate store'}</p><p>Restart OpenNAS to connect to another collection.</p></div>
         {:else if current === 'storage'}
           <div class="panel"><h2>Storage and health</h2><p>This connection does not expose NAS volume capacity, drive health, temperature, or resource usage.</p></div>
         {:else if current === 'apps'}

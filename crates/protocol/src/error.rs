@@ -1,6 +1,6 @@
 use std::{error::Error, fmt, io};
 
-use opennas_core::ErrorKind;
+use opennas_core::{ContentHash, ErrorKind};
 use reqwest::StatusCode;
 use rustls::{CertificateError, Error as TlsError};
 
@@ -20,12 +20,24 @@ impl fmt::Display for SanitizedString {
     }
 }
 
+/// The presented leaf from a rejected pinned handshake. The caller may show
+/// these details in a native trust prompt. This is not a validated certificate.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("WebDAV server certificate changed")]
+pub struct CertificateChange {
+    pub fingerprint: ContentHash,
+    pub subject: String,
+    pub not_before: String,
+    pub not_after: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct TransportError {
     pub kind: ErrorKind,
     pub status: Option<u16>,
     pub message: SanitizedString,
+    pub certificate_change: Option<Box<CertificateChange>>,
 }
 
 impl TransportError {
@@ -34,6 +46,7 @@ impl TransportError {
             kind,
             status: None,
             message: SanitizedString(message),
+            certificate_change: None,
         }
     }
 
@@ -65,6 +78,7 @@ impl TransportError {
             kind,
             status: Some(status.as_u16()),
             message: SanitizedString(message),
+            certificate_change: None,
         }
     }
 
@@ -78,13 +92,15 @@ impl TransportError {
                 return error.clone();
             }
             if let Some(tls) = current.downcast_ref::<TlsError>() {
-                let message = match tls {
-                    TlsError::InvalidCertificate(
-                        CertificateError::ApplicationVerificationFailure,
-                    ) => "WebDAV server certificate changed",
-                    _ => "WebDAV TLS validation failed",
-                };
-                return Self::new(ErrorKind::Permanent, message);
+                if let TlsError::InvalidCertificate(CertificateError::Other(cause)) = tls
+                    && let Some(change) = cause.0.downcast_ref::<CertificateChange>()
+                {
+                    let mut error =
+                        Self::new(ErrorKind::Permanent, "WebDAV server certificate changed");
+                    error.certificate_change = Some(Box::new(change.clone()));
+                    return error;
+                }
+                return Self::new(ErrorKind::Permanent, "WebDAV TLS validation failed");
             }
             // std::io::Error::source delegates to the inner error's source.
             let source = if let Some(io_error) = current.downcast_ref::<io::Error>() {

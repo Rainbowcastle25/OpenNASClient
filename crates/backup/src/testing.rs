@@ -225,8 +225,8 @@ impl FakeTransport {
         let page = entries.by_ref().take(limit).collect::<Result<_, _>>()?;
         Ok(ListOutcome {
             entries: page,
-            skipped_invalid: 0,
             truncated: entries.next().is_some(),
+            ..ListOutcome::default()
         })
     }
 
@@ -426,6 +426,7 @@ fn content_etag(bytes: &[u8]) -> String {
 
 fn error(kind: ErrorKind, status: Option<u16>) -> TransportError {
     TransportError {
+        certificate_change: None,
         kind,
         status,
         ..TransportError::source_read()

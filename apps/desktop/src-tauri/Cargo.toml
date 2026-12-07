@@ -13,8 +13,8 @@ workspace = true
 tauri-build = { version = "2.7", features = [] }
 
 [dependencies]
-base64 = "0.22"
 futures-util.workspace = true
+imagesize = { version = "0.14", default-features = false, features = ["jpeg", "png"] }
 opennas-backup = { path = "../../../crates/backup" }
 opennas-core = { path = "../../../crates/core" }
 opennas-protocol = { path = "../../../crates/protocol" }
@@ -33,6 +33,9 @@ keyring = { version = "3.6", default-features = false, features = ["sync-secret-
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

@@ -3,20 +3,20 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::TryStreamExt;
+use imagesize::ImageType;
 use opennas_backup::{
     BackupError, CancellationToken, Engine, EngineConfig, RestoreRequest, RestoreSelection,
 };
 use opennas_core::{
-    ContentHash, Credentials, PathSegment, RandomJitter, RemotePath, Secret, ServerConfig,
-    SystemClock, TrustConfig, state::BackupState,
+    ContentHash, RandomJitter, RemotePath, ServerConfig, SystemClock, state::BackupState,
 };
 use opennas_protocol::{ListOutcome, RemoteEntry, Transport, WebDavTransport};
 use opennas_storage::{Page, Store};
 use serde::Serialize;
-use url::Url;
 use uuid::Uuid;
+
+use crate::profile::{KEYRING_ERROR, Profile, TrustPolicy, server_config};
 
 const LIST_LIMIT: usize = 10_000;
 const BACKUP_PAGE_SIZE: u32 = 100;
@@ -24,9 +24,6 @@ type AppResult<T> = Result<T, String>;
 type DesktopEngine = Engine<WebDavTransport, SystemClock, RandomJitter>;
 
 const LOCAL_STORE_ERROR: &str = "The local backup database is unavailable.";
-const KEYRING_ERROR: &str = "NAS credentials are unavailable in the system credential store.";
-const BAD_ENDPOINT: &str =
-    "Enter an HTTPS WebDAV collection URL without credentials, query, or fragment.";
 
 fn engine_error(error: BackupError) -> String {
     match error {
@@ -34,66 +31,60 @@ fn engine_error(error: BackupError) -> String {
         BackupError::DestinationMismatch => {
             "This backup database belongs to a different destination.".into()
         }
+        BackupError::Transport(error) => error.message.to_string(),
         _ => format!("The backup operation ended with {:?}.", error.kind()),
     }
 }
 
-fn config(endpoint: &str, pin: Option<&str>) -> AppResult<ServerConfig> {
-    let mut config = ServerConfig {
-        base_url: Url::parse(endpoint).map_err(|_| BAD_ENDPOINT)?,
-        trust: match pin.filter(|value| !value.is_empty()) {
-            Some(hex) => TrustConfig::PinnedLeafSha256(hex.parse().map_err(
-                |_| "The certificate fingerprint must contain 64 hexadecimal characters.",
-            )?),
-            None => TrustConfig::SystemRoots,
-        },
-        device_label: "OpenNAS".into(),
+fn open_stores(app_dir: &Path, id: ContentHash) -> Result<(Store, Store), &'static str> {
+    std::fs::create_dir_all(app_dir).map_err(|_| LOCAL_STORE_ERROR)?;
+    let file = app_dir.join(format!("{id}.sqlite3"));
+    let store = Store::open(&file).map_err(|_| LOCAL_STORE_ERROR)?;
+    let records = Store::open(file).map_err(|_| LOCAL_STORE_ERROR)?;
+    Ok((store, records))
+}
+
+async fn connect_transport(
+    mut config: ServerConfig,
+    profile: Profile,
+) -> AppResult<(WebDavTransport, bool)> {
+    config.trust = profile.trust.into();
+    let transport = WebDavTransport::new(config.clone(), profile.credentials.clone())
+        .map_err(|error| error.message.to_string())?;
+    // Check credentials and TLS before opening a session that can recover or write.
+    let Err(error) = transport.list_base(1).await else {
+        return Ok((transport, matches!(profile.trust, TrustPolicy::Pinned(_))));
     };
-    config.validate().map_err(|_| BAD_ENDPOINT)?;
-    Ok(config)
-}
-
-fn endpoint_id(config: &mut ServerConfig) -> AppResult<ContentHash> {
-    let name = PathSegment::parse("OpenNAS").map_err(|_| BAD_ENDPOINT)?;
-    config
-        .destination_fingerprint(&name)
-        .map_err(|_| BAD_ENDPOINT.into())
-}
-
-fn credential_entry(id: ContentHash) -> AppResult<keyring::Entry> {
-    keyring::Entry::new("OpenNAS", &id.to_string()).map_err(|_| KEYRING_ERROR.into())
-}
-
-pub fn save_credentials(endpoint: &str) -> AppResult<()> {
-    let id = endpoint_id(&mut config(endpoint, None)?)?;
-    let username = Secret::new(
-        rpassword::prompt_password("NAS username: ")
-            .map_err(|_| "Enter the username in a terminal.")?,
-    );
-    let password = Secret::new(
-        rpassword::prompt_password("NAS password: ")
-            .map_err(|_| "Enter the password in a terminal.")?,
-    );
-    if username.expose().is_empty() || password.expose().is_empty() {
-        return Err("Enter both a username and a password.".into());
+    let Some(change) = error.certificate_change else {
+        return Err(error.message.to_string());
+    };
+    let confirm = rfd::AsyncMessageDialog::new()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title("NAS certificate changed")
+        .set_description(format!(
+            "Collection: {}\nSHA-256: {}\nSubject: {}\nValid from: {}\nValid until: {}\n\nVerify the fingerprint independently. Trust this certificate?",
+            config.base_url, change.fingerprint, change.subject, change.not_before, change.not_after,
+        ))
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show()
+        .await;
+    if confirm != rfd::MessageDialogResult::Yes {
+        return Err(error.message.to_string());
     }
-    let value = Secret::new(format!("{}\n{}", username.expose(), password.expose()));
-    credential_entry(id)?
-        .set_password(value.expose())
-        .map_err(|_| KEYRING_ERROR.into())
-}
-
-fn credentials(id: ContentHash) -> AppResult<Credentials> {
-    let saved = Secret::new(
-        credential_entry(id)?
-            .get_password()
-            .map_err(|_| KEYRING_ERROR)?,
-    );
-    let (username, password) = saved.expose().split_once('\n').ok_or(KEYRING_ERROR)?;
-    Ok(Credentials {
-        username: username.to_owned(),
-        password: Secret::new(password.to_owned()),
-    })
+    let fingerprint = change.fingerprint;
+    config.trust = TrustPolicy::Pinned(fingerprint).into();
+    let replacement = WebDavTransport::new(config, profile.credentials.clone())
+        .map_err(|error| error.message.to_string())?;
+    // Prove the connection can use the exact confirmed certificate before
+    // persisting it. A second change fails this request against that pin.
+    replacement
+        .list_base(1)
+        .await
+        .map_err(|error| error.message.to_string())?;
+    tokio::task::spawn_blocking(move || profile.update_pin(fingerprint))
+        .await
+        .map_err(|_| KEYRING_ERROR)??;
+    Ok((replacement, true))
 }
 
 pub struct Session {
@@ -101,7 +92,13 @@ pub struct Session {
     engine: DesktopEngine,
     records: Arc<Mutex<Store>>,
     active_run: Mutex<Option<CancellationToken>>,
-    pub host: String,
+    pub connection: Connection,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Connection {
+    host: String,
+    pinned: bool,
 }
 
 #[derive(Serialize)]
@@ -120,6 +117,7 @@ pub struct Entry {
 pub struct Listing {
     entries: Vec<Entry>,
     skipped_invalid: usize,
+    duplicates: usize,
     truncated: bool,
 }
 
@@ -152,6 +150,7 @@ impl From<ListOutcome> for Listing {
         Self {
             entries,
             skipped_invalid: outcome.skipped_invalid,
+            duplicates: outcome.duplicates,
             truncated: outcome.truncated,
         }
     }
@@ -185,33 +184,24 @@ pub struct VerifiedFile {
 }
 
 impl Session {
-    pub async fn open(app_dir: PathBuf, endpoint: String, pin: Option<String>) -> AppResult<Self> {
-        let mut config = config(&endpoint, pin.as_deref())?;
-        let id = endpoint_id(&mut config)?;
-        let host = config.base_url.host_str().ok_or(BAD_ENDPOINT)?.to_owned();
+    pub async fn open(app_dir: PathBuf, endpoint: String) -> AppResult<Self> {
+        let config = server_config(&endpoint)?;
+        let host = config
+            .base_url
+            .host_str()
+            .ok_or("The WebDAV collection URL has no host.")?
+            .to_owned();
         let device_label = config.device_label.clone();
-        let credentials = tokio::task::spawn_blocking(move || credentials(id))
+        let base = config.base_url.clone();
+        let profile = tokio::task::spawn_blocking(move || Profile::load(&base))
             .await
             .map_err(|_| KEYRING_ERROR)??;
-        let transport = WebDavTransport::new(config, credentials).map_err(|error| {
-            format!("The connection could not be configured ({:?}).", error.kind)
-        })?;
-        // Check credentials and TLS before opening a session that can recover or write.
-        transport.list_base(1).await.map_err(|error| {
-            format!(
-                "Cannot connect to this WebDAV collection ({:?}).",
-                error.kind
-            )
-        })?;
-        let (store, records) = tokio::task::spawn_blocking(move || {
-            std::fs::create_dir_all(&app_dir).map_err(|_| LOCAL_STORE_ERROR)?;
-            let file = app_dir.join(format!("{id}.sqlite3"));
-            let store = Store::open(&file).map_err(|_| LOCAL_STORE_ERROR)?;
-            let records = Store::open(file).map_err(|_| LOCAL_STORE_ERROR)?;
-            Ok::<_, &str>((store, records))
-        })
-        .await
-        .map_err(|_| LOCAL_STORE_ERROR)??;
+        let database_id = profile.id;
+        let (transport, pinned) = connect_transport(config, profile).await?;
+        let (store, records) =
+            tokio::task::spawn_blocking(move || open_stores(&app_dir, database_id))
+                .await
+                .map_err(|_| LOCAL_STORE_ERROR)??;
         let engine_config = EngineConfig {
             device_id: store.device_id(),
             device_label,
@@ -230,7 +220,7 @@ impl Session {
             engine,
             records: Arc::new(Mutex::new(records)),
             active_run: Mutex::default(),
-            host,
+            connection: Connection { host, pinned },
         })
     }
 
@@ -247,57 +237,47 @@ impl Session {
         };
         outcome
             .map(Listing::from)
-            .map_err(|error| format!("Cannot list this folder ({:?}).", error.kind))
+            .map_err(|error| error.message.to_string())
     }
 
-    pub async fn preview(&self, href: String) -> AppResult<String> {
+    pub async fn preview(&self, href: String) -> AppResult<Vec<u8>> {
         const MAX_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
         let entry = RemoteEntry::from_href(self.transport.base_url(), href)
             .map_err(|_| "That preview path is invalid.")?;
-        let path = entry.path.to_string();
-        let content_type = if is_internal(&entry.path) {
-            None
-        } else {
-            match path
-                .rsplit('.')
-                .next()
-                .map(str::to_ascii_lowercase)
-                .as_deref()
+        let format = match entry.path.file_name().as_str().rsplit_once('.') {
+            Some((_, ext)) if ext.eq_ignore_ascii_case("png") => Some(ImageType::Png),
+            Some((_, ext))
+                if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") =>
             {
-                Some("jpeg" | "jpg") => Some("image/jpeg"),
-                Some("png") => Some("image/png"),
-                _ => None,
+                Some(ImageType::Jpeg)
             }
+            _ => None,
         }
+        .filter(|_| !is_internal(&entry.path))
         .ok_or("Preview is available for small JPEG and PNG files.")?;
-        let (_, mut body) = self
+        let (metadata, mut body) = self
             .transport
             .get_entry_stream(&entry)
             .await
-            .map_err(|error| format!("Cannot open the preview ({:?}).", error.kind))?;
+            .map_err(|error| error.message.to_string())?;
+        if metadata
+            .len
+            .is_some_and(|len| len > MAX_PREVIEW_BYTES as u64)
+        {
+            return Err("The preview exceeds the 4 MiB limit.".into());
+        }
         let mut preview = Vec::new();
         while let Some(chunk) = body
             .try_next()
             .await
-            .map_err(|error| format!("Cannot read the preview ({:?}).", error.kind))?
+            .map_err(|error| error.message.to_string())?
         {
             if chunk.len() > MAX_PREVIEW_BYTES - preview.len() {
                 return Err("The preview exceeds the 4 MiB limit.".into());
             }
             preview.extend_from_slice(&chunk);
         }
-        let expected_prefix: &[u8] = if content_type == "image/png" {
-            b"\x89PNG\r\n\x1a\n"
-        } else {
-            b"\xff\xd8\xff"
-        };
-        if !preview.starts_with(expected_prefix) {
-            return Err("The file does not match its image format.".into());
-        }
-        Ok(format!(
-            "data:{content_type};base64,{}",
-            STANDARD.encode(preview)
-        ))
+        crate::preview::preview_image(preview, format)
     }
 
     pub async fn status(&self) -> AppResult<Status> {
@@ -403,11 +383,66 @@ impl Session {
             )
             .await
             .map_err(engine_error)?;
-        Ok(if summary.restored == 1 {
+        let mut message = if summary.restored == 1 {
             "Restored a verified copy."
         } else {
             "The destination already contains a matching copy."
         }
-        .into())
+        .to_owned();
+        for rename in summary.renamed {
+            message.push_str(&format!(" {} → {}", rename.original, rename.restored));
+        }
+        Ok(message)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use opennas_storage::{ClaimExecutor, NewItem, TransitionPatch};
+    use time::OffsetDateTime;
+
+    use super::*;
+    use crate::profile::account_id;
+
+    #[test]
+    fn usernames_at_the_same_collection_never_share_verified_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = server_config("https://127.0.0.1:8443/dav").unwrap();
+        let first_id = account_id(&config.base_url, "account-one");
+        let (mut first, first_reader) = open_stores(dir.path(), first_id).unwrap();
+        first.acquire_engine_lease(Uuid::new_v4()).unwrap();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let item = NewItem {
+            id: Uuid::new_v4(),
+            source_kind: "file".into(),
+            source_id: "sample.txt".into(),
+            source_size: 0,
+            source_mtime: now,
+            created_at: now,
+        };
+        let hash = ContentHash::from_bytes([1; 32]);
+        let mut plan = TransitionPatch::new(now);
+        plan.local_sha256 = Some(hash);
+        plan.remote_path = Some(RemotePath::parse("OpenNAS/sample.txt").unwrap());
+        first.insert_planned(&item, &plan, None).unwrap();
+        let claim = first.claim_next(ClaimExecutor::Engine, now, 1).unwrap();
+        let verifying = first.accept_duplicate(&claim[0], now, None).unwrap();
+        let mut verified = TransitionPatch::new(now);
+        verified.verified_sha256 = Some(hash);
+        first
+            .transition_guarded(&verifying, BackupState::Verified, verified)
+            .unwrap();
+        assert_eq!(
+            first_reader.counts_by_state().unwrap()[&BackupState::Verified],
+            1
+        );
+
+        let second_id = account_id(&config.base_url, "account-two");
+        let (_, second_reader) = open_stores(dir.path(), second_id).unwrap();
+        assert_eq!(
+            second_reader.counts_by_state().unwrap()[&BackupState::Verified],
+            0
+        );
     }
 }

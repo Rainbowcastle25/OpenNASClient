@@ -16,7 +16,7 @@ use opennas_core::RemotePath;
 use url::Url;
 use uuid::Uuid;
 
-pub use error::{SanitizedString, TransportError};
+pub use error::{CertificateChange, SanitizedString, TransportError};
 pub use metadata::{RemoteEntry, parse_etag};
 pub use webdav::WebDavTransport;
 
@@ -27,6 +27,8 @@ pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, TransportError>> +
 pub struct ListOutcome {
     pub entries: Vec<RemoteEntry>,
     pub skipped_invalid: usize,
+    /// Repeated exact hrefs whose metadata differs from the first entry.
+    pub duplicates: usize,
     pub truncated: bool,
 }
 
