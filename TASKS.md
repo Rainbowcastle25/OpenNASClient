@@ -355,6 +355,24 @@ These come from the P3-2R review of `ff0163a`. Each item needs a regression test
 
 ---
 
+## P3-3F: iOS review fixes (status: in-progress (Sol), branch `p3-3-ios`)
+
+These come from the Sol High review of `cbc023f`. Design: **ADR-0005 Amendment 1**. Rust-side changes need Rust tests. Swift-side changes need Swift Testing tests where they're logic, using fakes for the OS.
+1. **Redirect detection:** report a `response.url` mismatch with the plan as a failure, and surface an alert. Document the residual risk. A test uses a fake completion with a redirected URL.
+2. **Durable journaling:** journal the submission identity before `resume()` or job creation. Retry outcome writes, with no `try?`. Never sweep an export without a recorded outcome. Tests cover a fake storage that fails the first write, and the sweep keeping an unresolved export.
+3. **Planned vs submitted claims (Rust + Swift):** add `mark_submitted` and `release_unsubmitted` in `opennas-backup`/storage, plus FFI, per the amendment. Swift releases unsubmitted plans when PhotoKit becomes unavailable or Photos access becomes Limited. Only submitted claims count toward capacity. Rust tests cover mark after expiry/pause/supersede (refused) and release.
+4. **Extension submission fencing:** the extension calls `mark_submitted` (via `ExternalReporter`, which gets this one extra method) before creating each job, and skips refused ones. Test it with a fake job store.
+5. **Indeterminate outcomes (Rust + Swift):** add `report_external_indeterminate`. Rust classifies it via readback (412 / present → verify; 507 → pause; else transient). Swift stops synthesizing 503. Rust tests cover each branch.
+6. **Locator persistence:** `enqueue_asset` takes an opaque `source_locator` (the PHAsset local id plus the resource type), stored in Rust with the item. Swift reads it back from Rust. A crash between the two writes is no longer possible. Rust test plus migration test.
+7. **Off-main SQLite:** open `ExternalReporter` off the main actor (`Task.detached` or a dedicated actor), and reuse one reporter per account per drain.
+8. **Cursor pagination in Rust:** `external_eligible(after: Option<item_id>, limit)` with a stable order. Swift uses the cursor instead of an offset. Rust test: duplicates verified mid-page don't cause items to be skipped.
+9. **Plausible items (device-only):** keep a durable task-to-claim mapping, and defer missing-job expiry until `handleEventsForBackgroundURLSession` has drained. Add a bounded re-wake fallback when PhotoKit returned `.completed` on an empty queue. Implement the conservative version and list it in APPLE_SETUP's Gate D checklist.
+10. **Fix the coverage labels in APPLE_SETUP.md.**
+
+**Verification:** Rust fmt, clippy, `cargo test --locked`, deny, and `scripts/webdav-test-env.sh test` then `down` (engine changes). Opus pushes and runs macOS CI.
+
+---
+
 ## P3-3: iOS/iPadOS SwiftUI app (status: in-progress (Sol), branch `p3-3-ios`)
 
 **Design:** adapt the approved **File Workspace** (the desktop `apps/desktop/src/App.svelte` and `workspace.css` are the reference for structure, naming and states). iPad uses `NavigationSplitView` (destinations sidebar | folder list | inspector). iPhone uses a `NavigationStack` with the same hierarchy. It adds a **Photos backup** screen: library permission state, counts by engine state, and run/pause. Dark mode, Dynamic Type, VoiceOver labels. Only `Verified` is ever shown as backed up.
