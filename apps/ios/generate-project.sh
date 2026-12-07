@@ -9,11 +9,12 @@ fi
 bindings="$(cd -- "$1" && pwd -P)"
 project="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 generated="$project/Generated"
-mkdir -p "$generated/FFI"
+mkdir -p "$generated"
 
 cp -R "$bindings/OpenNASMobile.xcframework" "$generated/"
 cp "$bindings/swift/opennas_mobile.swift" "$generated/"
-cp "$bindings/headers/opennas_mobileFFI.h" "$bindings/headers/module.modulemap" "$generated/FFI/"
+# The XCFramework carries the FFI header and module map; Xcode exposes them
+# through the build products include path, so no second copy is needed.
 
 sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
 export OPENNAS_PHOTOKIT_CONDITION=''
