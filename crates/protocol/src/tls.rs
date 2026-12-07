@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use opennas_core::{ContentHash, ErrorKind, StreamingHasher, TrustConfig};
 use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme,
+    CertificateError, ClientConfig, DigitallySignedStruct, Error, OtherError, RootCertStore,
+    SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
     pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
@@ -11,7 +12,7 @@ use rustls_platform_verifier::BuilderVerifierExt;
 use subtle::ConstantTimeEq;
 use x509_cert::{Certificate, der::Decode};
 
-use crate::TransportError;
+use crate::{CertificateChange, TransportError};
 
 pub(crate) fn client_config(trust: TrustConfig) -> Result<ClientConfig, TransportError> {
     // Match reqwest's selected rustls provider and use it for all signature checks.
@@ -69,13 +70,26 @@ impl ServerCertVerifier for PinnedLeaf {
         let mut hash = StreamingHasher::new();
         hash.update(end_entity.as_ref());
         let (actual, _) = hash.finalize();
-        if !bool::from(actual.as_bytes().ct_eq(self.pin.as_bytes())) {
-            return Err(CertificateError::ApplicationVerificationFailure.into());
-        }
-
         let cert = Certificate::from_der(end_entity.as_ref())
             .map_err(|_| CertificateError::BadEncoding)?;
-        let validity = cert.tbs_certificate().validity();
+        let tbs = cert.tbs_certificate();
+        let validity = tbs.validity();
+        if !bool::from(actual.as_bytes().ct_eq(self.pin.as_bytes())) {
+            let change = CertificateChange {
+                fingerprint: actual,
+                // A peer-controlled subject must not introduce dialog line breaks
+                // or invisible direction changes. Escape it and bound its display.
+                subject: tbs
+                    .subject()
+                    .to_string()
+                    .escape_default()
+                    .take(1024)
+                    .collect(),
+                not_before: validity.not_before.to_string(),
+                not_after: validity.not_after.to_string(),
+            };
+            return Err(CertificateError::Other(OtherError(Arc::new(change))).into());
+        }
         check_validity(
             now.as_secs(),
             validity.not_before.to_unix_duration().as_secs(),

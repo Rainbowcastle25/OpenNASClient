@@ -1,4 +1,4 @@
-use std::{fmt, time::Duration};
+use std::{collections::HashMap, fmt, time::Duration};
 
 use futures_util::TryStreamExt;
 use opennas_core::{Credentials, ErrorKind, RemotePath, ServerConfig};
@@ -427,6 +427,7 @@ fn parse_listing(
     body: &[u8],
 ) -> Result<ListOutcome, TransportError> {
     let mut outcome = ListOutcome::default();
+    let mut first_by_href = HashMap::new();
     multistatus::parse(body, |response| {
         let Some(raw_href) = response.href else {
             outcome.skipped_invalid += 1;
@@ -452,16 +453,23 @@ fn parse_listing(
         } else if let Some(path) = path
             && response.status.is_none_or(|status| status.is_success())
         {
-            if outcome.entries.len() < limit {
-                outcome
-                    .entries
-                    .push(response.metadata.into_entry(path, raw_href));
-            } else {
-                outcome.truncated = true;
+            let entry = response.metadata.into_entry(path, raw_href);
+            match first_by_href.entry(entry.raw_href().to_owned()) {
+                std::collections::hash_map::Entry::Occupied(first) => {
+                    outcome.duplicates += usize::from(outcome.entries[*first.get()] != entry);
+                }
+                std::collections::hash_map::Entry::Vacant(first) => {
+                    first.insert(outcome.entries.len());
+                    outcome.entries.push(entry);
+                }
             }
         }
         Ok(())
     })?;
+    // The XML parser bounds the total response count. Apply the caller's limit
+    // after deduplication so repeated hrefs cannot displace distinct entries.
+    outcome.truncated = outcome.entries.len() > limit;
+    outcome.entries.truncate(limit);
     Ok(outcome)
 }
 
@@ -479,6 +487,28 @@ mod tests {
         let base = Url::parse("https://nas.test/dav/").unwrap();
         assert!(parse_listing(&base, &base, 1, body).unwrap().truncated);
         assert!(!parse_listing(&base, &base, 2, body).unwrap().truncated);
+    }
+
+    #[test]
+    fn duplicate_hrefs_keep_first_metadata_and_leave_room_for_distinct_entries() {
+        let body = br#"<multistatus xmlns="DAV:">
+          <response><href>/dav/first</href><propstat><prop><getcontentlength>12</getcontentlength></prop><status>HTTP/1.1 200 OK</status></propstat></response>
+          <response><href>/dav/first</href><propstat><prop><getcontentlength>12</getcontentlength></prop><status>HTTP/1.1 200 OK</status></propstat></response>
+          <response><href>/dav/first</href><propstat><prop><getcontentlength>34</getcontentlength></prop><status>HTTP/1.1 200 OK</status></propstat></response>
+          <response><href>/dav/second</href></response>
+          <response><href>/dav/second</href><propstat><prop><resourcetype><collection/></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat></response>
+        </multistatus>"#;
+        let base = Url::parse("https://nas.test/dav/").unwrap();
+        let listed = parse_listing(&base, &base, 2, body).unwrap();
+        assert_eq!(listed.entries.len(), 2);
+        assert_eq!(listed.entries[0].len, Some(12));
+        assert_eq!(listed.entries[1].raw_href(), "/dav/second");
+        assert!(!listed.entries[1].is_dir);
+        assert_eq!(listed.duplicates, 2);
+        assert!(!listed.truncated);
+        let limited = parse_listing(&base, &base, 1, body).unwrap();
+        assert_eq!(limited.duplicates, 2);
+        assert!(limited.truncated);
     }
 
     #[test]

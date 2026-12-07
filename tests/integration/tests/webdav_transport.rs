@@ -197,6 +197,12 @@ async fn custom_ca_and_pinned_leaf_connect_but_wrong_pin_and_system_roots_fail()
     assert_eq!(error.kind, ErrorKind::Permanent);
     assert_eq!(error.status, None);
     assert_eq!(error.message.as_str(), "WebDAV server certificate changed");
+    let change = error.certificate_change.as_deref().unwrap();
+    assert_eq!(change.fingerprint, pin);
+    assert_eq!(change.subject, "CN=localhost");
+    assert!(change.not_before.ends_with('Z'));
+    assert!(change.not_after > change.not_before);
+    assert!(!error.to_string().contains(&pin.to_string()));
 
     let error = fixture
         .transport(TrustConfig::SystemRoots)
@@ -206,6 +212,7 @@ async fn custom_ca_and_pinned_leaf_connect_but_wrong_pin_and_system_roots_fail()
     assert_eq!(error.kind, ErrorKind::Permanent);
     assert_eq!(error.status, None);
     assert_eq!(error.message.as_str(), "WebDAV TLS validation failed");
+    assert!(error.certificate_change.is_none());
 }
 
 #[tokio::test]
