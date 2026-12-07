@@ -44,6 +44,15 @@ pub struct RestoreSummary {
     pub restored: usize,
     pub already_present: usize,
     pub item_outcomes: Vec<(ItemId, RestoreOutcome)>,
+    pub renamed: Vec<RestoreRename>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RestoreRename {
+    /// Original remote path, relative to the configured collection.
+    pub original: String,
+    /// Actual local path, relative to the destination, with slash separators.
+    pub restored: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,9 +104,8 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                         entry = self.transport.stat(remote) => entry?.ok_or(BackupError::ItemUnavailable)?,
                     };
                     let restored = self
-                        .restore_entry(&root, &entry, path, hash, &cancel)
+                        .restore_entry(&root, &entry, path, hash, &cancel, &mut summary)
                         .await?;
-                    summary.record(restored);
                     let outcome = match (restored, item.state) {
                         (true, Verified) => RestoreOutcome::Restored,
                         (true, _) => RestoreOutcome::RestoredFromQuarantine,
@@ -113,7 +121,6 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                 if !directory.is_dir {
                     return Err(BackupError::InvalidRecord);
                 }
-                directory.path.to_local_relative()?;
                 let mut pending = vec![directory];
                 while let Some(directory) = pending.pop() {
                     let listing = tokio::select! {
@@ -128,7 +135,6 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                         if entry.path.parent().as_ref() != Some(&directory.path) {
                             return Err(BackupError::InvalidRecord);
                         }
-                        entry.path.to_local_relative()?;
                         if entry.is_dir {
                             pending.push(entry);
                         } else {
@@ -141,10 +147,15 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                                         .ok_or(BackupError::Integrity)?
                                 }
                             };
-                            let restored = self
-                                .restore_entry(&root, &entry, &entry.path, hash, &cancel)
-                                .await?;
-                            summary.record(restored);
+                            self.restore_entry(
+                                &root,
+                                &entry,
+                                &entry.path,
+                                hash,
+                                &cancel,
+                                &mut summary,
+                            )
+                            .await?;
                         }
                     }
                 }
@@ -160,11 +171,13 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         path: &RemotePath,
         expected: ContentHash,
         cancel: &CancellationToken,
+        summary: &mut RestoreSummary,
     ) -> Result<bool, BackupError> {
         if entry.is_dir {
             return Err(BackupError::InvalidRecord);
         }
-        let relative = path.to_local_relative()?;
+        let local = restore_path(path);
+        let relative = local.clone();
         let root = Arc::clone(root);
         let (temp, file) = blocking(move || {
             let (destination, _) = parent_and_name(root.try_clone()?, &relative, true)?;
@@ -192,18 +205,52 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         }
         file.sync_all().await?;
         drop(file);
-        let path = path.clone();
+        let name = local
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(BackupError::InvalidRecord)?;
+        let target = RemotePath::parse(name)?;
         let cancel = cancel.clone();
-        blocking(move || temp.persist_noclobber(&path, expected, &cancel)).await
+        let (restored, final_name) =
+            blocking(move || temp.persist_noclobber(&target, expected, &cancel)).await?;
+        summary.record(restored, path, &local.with_file_name(final_name));
+        Ok(restored)
+    }
+}
+
+fn restore_path(path: &RemotePath) -> PathBuf {
+    #[cfg(windows)]
+    {
+        path.segments()
+            .iter()
+            .map(opennas_core::PathSegment::portable_restore_name)
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        path.segments()
+            .iter()
+            .map(opennas_core::PathSegment::as_str)
+            .collect()
     }
 }
 
 impl RestoreSummary {
-    fn record(&mut self, restored: bool) {
+    fn record(&mut self, restored: bool, original: &RemotePath, local: &Path) {
         if restored {
             self.restored += 1;
         } else {
             self.already_present += 1;
+        }
+        let original = original.to_string();
+        let local = local
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        if local != original {
+            self.renamed.push(RestoreRename {
+                original,
+                restored: local,
+            });
         }
     }
 }
@@ -272,7 +319,7 @@ impl RestoreTemp {
         path: &RemotePath,
         expected: ContentHash,
         cancel: &CancellationToken,
-    ) -> Result<bool, BackupError> {
+    ) -> Result<(bool, String), BackupError> {
         self.persist_with(path, expected, cancel, |source, destination, name| {
             source.hard_link(STAGED_FILE, destination, name)
         })
@@ -284,7 +331,7 @@ impl RestoreTemp {
         expected: ContentHash,
         cancel: &CancellationToken,
         publish: impl Fn(&Dir, &Dir, &Path) -> io::Result<()>,
-    ) -> Result<bool, BackupError> {
+    ) -> Result<(bool, String), BackupError> {
         for index in 0..=MAX_CONFLICTS {
             if cancel.is_cancelled() {
                 return Err(BackupError::Cancelled);
@@ -292,16 +339,15 @@ impl RestoreTemp {
             let Some(candidate) = conflict_path(path, index) else {
                 break;
             };
-            let local = candidate.to_local_relative()?;
-            let name = local.file_name().ok_or(BackupError::InvalidRecord)?;
+            let name = candidate.file_name().as_str();
             // Link the verified file in the open directory. The operation fails
             // atomically if the destination exists, including if it is a symlink.
             self.check_identity()?;
             match publish(self.staging()?, &self.destination, Path::new(name)) {
-                Ok(()) => return Ok(true),
+                Ok(()) => return Ok((true, name.to_owned())),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                     match self.existing_hash(Path::new(name)) {
-                        Ok(hash) if hash == expected => return Ok(false),
+                        Ok(hash) if hash == expected => return Ok((false, name.to_owned())),
                         Ok(_) => {}
                         Err(error) if error.kind() == ErrorKind::NotFound => continue,
                         Err(error) => return Err(error.into()),
@@ -394,9 +440,67 @@ mod tests {
                 staging.hard_link(STAGED_FILE, destination, name)
             },
         );
-        assert!(restored.unwrap());
+        assert_eq!(restored.unwrap(), (true, "photo.jpg".into()));
         assert_eq!(std::fs::read(mount.join("photo.jpg")).unwrap(), b"verified");
         assert_eq!(mount.read_dir().unwrap().count(), 1);
         assert_eq!(root.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn portable_restore_names_map_reserved_characters_and_windows_devices() {
+        use opennas_core::PathSegment;
+
+        for (remote, expected) in [
+            ("notes:today.txt", "notes_today.txt"),
+            ("a<:>?*\"|b.txt", "a_______b.txt"),
+            ("AUX.txt", "AUX_.txt"),
+            ("con .txt", "con _.txt"),
+            ("LPT¹.tar.gz", "LPT¹_.tar.gz"),
+            ("PRN", "PRN_"),
+            ("COM0.txt", "COM0.txt"),
+        ] {
+            assert_eq!(
+                PathSegment::parse(remote).unwrap().portable_restore_name(),
+                expected
+            );
+        }
+        let long_name = PathSegment::parse(&format!("nul.{}é", "a".repeat(249))).unwrap();
+        let mapped = long_name.portable_restore_name();
+        assert!(mapped.len() <= 255);
+        assert!(mapped.starts_with("nul_."));
+        RemotePath::parse(&mapped)
+            .unwrap()
+            .to_local_relative()
+            .unwrap();
+    }
+
+    #[test]
+    fn portable_restore_applies_conflict_suffix_after_mapping_and_reports_the_name() {
+        let root = tempfile::tempdir().unwrap();
+        let original = RemotePath::parse("notes:today.txt").unwrap();
+        let mapped = RemotePath::parse(&original.file_name().portable_restore_name()).unwrap();
+        let collision = root.path().join("notes_today.txt");
+        std::fs::write(&collision, b"existing").unwrap();
+        let destination = open_root(root.path()).unwrap();
+        let (stage, mut file) = RestoreTemp::new(destination).unwrap();
+        file.write_all(b"verified").unwrap();
+        drop(file);
+        let expected = hash_reader(b"verified".as_slice(), CHUNK_SIZE).unwrap().0;
+
+        let (restored, name) = stage
+            .persist_noclobber(&mapped, expected, &CancellationToken::new())
+            .unwrap();
+        let mut summary = RestoreSummary::default();
+        summary.record(restored, &original, Path::new(&name));
+        assert_eq!(summary.restored, 1);
+        assert_eq!(
+            summary.renamed,
+            [RestoreRename {
+                original: "notes:today.txt".into(),
+                restored: "notes_today (2).txt".into(),
+            }]
+        );
+        assert_eq!(std::fs::read(root.path().join(name)).unwrap(), b"verified");
+        assert_eq!(std::fs::read(collision).unwrap(), b"existing");
     }
 }

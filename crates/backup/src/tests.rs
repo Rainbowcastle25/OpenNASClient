@@ -785,6 +785,26 @@ async fn restore_requires_verified_bytes_and_never_clobbers_existing_files() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn verified_unix_name_with_a_colon_restores_unchanged() {
+    let f = Fixture::new().await;
+    let id = f.enqueue("notes:today.txt", ORIGINAL).await;
+    f.run().await;
+    assert_eq!(f.engine.item(id).await.unwrap().state, Verified);
+    let remote = f.path(id).await;
+    assert_eq!(remote.file_name().as_str(), "notes:today.txt");
+
+    let dest = tempdir().unwrap();
+    let summary = f.restore(id, &dest).await.unwrap();
+    assert_eq!(summary.restored, 1);
+    assert!(summary.renamed.is_empty());
+    assert_eq!(
+        fs::read(dest.path().join(remote.to_string())).unwrap(),
+        ORIGINAL
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn restore_refuses_destination_symlinks_at_every_level() {
     use std::os::unix::fs::symlink;
 

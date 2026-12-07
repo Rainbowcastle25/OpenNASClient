@@ -24,7 +24,9 @@ use uuid::Uuid;
 
 pub use engine::{Engine, EngineConfig};
 pub use external::{ExternalReporter, TransferPlan};
-pub use restore::{RestoreOutcome, RestoreRequest, RestoreSelection, RestoreSummary};
+pub use restore::{
+    RestoreOutcome, RestoreRename, RestoreRequest, RestoreSelection, RestoreSummary,
+};
 
 pub type ItemId = Uuid;
 

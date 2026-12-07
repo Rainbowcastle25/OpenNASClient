@@ -6,6 +6,7 @@ use url::Url;
 
 const MAX_SEGMENT_BYTES: usize = 255;
 const MAX_PATH_BYTES: usize = 4096;
+const WINDOWS_RESERVED: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
 
 // RFC 3986 pchar, excluding percent escapes supplied by the input itself.
 const SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
@@ -71,6 +72,18 @@ impl PathSegment {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Maps a validated remote segment to a filename usable on Windows.
+    pub fn portable_restore_name(&self) -> String {
+        let mut name = self.0.replace(WINDOWS_RESERVED, "_");
+        if is_windows_device(&name) {
+            let end_of_stem = name.find('.').unwrap_or(name.len());
+            name.insert(end_of_stem, '_');
+            name.truncate(name.floor_char_boundary(MAX_SEGMENT_BYTES));
+            name.truncate(name.trim_end_matches(['.', ' ']).len());
+        }
+        name
     }
 }
 
@@ -185,7 +198,7 @@ impl RemotePath {
         let mut relative = PathBuf::new();
         for segment in &self.0 {
             let name = segment.as_str();
-            if name.contains(['<', '>', ':', '"', '|', '?', '*']) || is_windows_device(name) {
+            if name.contains(WINDOWS_RESERVED) || is_windows_device(name) {
                 return Err(PathError::InvalidRestoreName);
             }
             relative.push(name);
