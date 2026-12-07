@@ -233,6 +233,7 @@ pub struct FfiDirectoryListing {
 pub struct FfiWorkspaceItem {
     pub id: String,
     pub source_id: String,
+    pub source_locator: Option<String>,
     pub path: String,
     pub bytes: u64,
     pub verified_at: Option<i64>,
@@ -251,6 +252,12 @@ impl From<TransferPlan> for FfiTransferPlan {
             claim_generation: plan.claim_generation,
         }
     }
+}
+
+#[derive(Debug, uniffi::Enum)]
+pub enum FfiExternalOutcome {
+    Http { status: u16, etag: Option<String> },
+    Redirected,
 }
 
 #[derive(Debug, PartialEq, Eq, uniffi::Enum)]

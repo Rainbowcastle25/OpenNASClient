@@ -69,15 +69,23 @@ struct PhotoUploadPlan: Codable, Sendable {
     let headers: [String: String]
     let generation: Int64
     let asset: PhotoResource
-    var submitted = false
+    let plannedAt: Date?
 
-    init(jobID: UUID, plan: FfiTransferPlan, asset: PhotoResource) {
+    init(jobID: UUID, plan: FfiTransferPlan, asset: PhotoResource, plannedAt: Date = Date()) {
         self.jobID = jobID
         url = plan.url
         method = plan.method
         headers = plan.headers
         generation = plan.claimGeneration
         self.asset = asset
+        self.plannedAt = plannedAt
+    }
+
+    func needsFallback(at now: Date) -> Bool {
+        // Let the Photos daemon pick up newly staged work. If it completed
+        // with an empty queue and never wakes again, use URLSession instead.
+        guard let plannedAt else { return true }
+        return now.timeIntervalSince(plannedAt) >= 120
     }
 
     var plan: FfiTransferPlan {

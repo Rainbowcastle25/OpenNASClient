@@ -1,6 +1,6 @@
 use opennas_core::{RemotePath, state::BackupState};
 use opennas_protocol::RemoteEntry;
-use opennas_storage::Page;
+use opennas_storage::{ItemRecord, Page};
 
 use super::*;
 use crate::{FfiDirectoryEntry, FfiDirectoryListing, FfiWorkspaceItem};
@@ -21,17 +21,24 @@ impl MobileEngine {
         self.workspace_items(BackupState::Verified, offset).await
     }
 
-    pub async fn external_queue(
+    pub async fn external_eligible(
         &self,
-        interrupted: bool,
-        offset: u32,
+        after: Option<String>,
+        limit: u32,
     ) -> Result<Vec<FfiWorkspaceItem>, FfiError> {
-        let state = if interrupted {
-            BackupState::Interrupted
-        } else {
-            BackupState::Queued
-        };
-        self.workspace_items(state, offset).await
+        let session = self.session()?;
+        let after = after.as_deref().map(parse_id).transpose()?;
+        self.runtime
+            .dispatch(async move {
+                session
+                    .engine
+                    .external_eligible(after, limit)
+                    .await?
+                    .into_iter()
+                    .map(workspace_item)
+                    .collect()
+            })
+            .await
     }
 }
 
@@ -61,18 +68,7 @@ impl MobileEngine {
                             },
                         )
                         .map_err(BackupError::from)?;
-                    rows.into_iter()
-                        .map(|item| {
-                            let path = item.remote_path.ok_or(BackupError::InvalidRecord)?;
-                            Ok(FfiWorkspaceItem {
-                                id: item.id.to_string(),
-                                source_id: item.source_id,
-                                path: path.to_string(),
-                                bytes: item.source_size,
-                                verified_at: item.verified_at.map(OffsetDateTime::unix_timestamp),
-                            })
-                        })
-                        .collect()
+                    rows.into_iter().map(workspace_item).collect()
                 })
                 .await
                 .map_err(|_| FfiError::runtime())?
@@ -121,6 +117,18 @@ impl<T: Transport + 'static> Session<T> {
             truncated: listing.truncated,
         })
     }
+}
+
+fn workspace_item(item: ItemRecord) -> Result<FfiWorkspaceItem, FfiError> {
+    let path = item.remote_path.ok_or(BackupError::InvalidRecord)?;
+    Ok(FfiWorkspaceItem {
+        id: item.id.to_string(),
+        source_id: item.source_id,
+        source_locator: item.source_locator,
+        path: path.to_string(),
+        bytes: item.source_size,
+        verified_at: item.verified_at.map(OffsetDateTime::unix_timestamp),
+    })
 }
 
 fn is_internal(path: &RemotePath) -> bool {

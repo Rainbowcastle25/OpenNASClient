@@ -4,7 +4,8 @@ use std::{
 };
 
 use opennas_backup::{
-    BackupError, CancellationToken, Engine, EngineConfig, ItemId, RestoreRequest, RestoreSelection,
+    BackupError, CancellationToken, Engine, EngineConfig, ItemId, PrehashedAsset, RestoreRequest,
+    RestoreSelection,
 };
 use opennas_core::{Credentials, PathSegment, RandomJitter, Secret, ServerConfig, SystemClock};
 use opennas_protocol::{Transport, WebDavTransport};
@@ -155,29 +156,33 @@ impl MobileEngine {
         AssetHasher::new()
     }
 
+    #[allow(clippy::too_many_arguments)] // Keep the existing flat FFI arguments.
     pub async fn enqueue_asset(
         &self,
         source_kind: String,
         source_id: String,
+        source_locator: String,
         size: u64,
         mtime_unix: i64,
         sha256_hex: String,
         remote_name_hint: String,
     ) -> Result<String, FfiError> {
         let session = self.session()?;
+        let mtime = OffsetDateTime::from_unix_timestamp(mtime_unix)
+            .map_err(|_| FfiError::invalid("Invalid asset modification time"))?;
+        let hash = sha256_hex
+            .parse()
+            .map_err(|_| FfiError::invalid("Invalid asset SHA-256 hash"))?;
+        let asset = PrehashedAsset {
+            source_kind,
+            source_id,
+            source_locator: Some(source_locator),
+            size,
+            mtime,
+            hash,
+        };
         self.runtime
-            .dispatch(async move {
-                session
-                    .enqueue_asset(
-                        source_kind,
-                        source_id,
-                        size,
-                        mtime_unix,
-                        sha256_hex,
-                        remote_name_hint,
-                    )
-                    .await
-            })
+            .dispatch(async move { session.enqueue_asset(asset, remote_name_hint).await })
             .await
     }
 
@@ -204,6 +209,45 @@ impl MobileEngine {
         let session = self.session()?;
         self.runtime
             .dispatch(async move { session.plan_external(item_id, job_id).await })
+            .await
+    }
+
+    pub async fn mark_submitted(&self, job_id: String, generation: i64) -> Result<bool, FfiError> {
+        let session = self.session()?;
+        self.runtime
+            .dispatch(async move { Ok(session.engine.mark_submitted(&job_id, generation).await?) })
+            .await
+    }
+
+    pub async fn release_unsubmitted(
+        &self,
+        job_id: String,
+        generation: i64,
+    ) -> Result<bool, FfiError> {
+        let session = self.session()?;
+        self.runtime
+            .dispatch(async move {
+                Ok(session
+                    .engine
+                    .release_unsubmitted(&job_id, generation)
+                    .await?)
+            })
+            .await
+    }
+
+    pub async fn report_external_indeterminate(
+        &self,
+        job_id: String,
+        generation: i64,
+    ) -> Result<(), FfiError> {
+        let session = self.session()?;
+        self.runtime
+            .dispatch(async move {
+                Ok(session
+                    .engine
+                    .report_external_indeterminate(&job_id, generation)
+                    .await?)
+            })
             .await
     }
 
@@ -344,21 +388,12 @@ impl<T: Transport + 'static> Session<T> {
 
     async fn enqueue_asset(
         &self,
-        source_kind: String,
-        source_id: String,
-        size: u64,
-        mtime_unix: i64,
-        sha256_hex: String,
+        asset: PrehashedAsset,
         remote_name_hint: String,
     ) -> Result<String, FfiError> {
-        let mtime = OffsetDateTime::from_unix_timestamp(mtime_unix)
-            .map_err(|_| FfiError::invalid("Invalid asset modification time"))?;
-        let hash = sha256_hex
-            .parse()
-            .map_err(|_| FfiError::invalid("Invalid asset SHA-256 hash"))?;
         let id = self
             .engine
-            .enqueue_prehashed(source_kind, source_id, size, mtime, hash, &remote_name_hint)
+            .enqueue_prehashed(asset, &remote_name_hint)
             .await?;
         Ok(id.to_string())
     }

@@ -28,6 +28,16 @@ pub(crate) const MAX_CONFLICTS: u32 = 100;
 pub(crate) const MAX_ATTEMPTS: u32 = 8;
 pub(crate) const LIST_LIMIT: usize = 10_000;
 
+#[derive(Debug)]
+pub struct PrehashedAsset {
+    pub source_kind: String,
+    pub source_id: String,
+    pub source_locator: Option<String>,
+    pub size: u64,
+    pub mtime: OffsetDateTime,
+    pub hash: ContentHash,
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub device_id: Uuid,
@@ -190,13 +200,17 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
     /// The `file` source kind is reserved for sources the engine can open itself.
     pub async fn enqueue_prehashed(
         &self,
-        source_kind: String,
-        source_id: String,
-        size: u64,
-        mtime: OffsetDateTime,
-        hash: ContentHash,
+        asset: PrehashedAsset,
         remote_name_hint: &str,
     ) -> Result<ItemId, BackupError> {
+        let PrehashedAsset {
+            source_kind,
+            source_id,
+            source_locator,
+            size,
+            mtime,
+            hash,
+        } = asset;
         self.ensure_lease().await?;
         if source_kind == "file"
             || [&source_kind, &source_id]
@@ -204,6 +218,11 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                 .any(|value| value.is_empty() || value.chars().any(char::is_control))
         {
             return Err(StoreError::InvalidInput("invalid external source kind or ID").into());
+        }
+        if source_locator.as_ref().is_some_and(|locator| {
+            locator.is_empty() || locator.len() > 16_384 || locator.contains('\0')
+        }) {
+            return Err(StoreError::InvalidInput("invalid external source locator").into());
         }
         let name = PathSegment::parse(remote_name_hint)?;
         let original = RemotePath::parse(&format!(
@@ -217,6 +236,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             id: Uuid::new_v4(),
             source_kind,
             source_id,
+            source_locator,
             source_size: size,
             source_mtime: mtime,
             created_at: self.clock.now(),
@@ -245,6 +265,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                     id,
                     source_kind: "file".into(),
                     source_id: source.id()?,
+                    source_locator: None,
                     source_size: facts.size,
                     source_mtime: facts.mtime,
                     created_at: now,
@@ -272,6 +293,11 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             let existing = store.find_by_source(&item.source_kind, &item.source_id, hash)?;
             if let Some(existing) = existing {
                 let Some(obligation) = obligation else {
+                    if let Some(locator) = item.source_locator.as_deref()
+                        && existing.source_locator.as_deref() != Some(locator)
+                    {
+                        store.refresh_source_locator(existing.id, locator)?;
+                    }
                     return Ok(Some(existing.id));
                 };
                 patch.refreshed_source = Some((item.source_size, item.source_mtime));

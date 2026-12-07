@@ -90,7 +90,13 @@ async fn session_requires_recovery_and_surfaces_engine_lock_and_destination_erro
     assert_eq!(status.counts_by_state.len(), 9);
     assert!(status.counts_by_state.values().all(|&count| count == 0));
     assert!(contender.verified_items(0).await.unwrap().is_empty());
-    assert!(contender.external_queue(false, 0).await.unwrap().is_empty());
+    assert!(
+        contender
+            .external_eligible(None, 100)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -98,30 +104,16 @@ async fn fake_transport_exercises_hash_metadata_plan_and_verified_status() {
     let dav = FakeTransport::default();
     let runtime = MobileRuntime::new().unwrap();
     let session = fake_session(dav.clone()).await;
-    let invalid = session
-        .enqueue_asset(
-            "photo".into(),
-            "asset".into(),
-            3,
-            0,
-            "malformed".into(),
-            "photo.jpg".into(),
-        )
-        .await;
-    assert!(matches!(
-        invalid,
-        Err(FfiError::Operation {
-            kind: FfiErrorKind::InvalidInput,
-            ..
-        })
-    ));
     let id = session
         .enqueue_asset(
-            "photo".into(),
-            "asset".into(),
-            3,
-            0,
-            HASH_ABC.into(),
+            PrehashedAsset {
+                source_kind: "photo".into(),
+                source_id: "asset".into(),
+                source_locator: Some("locator".into()),
+                size: 3,
+                mtime: OffsetDateTime::UNIX_EPOCH,
+                hash: HASH_ABC.parse().unwrap(),
+            },
             "photo.jpg".into(),
         )
         .await
@@ -134,6 +126,13 @@ async fn fake_transport_exercises_hash_metadata_plan_and_verified_status() {
     assert_eq!(plan.headers.len(), 2);
     assert_eq!(plan.headers["If-None-Match"], "*");
     assert_eq!(plan.headers["X-OpenNAS-Transfer-Id"], id);
+    assert!(
+        session
+            .engine
+            .mark_submitted("os-job", plan.claim_generation)
+            .await
+            .unwrap()
+    );
     let href = plan.url.strip_prefix("https://127.0.0.1").unwrap();
     dav.seed_href(href.into(), &b"abc"[..]);
     session

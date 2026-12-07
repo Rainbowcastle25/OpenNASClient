@@ -179,6 +179,44 @@ impl Store {
         Ok(verifying)
     }
 
+    /// Fence the OS handoff with one conditional SQLite write. Only the first
+    /// caller can submit this job and a pause or expired claim refuses it.
+    pub fn mark_submitted(
+        &self,
+        job_id: &str,
+        generation: i64,
+        now: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        let cutoff = timestamp(now - EXTERNAL_TIMEOUT)?;
+        Ok(self.conn.execute(
+            "UPDATE items SET external_submitted = 1, claimed_at = ?4, updated_at = ?4
+             WHERE id = (SELECT item_id FROM external_jobs WHERE job_id = ?1)
+               AND external_job_id = ?1 AND claim_generation = ?2 AND state = 'transferring'
+               AND executor = 'external' AND external_submitted = 0 AND claimed_at >= ?3
+               AND EXISTS (SELECT 1 FROM queue_state WHERE id = 1 AND paused_reason IS NULL)",
+            params![job_id, generation, cutoff, timestamp(now)?],
+        )? == 1)
+    }
+
+    pub fn release_unsubmitted(
+        &mut self,
+        job_id: &str,
+        generation: i64,
+        now: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_lease(&tx, Some(self.lease.as_ref().ok_or(StoreError::LeaseLost)?))?;
+        let item = external_job(&tx, job_id, false)?;
+        let Some(item) = item.filter(|item| item.claim_generation == generation) else {
+            return Ok(false);
+        };
+        release_external_plan(&tx, &item, now)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// The extension may only resolve a matching, still-active OS claim.
     pub fn report_external_outcome(
         &mut self,
@@ -195,7 +233,7 @@ impl Store {
         let active: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM items JOIN external_jobs ON external_jobs.item_id = items.id
              WHERE items.id = ?1 AND items.state = 'transferring' AND executor = 'external'
-             AND claim_generation = ?2 AND external_jobs.job_id = ?3 AND external_job_id = ?3)",
+             AND external_submitted = 1 AND claim_generation = ?2 AND external_jobs.job_id = ?3 AND external_job_id = ?3)",
             params![item.id.to_string(), item.claim_generation, job],
             |row| row.get(0),
         )?;
@@ -348,7 +386,11 @@ impl Store {
                 update_item(&tx, item.id, Verifying, Uploaded, &reset)?;
                 report.verification_reset += 1;
             } else {
-                update_item(&tx, item.id, Transferring, Interrupted, &interrupted)?;
+                if item.executor == Some(Executor::External) && !item.external_submitted {
+                    release_external_plan(&tx, &item, now)?;
+                } else {
+                    update_item(&tx, item.id, Transferring, Interrupted, &interrupted)?;
+                }
                 match item.executor {
                     Some(Executor::Engine) => {
                         report
@@ -394,17 +436,19 @@ impl Store {
             .map(|(job, generation)| (job.as_str(), *generation))
             .collect();
         self.expire_external_where(now, |item| {
-            Ok(item
-                .external_job_id
-                .as_deref()
-                .is_some_and(|job| missing.contains(&(job, item.claim_generation))))
+            Ok(item.external_submitted
+                && item
+                    .external_job_id
+                    .as_deref()
+                    .is_some_and(|job| missing.contains(&(job, item.claim_generation))))
         })
     }
 
     pub fn external_candidates(&self) -> Result<Vec<(String, i64)>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT external_job_id, claim_generation FROM items
-             WHERE state = 'transferring' AND executor = 'external' ORDER BY created_at, id",
+             WHERE state = 'transferring' AND executor = 'external' AND external_submitted = 1
+             ORDER BY created_at, id",
         )?;
         Ok(stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -431,7 +475,18 @@ impl Store {
         let mut expired = 0;
         for item in pending {
             if should_expire(&item)? {
-                update_item_guarded(&tx, item.id, Transferring, Interrupted, &patch, Some(&item))?;
+                if item.external_submitted {
+                    update_item_guarded(
+                        &tx,
+                        item.id,
+                        Transferring,
+                        Interrupted,
+                        &patch,
+                        Some(&item),
+                    )?;
+                } else {
+                    release_external_plan(&tx, &item, now)?;
+                }
                 expired += 1;
             }
         }
@@ -799,15 +854,38 @@ impl Store {
     }
 
     pub fn pending_external_job(&self, job_id: &str) -> Result<Option<ItemRecord>, StoreError> {
-        let sql = format!(
-            "SELECT {ITEM_COLUMNS} FROM items WHERE id =
-            (SELECT item_id FROM external_jobs WHERE job_id = ?1)
-            AND state = 'transferring' AND executor = 'external' AND external_job_id = ?1"
-        );
-        Ok(self
-            .conn
-            .query_row(&sql, [job_id], ItemRecord::from_row)
-            .optional()?)
+        external_job(&self.conn, job_id, true)
+    }
+
+    pub fn external_eligible(
+        &self,
+        after: Option<Uuid>,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<ItemRecord>, StoreError> {
+        select_items(
+            &self.conn,
+            "WHERE source_kind <> 'file' AND state IN ('queued', 'interrupted')
+             AND (next_attempt_at IS NULL OR next_attempt_at <= ?2)
+             AND id > ?1 ORDER BY id LIMIT ?3",
+            params![
+                after.map(|id| id.to_string()).unwrap_or_default(),
+                timestamp(now)?,
+                limit
+            ],
+        )
+    }
+
+    pub fn refresh_source_locator(&self, id: Uuid, locator: &str) -> Result<(), StoreError> {
+        check_lease(
+            &self.conn,
+            Some(self.lease.as_ref().ok_or(StoreError::LeaseLost)?),
+        )?;
+        self.conn.execute(
+            "UPDATE items SET source_locator = ?2 WHERE id = ?1",
+            params![id.to_string(), locator],
+        )?;
+        Ok(())
     }
 
     pub fn paused_reason(&self) -> Result<Option<ErrorKind>, StoreError> {
@@ -863,8 +941,8 @@ fn insert_discovered(conn: &Connection, item: &NewItem) -> Result<ItemRecord, St
         .map_err(|_| StoreError::InvalidInput("source size exceeds SQLite's integer range"))?;
     let created = timestamp(item.created_at)?;
     let sql = format!(
-        "INSERT INTO items (id, source_kind, source_id, source_size, source_mtime, state, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'discovered', ?6, ?6) RETURNING {ITEM_COLUMNS}"
+        "INSERT INTO items (id, source_kind, source_id, source_size, source_mtime, state, created_at, updated_at, source_locator)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'discovered', ?6, ?6, ?7) RETURNING {ITEM_COLUMNS}"
     );
     Ok(conn.query_row(
         &sql,
@@ -874,10 +952,56 @@ fn insert_discovered(conn: &Connection, item: &NewItem) -> Result<ItemRecord, St
             item.source_id,
             size,
             timestamp(item.source_mtime)?,
-            created
+            created,
+            item.source_locator
         ],
         ItemRecord::from_row,
     )?)
+}
+
+fn external_job(
+    conn: &Connection,
+    job_id: &str,
+    submitted: bool,
+) -> Result<Option<ItemRecord>, StoreError> {
+    let sql = format!(
+        "SELECT {ITEM_COLUMNS} FROM items WHERE id =
+        (SELECT item_id FROM external_jobs WHERE job_id = ?1)
+        AND state = 'transferring' AND executor = 'external' AND external_job_id = ?1
+        AND external_submitted = ?2"
+    );
+    Ok(conn
+        .query_row(&sql, params![job_id, submitted], ItemRecord::from_row)
+        .optional()?)
+}
+
+fn release_external_plan(
+    tx: &Transaction<'_>,
+    item: &ItemRecord,
+    now: OffsetDateTime,
+) -> Result<(), StoreError> {
+    // Keep the existing transition graph and the retry budget. The planned
+    // request never reached the OS, so there is no attempt to charge.
+    let mut interrupted = TransitionPatch::new(now);
+    interrupted.last_error_kind = Some(ErrorKind::Cancelled);
+    interrupted.next_attempt_at = Some(now);
+    let item = update_item_guarded(
+        tx,
+        item.id,
+        Transferring,
+        Interrupted,
+        &interrupted,
+        Some(item),
+    )?;
+    update_item_guarded(
+        tx,
+        item.id,
+        Interrupted,
+        Queued,
+        &TransitionPatch::new(now),
+        Some(&item),
+    )?;
+    Ok(())
 }
 
 fn set_paused(conn: &Connection, reason: Option<ErrorKind>) -> Result<(), StoreError> {

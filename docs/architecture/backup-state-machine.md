@@ -8,7 +8,7 @@ The state machine is the contract for every backup item, meaning one local resou
 | --- | --- | --- |
 | `Discovered` | Source seen; not yet hashed or planned | source id, size, mtime |
 | `Queued` | Local SHA-256 known and remote path planned; waiting for a worker | + `local_sha256`, `remote_path`, `attempt` |
-| `Transferring` | A worker or external job owns the transfer | + `executor` (`Engine`/`External`), `claim_generation`, `claimed_at`, `temp_path` (engine) or `external_job_id` |
+| `Transferring` | A worker or external job owns the transfer | + `executor` (`Engine`/`External`), `claim_generation`, `claimed_at`, `temp_path` (engine) or `external_job_id` and the submission flag |
 | `Interrupted` | Transfer stopped for a retryable reason | + `last_error_kind`, `next_attempt_at` |
 | `Uploaded` | Server acknowledged the write (2xx); **not yet trusted** | + `uploaded_at`, optional strong `final_etag` |
 | `Verifying` | Read-after-write verification in progress | + `claim_generation` |
@@ -49,12 +49,12 @@ The transition table is exhaustive and tested. Every `(from, to)` pair among the
 
 ## Crash recovery (on engine start)
 
-`Engine::start` acquires an exclusive OS advisory lock on `<db-path>.engine.lock` before recovery. The lock is held until the engine drops or the process exits. A competing engine gets `BackupError::EngineBusy`. The SQLite owner ID and engine generation record the acquisition. Every claim into `Transferring` or `Verifying` increments the item's claim generation. Worker transactions check engine ownership, the previous state and the claim generation, including when cancelling. External outcome reporting checks the active OS job ID and claim generation in its own transaction and can run without the engine lock. [ADR-0009 Amendment 1](../decisions/0009-remote-ownership-and-engine-lease.md#amendment-1-2026-12-06-after-review-round-2)
+`Engine::start` acquires an exclusive OS advisory lock on `<db-path>.engine.lock` before recovery. The lock is held until the engine drops or the process exits. A competing engine gets `BackupError::EngineBusy`. The SQLite owner ID and engine generation record the acquisition. Every claim into `Transferring` or `Verifying` increments the item's claim generation. Worker transactions check engine ownership, the previous state and the claim generation, including when cancelling. External outcome reporting checks the submitted OS job ID and claim generation in its own transaction and can run without the engine lock. [ADR-0009 Amendment 1](../decisions/0009-remote-ownership-and-engine-lease.md#amendment-1-2026-12-06-after-review-round-2)
 
 Recovery resets the active states in one transaction:
 
 1. Engine `Transferring` items become `Interrupted` with `CrashRecovery` and an immediate retry. Recovery reports their temp paths for cleanup. Failed temp deletes leave the references in place and schedule per-item cleanup with backoff.
-2. External `Transferring` items stay active unless older than the seven-day timeout. Each scheduler pass expires timed-out jobs. Reconciliation expires missing jobs only when their job ID and generation match the candidates captured before querying the OS. Both operations preserve job ID and generation through the transition to `Interrupted`.
+2. External `Transferring` items start as planned. Before handing a request to the OS, the executor records its submission and calls `mark_submitted`. The conditional write refuses a paused, expired, superseded or already submitted claim. Only submitted claims appear in the OS reconciliation snapshot. Releasing or expiring an unsubmitted plan moves it through `Interrupted` to `Queued` in one transaction without charging an attempt. Submitted jobs expire seven days after submission. Missing-job reconciliation interrupts only submitted jobs whose job ID and generation match the snapshot taken before querying the OS.
 3. `Verifying` becomes `Uploaded` while preserving any quarantine intent and its charged attempt.
 4. All other states remain as stored. Startup and scheduler passes process source rescans whose persisted due time has arrived. A new hash gets a fresh queued version. A historical failed version with the same hash is refreshed and re-queued atomically. An existing verified, queued or in-flight version settles the obligation. A cancelled version retains its state and the obligation stays pending.
 

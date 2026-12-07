@@ -110,6 +110,7 @@ final class WorkspaceModel {
 
     func requestPhotosAccess() async {
         permission = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        _ = await maintain(verify: false, fill: false)
     }
 
     func run() {
@@ -147,6 +148,12 @@ final class WorkspaceModel {
         }
     }
 
+    var backgroundOutcomesPersisted: Bool { uploads.eventsPersisted }
+
+    func finishReceivingBackgroundEvents() async throws {
+        try await uploads.finishedReceivingEvents()
+    }
+
     func enterBackgroundEvents() async {
         // Reconcile promptly on a background URLSession wake. The processing task
         // owns network verification and filling the next batch.
@@ -160,11 +167,14 @@ final class WorkspaceModel {
         guard !working else { return false }
         working = true
         needsReconciliation = false
-        defer { finishWork() }
+        defer {
+            if backgroundOutcomesPersisted { AppDelegate.acknowledgeBackgroundEvents() }
+            finishWork()
+        }
         do {
             let shared = try SharedStorage()
             guard let account = try shared.selectedAccount() else {
-                try await uploads.reconcileCompletions(shared: shared)
+                _ = try await uploads.reconcileCompletions(shared: shared, redirected: showRedirectAlert)
                 return true
             }
             let storage = try shared.forAccount(account.id)
@@ -195,12 +205,11 @@ final class WorkspaceModel {
             let scanner = PhotoLibraryScanner(library: PhotoKitLibrary(), makeHasher: engine.beginAssetHash)
             var scanned = 0
             unreadable = try await scanner.scan { resource, digest in
-                let id = try await engine.enqueueAsset(
-                    sourceKind: "photokit", sourceId: resource.sourceID, size: digest.size,
-                    mtimeUnix: resource.mtime, sha256Hex: digest.sha256Hex, remoteNameHint: resource.filename
+                _ = try await engine.enqueueAsset(
+                    sourceKind: "photokit", sourceId: resource.sourceID, sourceLocator: resource.encodeLocator(),
+                    size: digest.size, mtimeUnix: resource.mtime, sha256Hex: digest.sha256Hex,
+                    remoteNameHint: resource.filename
                 )
-                guard let itemID = UUID(uuidString: id) else { throw AppIssue.sourceUnavailable }
-                try storage.write(resource, to: storage.file(itemID, in: storage.assets))
                 scanned += 1
                 if scanned == 1 || scanned.isMultiple(of: 20) {
                     try await service(engine: engine, account: account, storage: storage, shared: shared,
@@ -223,7 +232,17 @@ final class WorkspaceModel {
         verify: Bool, fill: Bool
     ) async throws {
         needsReconciliation = false
-        let active = try await uploads.reconcile(engine: engine, account: account, storage: storage, shared: shared)
+        permission = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        let active = try await uploads.reconcile(
+            engine: engine, account: account, storage: storage, shared: shared,
+            allowReadback: verify, redirected: showRedirectAlert
+        )
+        let canFill = fill && queueEnabled && canReadPhotos
+        let photoKit = canFill ? PhotoUploadAvailability.enable(for: account.destination)
+                              : PhotoUploadAvailability.isEnabled(for: account.destination)
+        let backlog = try await uploads.photoBacklog(
+            engine: engine, storage: storage, usePhotoKit: photoKit, allowTimedFallback: canFill
+        )
         if verify {
             try await withTaskCancellationHandler {
                 try Task.checkCancellation()
@@ -233,48 +252,52 @@ final class WorkspaceModel {
             }
         }
         status = BackupStatus(snapshot: try await engine.status())
-        if fill, queueEnabled, canReadPhotos, status?.pauseMessage == nil {
-            try await submitReady(engine: engine, account: account, storage: storage, capacity: max(0, 20 - active))
+        if canFill, queueEnabled, status?.pauseMessage == nil {
+            let capacity = max(0, 20 - active)
+            // Bound provisioned PhotoKit plans separately from submitted jobs.
+            let stagingRoom = backlog.usePhotoKit ? max(0, 20 - backlog.planned) : capacity
+            try await submitReady(
+                engine: engine, account: account, storage: storage, shared: shared,
+                usePhotoKit: backlog.usePhotoKit, capacity: min(capacity, stagingRoom)
+            )
             status = BackupStatus(snapshot: try await engine.status())
         }
         if needsReconciliation { AppDelegate.scheduleVerification() }
     }
 
+    private func showRedirectAlert() {
+        message = "The server redirected uploads. Use a direct WebDAV URL or fix the NAS or reverse proxy configuration."
+    }
+
     private func submitReady(
-        engine: MobileEngine, account: NASAccount, storage: SharedStorage, capacity: Int
+        engine: MobileEngine, account: NASAccount, storage: SharedStorage, shared: SharedStorage,
+        usePhotoKit: Bool, capacity: Int
     ) async throws {
         guard capacity > 0, let credentials = try KeychainStore(account: account).load() else { return }
-        let usePhotoKit = PhotoUploadAvailability.enable(for: account.destination)
         var remaining = capacity
-        for interrupted in [true, false] {
-            var offset: UInt32 = 0
-            while remaining > 0 && queueEnabled {
+        defer { if remaining < capacity { AppDelegate.scheduleVerification() } }
+        let pageSize: UInt32 = 100
+        var after: String?
+        while remaining > 0 && queueEnabled {
+            try Task.checkCancellation()
+            let page = try await engine.externalEligible(after: after, limit: pageSize)
+            for item in page {
                 try Task.checkCancellation()
-                let page = try await engine.externalQueue(interrupted: interrupted, offset: offset)
-                var submitted = 0
-                for item in page {
-                    try Task.checkCancellation()
-                    guard queueEnabled, remaining > 0 else { return }
-                    guard let id = UUID(uuidString: item.id),
-                          let resource = try storage.read(PhotoResource.self, from: storage.file(id, in: storage.assets)),
-                          resource.sourceID == item.sourceId else { continue }
-                    do {
-                        // Check before claiming to leave a removed or changed original alone.
-                        _ = try resource.resolve()
-                    } catch AppIssue.sourceUnavailable {
-                        continue
-                    }
-                    if try await uploads.submit(
-                        item, resource: resource, engine: engine, storage: storage,
-                        usePhotoKit: usePhotoKit, account: account, credentials: credentials
-                    ) {
-                        remaining -= 1
-                        submitted += 1
-                    }
+                guard queueEnabled, remaining > 0 else { return }
+                guard let resource = try PhotoResource.decodeLocator(item, legacyStorage: storage) else { continue }
+                do {
+                    // Check before claiming to leave a removed or changed original alone.
+                    _ = try resource.resolve()
+                } catch AppIssue.sourceUnavailable {
+                    continue
                 }
-                if page.count < 100 { break }
-                offset += UInt32(page.count - submitted)
+                if try await uploads.submit(
+                    item, resource: resource, engine: engine, shared: shared, storage: storage,
+                    usePhotoKit: usePhotoKit, account: account, credentials: credentials
+                ) { remaining -= 1 }
             }
+            guard page.count == Int(pageSize) else { break }
+            after = page.last?.id
         }
     }
 

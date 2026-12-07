@@ -50,7 +50,17 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     }
 
     static func finishURLSessionEvents() async {
-        await WorkspaceModel.shared.enterBackgroundEvents()
+        let model = WorkspaceModel.shared
+        do {
+            try await model.finishReceivingBackgroundEvents()
+        } catch {
+            model.message = WorkspaceModel.safeMessage(error)
+        }
+        await model.enterBackgroundEvents()
+        if model.backgroundOutcomesPersisted { acknowledgeBackgroundEvents() }
+    }
+
+    static func acknowledgeBackgroundEvents() {
         let completion = backgroundEventsCompletion
         backgroundEventsCompletion = nil
         completion?()

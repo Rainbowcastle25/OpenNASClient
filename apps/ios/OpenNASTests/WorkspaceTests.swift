@@ -144,3 +144,15 @@ private final class FakeHasher: PhotoHashing, @unchecked Sendable {
         return FfiHashResult(sha256Hex: String(decoding: bytes, as: UTF8.self), size: UInt64(bytes.count))
     }
 }
+
+
+@Test func rustLocatorSuppliesPhotoResourceWithoutASidecar() throws {
+    let (container, storage) = try testStorage()
+    defer { try? FileManager.default.removeItem(at: container) }
+    let photo = resource(type: 1, filename: "image.jpg")
+    let item = FfiWorkspaceItem(
+        id: UUID().uuidString, sourceId: photo.sourceID, sourceLocator: try photo.encodeLocator(),
+        path: "Photos/image.jpg", bytes: 4, verifiedAt: nil
+    )
+    #expect(try PhotoResource.decodeLocator(item, legacyStorage: storage) == photo)
+}

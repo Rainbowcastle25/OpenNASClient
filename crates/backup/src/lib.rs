@@ -22,7 +22,7 @@ use opennas_storage::StoreError;
 pub use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-pub use engine::{Engine, EngineConfig};
+pub use engine::{Engine, EngineConfig, PrehashedAsset};
 pub use external::{ExternalReporter, TransferPlan};
 pub use restore::{
     RestoreOutcome, RestoreRename, RestoreRequest, RestoreSelection, RestoreSummary,

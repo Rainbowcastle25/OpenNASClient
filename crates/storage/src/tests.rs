@@ -43,6 +43,7 @@ fn new_item(n: u128, created_at: OffsetDateTime) -> NewItem {
         id: Uuid::from_u128(n),
         source_kind: "file".into(),
         source_id: format!("file-{n}"),
+        source_locator: None,
         source_size: 1234,
         source_mtime: datetime!(1968-09-14 14:27:30.123456789 -04:00),
         created_at,
@@ -520,14 +521,25 @@ fn crash_recovery_handles_all_states_and_respects_external_timeout_boundary() {
         (32, NOW),
     ] {
         let item = seed(&mut store, n, Queued);
-        let mut patch = TransitionPatch::new(claimed_at);
-        patch.executor = Some(Executor::External);
-        patch.external_job_id = Some(format!("job-{n}"));
-        externals.push(
+        let job = format!("job-{n}");
+        let claim = store
+            .claim_next(
+                ClaimExecutor::External {
+                    item_id: item.id,
+                    job_id: &job,
+                },
+                claimed_at,
+                1,
+            )
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(
             store
-                .transition(item.id, Queued, Transferring, patch)
-                .unwrap(),
+                .mark_submitted(&job, claim.claim_generation, claimed_at)
+                .unwrap()
         );
+        externals.push(store.get(item.id).unwrap().unwrap());
     }
 
     let report = store.recover_after_crash(NOW).unwrap();
@@ -896,6 +908,11 @@ fn stale_job_cannot_commit_an_outcome_against_a_new_transferring_claim() {
         .unwrap()
         .pop()
         .unwrap();
+    assert!(
+        store
+            .mark_submitted("old", old.claim_generation, NOW)
+            .unwrap()
+    );
     let mut patch = TransitionPatch::new(NOW);
     patch.last_error_kind = Some(ErrorKind::Conflict);
     patch.next_attempt_at = Some(NOW);
@@ -908,6 +925,12 @@ fn stale_job_cannot_commit_an_outcome_against_a_new_transferring_claim() {
         .unwrap()
         .pop()
         .unwrap();
+    assert!(
+        store
+            .mark_submitted("new", current.claim_generation, NOW)
+            .unwrap()
+    );
+    let current = store.get(queued.id).unwrap().unwrap();
     assert!(matches!(
         store.report_external_outcome(&old, ExternalOutcome::Uploaded(TransitionPatch::new(NOW))),
         Err(StoreError::Conflict {
@@ -1138,6 +1161,12 @@ fn r2_2_non_holder_can_only_report_external_outcomes() {
         .unwrap()
         .pop()
         .unwrap();
+    assert!(
+        extension
+            .mark_submitted("os-job", claim.claim_generation, NOW)
+            .unwrap()
+    );
+    let claim = holder.get(item.id).unwrap().unwrap();
     assert!(matches!(
         extension.transition_guarded(&claim, Cancelled, TransitionPatch::new(NOW)),
         Err(StoreError::LeaseLost)
@@ -1252,4 +1281,56 @@ fn r2_4_r2_5_v3_upgrade_preserves_pending_rescans_and_engine_generation() {
         )
         .unwrap();
     assert_eq!(heartbeat, 0);
+}
+
+#[test]
+fn ios_v6_migration_preserves_legacy_submissions_and_allows_absent_locators() {
+    let db = TestDb::new();
+    let raw = Connection::open(db.path()).unwrap();
+    for schema in [
+        include_str!("schema_v1.sql"),
+        include_str!("schema_v2.sql"),
+        include_str!("schema_v3.sql"),
+        include_str!("schema_v4.sql"),
+        include_str!("schema_v5.sql"),
+        include_str!("schema_v6.sql"),
+    ] {
+        raw.execute_batch(schema).unwrap();
+    }
+    raw.execute("INSERT INTO schema_version VALUES (6)", [])
+        .unwrap();
+    raw.execute(
+        "INSERT INTO store_identity (id, device_id) VALUES (1, ?1)",
+        [Uuid::from_u128(23).to_string()],
+    )
+    .unwrap();
+    let id = Uuid::from_u128(24).to_string();
+    let at = timestamp(NOW).unwrap();
+    raw.execute(
+        "INSERT INTO items (id, source_kind, source_id, source_size, source_mtime,
+            local_sha256, remote_path, state, executor, external_job_id, claim_generation,
+            claimed_at, created_at, updated_at)
+         VALUES (?1, 'photokit', 'asset', 1, ?2, ?3, 'device/asset', 'transferring',
+                 'external', 'legacy-job', 4, ?2, ?2, ?2)",
+        params![id, at, HASH.to_string()],
+    )
+    .unwrap();
+    raw.execute("INSERT INTO external_jobs VALUES ('legacy-job', ?1)", [&id])
+        .unwrap();
+    drop(raw);
+
+    let store = Store::open(db.path()).unwrap();
+    let locator: Option<String> = store
+        .conn
+        .query_row(
+            "SELECT source_locator FROM items WHERE id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(locator, None);
+    assert_eq!(
+        store.external_candidates().unwrap(),
+        vec![("legacy-job".into(), 4)]
+    );
 }

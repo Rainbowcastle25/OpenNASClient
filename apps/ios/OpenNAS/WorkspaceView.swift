@@ -432,9 +432,9 @@ private struct VerifiedBackupsView: View {
     }
 
     private func metadata(for item: FfiWorkspaceItem) -> PhotoResource? {
-        guard let id = UUID(uuidString: item.id), let account = model.account,
+        guard let account = model.account,
               let storage = try? SharedStorage().forAccount(account.id) else { return nil }
-        return try? storage.read(PhotoResource.self, from: storage.file(id, in: storage.assets))
+        return try? PhotoResource.decodeLocator(item, legacyStorage: storage)
     }
 
     private func restore(_ item: FfiWorkspaceItem, resource: PhotoResource) async {

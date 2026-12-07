@@ -14,6 +14,17 @@ enum PhotoUploadAvailability {
             && candidate.percentEncodedPath.hasPrefix(scope.percentEncodedPath)
     }
 
+    static func isEnabled(for destination: NASDestination) -> Bool {
+        #if compiler(>=6.3) && OPENNAS_PHOTOKIT_SDK && OPENNAS_APP_GROUP && !targetEnvironment(simulator)
+        if #available(iOS 27, *),
+           PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized,
+           contains(destination.endpoint) {
+            return PHPhotoLibrary.shared().uploadJobExtensionEnabled
+        }
+        #endif
+        return false
+    }
+
     static func enable(for destination: NASDestination) -> Bool {
         #if compiler(>=6.3) && OPENNAS_PHOTOKIT_SDK && OPENNAS_APP_GROUP && !targetEnvironment(simulator)
         if #available(iOS 27, *),

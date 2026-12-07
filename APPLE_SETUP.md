@@ -2,18 +2,18 @@
 
 P3-3 targets iOS and iPadOS 26.0 or later. The ad hoc–signed simulator build uses the app container and its own Keychain.
 
-PR #2 previously built the app and extension entry point and passed four Swift tests on Xcode 26.3. The account-scoped storage and background reconciliation changes still need a simulator CI run. The PhotoKit job code and signed App Group configuration require a device build.
+PR #2 built the baseline app and extension entry point and passed four Swift tests on Xcode 26.3. The P3-3F changes have generated Swift bindings on Linux and await simulator CI. The PhotoKit job implementation needs the iOS 27 SDK to compile and a signed device build for validation.
 
-| Feature | Implemented | Compiled | Simulator-tested | Unverified on device |
+| Feature | Implemented | Compiled on Apple SDK | Simulator-tested | Unverified on device |
 | --- | --- | --- | --- | --- |
-| File Workspace on iPhone and iPad, HTTPS browsing and inspector | Yes | Baseline CI | Live browsing and navigation pending | Layout, Dynamic Type and VoiceOver |
-| Account-scoped Keychain and SQLite, authenticated transfer requests | Yes | Baseline CI for Keychain and requests. Account changes pending | Baseline Keychain and request tests passed. Account isolation tests pending | Shared device access group and account switching |
-| Streaming Photos scan and Verified-only counts | Yes | Baseline CI | Fake-library scan and Verified-only tests passed | Real library resources and iCloud downloads |
-| Background URLSession and reconciliation | Yes | Baseline CI. Account routing pending | Export cleanup tests pending. OS transfer path pending | Suspension, relaunch and large file exports |
-| iOS 27 PhotoKit upload extension | Yes | Entry point only on Xcode 26.3. PhotoKit APIs pending Xcode 27 | Job cap and acknowledgement tests pending. PhotoKit requires a device | Registration, scheduling, response handling and acknowledgement |
-| Background verification | Yes | Baseline CI | Pending | BGProcessingTask launch and expiration |
-| Restore verified media with creation date and location | Yes | Baseline CI | Pending | Photos import and metadata fidelity |
-| App Group database and upload plan handoff | Yes | Device configuration pending | App-container storage tests pending | Cross-process storage and locking |
+| File Workspace on iPhone and iPad, HTTPS browsing and inspector | Yes | Baseline app | Live browsing and navigation pending | Layout, Dynamic Type and VoiceOver |
+| Account-scoped Keychain and SQLite, authenticated transfer requests | Yes | Baseline Keychain and request builder | Baseline Keychain and request tests passed. Account isolation and P3-3F pending | Shared Keychain access group and account switching |
+| Streaming Photos scan, locator persistence and Verified-only counts | Yes | Baseline scan and status | Baseline fake-library scan and Verified-only tests passed. Locator test pending | Real library resources and iCloud downloads |
+| Background URLSession handoff and reconciliation | Yes | Baseline URLSession path | Redirect, journal retry, handoff, export cleanup and drain tests added. CI pending | Suspension, relaunch, task identity and large exports |
+| iOS 27 PhotoKit upload extension | Yes | Entry point on Xcode 26.3. Job APIs pending Xcode 27 | Fake job cap, submission and acknowledgement tests await CI | Registration, job creation, wake timing and acknowledgement |
+| Background verification and authenticated readback | Yes | Baseline BGProcessingTask integration | Rust readback passed on Linux. Apple execution pending | BGProcessingTask launch, readback and expiration |
+| Restore verified media with creation date and location | Yes | Baseline restore path | Photos import pending | Photos import and metadata fidelity |
+| App Group database and upload plan handoff | Yes | Signed build pending | Account storage and journal tests await CI | Cross-process storage and locking |
 
 ## Simulator build
 
@@ -52,12 +52,16 @@ Keep development certificates and profiles in Xcode. CI signing stays disabled. 
 ## Gate D checklist
 
 - [ ] Enable the PhotoKit extension with full library access and inspect the job lifecycle in Resource Upload Test Mode.
-- [ ] Confirm Apple accepts the configured base and that the NAS honors WebDAV conditional PUT. Use a direct collection URL and check redirects with both Apple-managed upload APIs.
-- [ ] Check acknowledgement, lost callbacks, 412 conflicts and authentication failures. PhotoKit exposes terminal state, headers and sanitized errors. URLSession supplies the HTTP status.
+- [ ] Confirm Apple accepts the configured base and that the NAS honors WebDAV conditional PUT. Use a direct collection URL. Exercise a redirect and confirm that an observed URLSession redirect fails the claim and displays the alert.
+- [ ] Check acknowledgement, lost callbacks, 412 conflicts and authentication failures. Compare PhotoKit's terminal state, headers and sanitized error with the server log. Check whether the iOS 27 SDK exposes the final response URL. Where PhotoKit provides only the requested destination, verify that Rust compares bytes at the planned path without claiming ownership.
+- [ ] Switch Photos access from Full to Limited with a staged PhotoKit plan. Confirm Rust releases the unsubmitted claim and the next pass can queue it in URLSession. Leave submitted jobs active for reconciliation.
+- [ ] Let the PhotoKit extension return `.completed` with an empty queue, then stage a resource. Confirm the next eligible maintenance pass after the two-minute grace period releases the unsubmitted plan and stages it in URLSession if Photos has not picked it up.
 - [ ] Switch NAS usernames with uploads active and check that callbacks update the submitting account. Reopen that account and verify the uploaded items.
-- [ ] Back up a large video (> 4 GiB) with URLSession while the app is suspended. Confirm the relaunch hook records completion and removes the export.
+- [ ] Back up a large video (> 4 GiB) with URLSession while the app is suspended. Confirm the task identifier maps to the original claim after relaunch, a missing task stays plausible until delegate events drain, and the export is removed after a durable outcome. Check recovery when delivery or journal writing is interrupted.
 - [ ] Verify OS trust for the NAS. Use a publicly trusted certificate or install and trust your NAS CA on the device. Both background executors use system trust.
 - [ ] Check App Group database locking, shared Keychain access after first unlock and BGProcessingTask verification when the app is suspended.
 - [ ] Restore a photo, video, and RAW image. Check creation date and location in Photos. Live Photo resources are backed up individually. A paired video is restored as a video. Adjustment sidecars have no standalone Photos import.
 
 The Photos screen scans available resources when you start a run. The OS can finish submitted uploads after you pause the queue. Pausing stops submissions and cancels the current scan. Verification still has to complete before an upload appears as backed up.
+
+Use a direct WebDAV collection. The OS can send upload bytes to a redirected destination before the app sees the final URL. OpenNAS fails the affected claim when it observes a change to the destination. PhotoKit documents the requested destination and sanitized errors, with no final response URL. The app sends ambiguous PhotoKit results through Rust readback of the planned path. [Background upload strategy](docs/decisions/0005-ios-background-upload-feasibility.md#amendment-1-2026-12-07-after-the-p3-3-review)

@@ -57,17 +57,32 @@ impl ExternalReporter {
         &self,
         job_id: String,
         generation: i64,
-        status: u16,
-        etag: Option<String>,
+        outcome: FfiExternalOutcome,
     ) -> Result<(), FfiError> {
         let reporter = Arc::clone(&self.reporter);
         self.runtime
             .dispatch(async move {
-                reporter
-                    .report_external_outcome(&job_id, generation, status, etag)
-                    .await?;
+                match outcome {
+                    FfiExternalOutcome::Http { status, etag } => {
+                        reporter
+                            .report_external_outcome(&job_id, generation, status, etag)
+                            .await?;
+                    }
+                    FfiExternalOutcome::Redirected => {
+                        reporter
+                            .report_external_redirect(&job_id, generation)
+                            .await?;
+                    }
+                }
                 Ok(())
             })
+            .await
+    }
+
+    pub async fn mark_submitted(&self, job_id: String, generation: i64) -> Result<bool, FfiError> {
+        let reporter = Arc::clone(&self.reporter);
+        self.runtime
+            .dispatch(async move { Ok(reporter.mark_submitted(&job_id, generation).await?) })
             .await
     }
 }

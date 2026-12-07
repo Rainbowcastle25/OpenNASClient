@@ -1,7 +1,7 @@
 import Foundation
 
 enum AppIssue: Error {
-    case invalidServer, keychain, sharedContainer, invalidRequest, sourceUnavailable, restoreUnavailable
+    case invalidServer, keychain, sharedContainer, invalidRequest, sourceUnavailable, restoreUnavailable, submissionRefused
     /// A Security framework failure, with its OSStatus for diagnostics (never contains secrets).
     case keychainStatus(OSStatus)
 }
@@ -68,6 +68,7 @@ struct SharedStorage: Sendable {
     private var profile: URL { root.appendingPathComponent("account.json") }
     var photos: URL { root.appendingPathComponent("photo-plans", isDirectory: true) }
     var completions: URL { root.appendingPathComponent("account-upload-completions", isDirectory: true) }
+    private var submissions: URL { root.appendingPathComponent("urlsession-submissions", isDirectory: true) }
     var exports: URL { root.appendingPathComponent("upload-exports", isDirectory: true) }
     var assets: URL { root.appendingPathComponent("asset-metadata", isDirectory: true) }
 
@@ -94,7 +95,9 @@ struct SharedStorage: Sendable {
         values.isExcludedFromBackup = true
         try directory.setResourceValues(values)
         root = directory
-        try FileManager.default.createDirectory(at: completions, withIntermediateDirectories: true)
+        for subdirectory in [completions, submissions] {
+            try FileManager.default.createDirectory(at: subdirectory, withIntermediateDirectories: true)
+        }
     }
 
     private init(root: URL) { self.root = root }
@@ -176,14 +179,23 @@ struct SharedStorage: Sendable {
         exports.appendingPathComponent(id.uuidString.lowercased())
     }
 
-    func cleanExports(activeJobIDs: Set<String>, claimedJobIDs: Set<String>) throws {
-        let entries = try FileManager.default.contentsOfDirectory(at: exports, includingPropertiesForKeys: nil)
-        for path in entries {
-            let name = path.lastPathComponent
-            if let id = UUID(uuidString: name), name == id.uuidString.lowercased(),
-               !activeJobIDs.contains(name), !claimedJobIDs.contains(name) {
-                try delete(path)
-            }
+    private func submissionFile(_ taskID: Int) -> URL {
+        submissions.appendingPathComponent(String(taskID)).appendingPathExtension("json")
+    }
+
+    func writeSubmission(_ submission: UploadSubmission, taskID: Int) throws {
+        try write(submission, to: submissionFile(taskID))
+    }
+
+    func submission(_ taskID: Int) throws -> UploadSubmission? {
+        guard let value = try read(UploadSubmission.self, from: submissionFile(taskID)),
+              value.exportName == value.identity.jobKey, NASAccount.isValidID(value.accountID) else { return nil }
+        return value
+    }
+
+    func deleteSubmission(_ taskID: Int, matching identity: TransferIdentity) throws {
+        if try submission(taskID)?.identity == identity {
+            try delete(submissionFile(taskID))
         }
     }
 }

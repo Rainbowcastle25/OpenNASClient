@@ -43,6 +43,7 @@ UPDATE items SET
     external_job_id = CASE :to
         WHEN 'queued' THEN NULL WHEN 'transferring' THEN :external_job_id ELSE external_job_id
     END,
+    external_submitted = 0,
     owned_remote = CASE
         WHEN :to = 'queued' THEN 0
         WHEN :from = 'transferring' AND :to = 'uploaded' THEN 1

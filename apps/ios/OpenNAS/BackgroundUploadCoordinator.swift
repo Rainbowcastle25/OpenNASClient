@@ -1,50 +1,81 @@
 import Foundation
+import OSLog
 
-struct UploadCompletion: Codable {
-    let accountID: String
-    let identity: TransferIdentity
-    let status: UInt16
+private struct SessionCompletion: Sendable {
+    let taskID: Int
+    let taskDescription: String?
+    let requestIdentity: TransferIdentity?
+    let requestAccountID: String?
+    let requestURL: URL?
+    let responseURL: URL?
+    let status: UInt16?
     let etag: String?
 
-    func reconcile(in storage: SharedStorage, journal: URL, report: () async throws -> Void) async throws {
-        try await report()
-        // A terminal callback releases the export once Rust has accepted its outcome.
-        // Keep the journal until deletion succeeds so relaunch can retry cleanup.
-        try storage.delete(storage.export(identity.jobID))
-        try storage.delete(journal)
+    func journal(in storage: SharedStorage) throws {
+        let submission = try storage.submission(taskID)
+        let account: String
+        let identity: TransferIdentity
+        let plannedURL: URL
+        if let submission, submission.agrees(with: requestIdentity, description: taskDescription),
+           requestAccountID == nil || requestAccountID == submission.accountID {
+            account = submission.accountID
+            identity = submission.identity
+            plannedURL = submission.plannedURL
+        } else {
+            // Tasks created by the previous app version have request headers
+            // but no local submission record.
+            guard let requestAccountID, let requestIdentity, let requestURL else { return }
+            account = requestAccountID
+            identity = requestIdentity
+            plannedURL = requestURL
+        }
+        try storage.recordOutcome(.terminal(
+            accountID: account, identity: identity, plannedURL: plannedURL, responseURL: responseURL,
+            status: status, etag: etag, taskID: taskID
+        ))
     }
 }
 
 final class BackgroundSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     var didComplete: (@Sendable () -> Void)?
     var didFinishEvents: (@Sendable () -> Void)?
+    private let lock = NSLock()
+    private var pending: [Int: SessionCompletion] = [:]
+    private let logger = Logger(subsystem: "com.example.opennas", category: "UploadJournal")
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let request = task.originalRequest, let identity = TransferIdentity(request),
-              let accountID = TransferPlanRequestBuilder.accountID(in: request) else { return }
+        let request = task.originalRequest
         let response = task.response as? HTTPURLResponse
-        let status: UInt16
-        if error == nil, let response, response.url == request.url, let code = UInt16(exactly: response.statusCode) {
-            status = code
-        } else {
-            // A transfer with no authoritative HTTP response is retryable in Rust.
-            status = 503
-        }
-        let completion = UploadCompletion(
-            accountID: accountID, identity: identity, status: status,
-            etag: (200..<300).contains(status) ? response?.value(forHTTPHeaderField: "ETag") : nil
+        let status = error == nil ? response.flatMap { UInt16(exactly: $0.statusCode) } : nil
+        let completion = SessionCompletion(
+            taskID: task.taskIdentifier, taskDescription: task.taskDescription,
+            requestIdentity: request.flatMap { TransferIdentity($0) },
+            requestAccountID: request.flatMap { TransferPlanRequestBuilder.accountID(in: $0) },
+            requestURL: request?.url,
+            responseURL: task.response?.url, status: status, etag: response?.value(forHTTPHeaderField: "ETag")
         )
-        if let storage = try? SharedStorage() {
-            try? storage.write(completion, to: storage.file(identity.jobID, in: storage.completions))
+        lock.lock()
+        pending[completion.taskID] = completion
+        lock.unlock()
+        do {
+            try flush()
+        } catch {
+            // Keep the callback in memory for a subsequent drain. The export
+            // and claim remain protected by the on-disk submission.
+            logger.error("Could not persist a background upload outcome")
         }
         didComplete?()
     }
 
-    func urlSession(
-        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
+    func flush() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !pending.isEmpty else { return }
+        let storage = try SharedStorage()
+        for id in Array(pending.keys) {
+            try pending[id]?.journal(in: storage)
+            pending[id] = nil
+        }
     }
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
@@ -52,10 +83,29 @@ final class BackgroundSessionDelegate: NSObject, URLSessionTaskDelegate, @unchec
     }
 }
 
+struct UploadReporterCache<Reporter> {
+    let open: (NASAccount, SharedStorage) async throws -> Reporter
+    private var reporters: [String: Reporter] = [:]
+
+    init(open: @escaping (NASAccount, SharedStorage) async throws -> Reporter) {
+        self.open = open
+    }
+
+    mutating func reporter(for account: NASAccount, storage: SharedStorage) async throws -> Reporter {
+        if let reporter = reporters[account.id] { return reporter }
+        let reporter = try await open(account, storage)
+        reporters[account.id] = reporter
+        return reporter
+    }
+}
+
 @MainActor
 final class BackgroundUploadCoordinator {
     static var sessionID: String { (Bundle.main.bundleIdentifier ?? "com.example.opennas") + ".webdav" }
     private let delegate = BackgroundSessionDelegate()
+    private var drain = BackgroundEventDrain()
+    private var finishingEvents: UInt?
+    private(set) var eventsPersisted = false
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.background(withIdentifier: Self.sessionID)
         config.sessionSendsLaunchEvents = true
@@ -71,66 +121,141 @@ final class BackgroundUploadCoordinator {
         delegate.didFinishEvents = onEventsFinished
     }
 
-    func restoreSession() { _ = session }
+    func restoreSession() {
+        drain.begin()
+        finishingEvents = nil
+        eventsPersisted = false
+        _ = session
+    }
+
+    func finishedReceivingEvents() async throws {
+        finishingEvents = drain.generation
+        try await flushOutcomes()
+    }
+
+    private func flushOutcomes() async throws {
+        let finishing = finishingEvents
+        try await Task.detached { [delegate] in try delegate.flush() }.value
+        if let finishing, finishing == finishingEvents {
+            drain.finish(finishing)
+            eventsPersisted = true
+            finishingEvents = nil
+        }
+    }
 
     func reconcile(
-        engine: MobileEngine, account: NASAccount, storage: SharedStorage, shared: SharedStorage
+        engine: MobileEngine, account: NASAccount, storage: SharedStorage, shared: SharedStorage,
+        allowReadback: Bool, redirected: () -> Void
     ) async throws -> Int {
         // Fence missing-job recovery against claims made after the OS snapshot.
         let candidates = try await engine.externalCandidates()
         let tasks = await session.allTasks
-        let liveTasks = tasks.compactMap { task -> (accountID: String, jobID: String)? in
+        let liveTasks = try tasks.compactMap { task -> (accountID: String, jobID: String)? in
+            let requestIdentity = task.originalRequest.flatMap { TransferIdentity($0) }
+            if let submission = try shared.submission(task.taskIdentifier),
+               submission.agrees(with: requestIdentity, description: task.taskDescription) {
+                return (submission.accountID, submission.identity.jobKey)
+            }
             guard let request = task.originalRequest,
                   let accountID = TransferPlanRequestBuilder.accountID(in: request),
-                  let identity = TransferIdentity(request) else { return nil }
-            return (accountID, identity.jobKey)
+                  let requestIdentity else { return nil }
+            return (accountID, requestIdentity.jobKey)
         }
-        let taskIDs = liveTasks.filter { $0.accountID == account.id }.map { $0.jobID }
-        let photoPlans = try storage.files(in: storage.photos)
-        let photoIDs = Set(photoPlans.map { $0.0.uuidString.lowercased() })
+        let taskIDs = Set(liveTasks.filter { $0.accountID == account.id }.map { $0.jobID })
+        let photoIDs = Set(try storage.files(in: storage.photos).map { $0.0.uuidString.lowercased() })
 
-        try await reconcileCompletions(shared: shared)
-        let activeIDs = Set(taskIDs).union(photoIDs)
-        _ = try await engine.reconcileExternal(candidates: candidates, activeJobIds: Array(activeIDs))
+        let deferred = try await reconcileCompletions(
+            shared: shared, selected: (account.id, engine), allowReadback: allowReadback, redirected: redirected
+        )
+        let knownJobs = taskIDs.union(photoIDs).union(deferred)
+        let plausible = drain.plausibleJobs(live: knownJobs, awaitingEvents: Set(candidates.map(\.jobId)))
+        _ = try await engine.reconcileExternal(candidates: candidates, activeJobIds: Array(plausible))
+
         let stillClaimed = Set(try await engine.externalCandidates().map(\.jobId))
-        try storage.cleanExports(activeJobIDs: activeIDs, claimedJobIDs: stillClaimed)
-        // Expired handoffs stop occupying app queue capacity even if PhotoKit
-        // was disabled and never came back to process them.
-        for (id, path) in photoPlans where !stillClaimed.contains(id.uuidString.lowercased()) {
-            try storage.delete(path)
-        }
-        return Set(liveTasks.map { $0.jobID }).union(photoIDs.intersection(stillClaimed)).count
+        let otherAccounts = Set(liveTasks.filter { $0.accountID != account.id }.map { $0.jobID })
+        return stillClaimed.union(otherAccounts).count
     }
 
-    func reconcileCompletions(shared: SharedStorage) async throws {
+    func reconcileCompletions(
+        shared: SharedStorage, selected: (id: String, engine: MobileEngine)? = nil,
+        allowReadback: Bool = false, redirected: () -> Void
+    ) async throws -> Set<String> {
+        try await flushOutcomes()
+        var deferred: Set<String> = []
+        var cache = UploadReporterCache<ExternalReporter> { account, storage in
+            try await Task.detached {
+                try ExternalReporter.open(dbPath: storage.database.path, config: account.destination.config)
+            }.value
+        }
         for (id, path) in try shared.files(in: shared.completions) {
             guard let completion = try shared.read(UploadCompletion.self, from: path),
                   completion.identity.jobID == id,
                   let account = try shared.account(completion.accountID) else { continue }
             let storage = try shared.forAccount(account.id)
-            let reporter = try ExternalReporter.open(dbPath: storage.database.path, config: account.destination.config)
-            try await completion.reconcile(in: storage, journal: path) {
-                try await reporter.reportExternalOutcome(
-                    jobId: completion.identity.jobKey, generation: completion.identity.generation,
-                    status: completion.status, etag: completion.etag
-                )
+            let jobID = completion.identity.jobKey
+            let generation = completion.identity.generation
+            if let outcome = completion.engineOutcome {
+                let reporter = try await cache.reporter(for: account, storage: storage)
+                try await completion.reconcile(in: storage, shared: shared, journal: path) {
+                    try await reporter.reportExternalOutcome(jobId: jobID, generation: generation, outcome: outcome)
+                }
+                if completion.redirected == true { redirected() }
+            } else if let selected, selected.id == account.id {
+                if allowReadback {
+                    try await completion.reconcile(in: storage, shared: shared, journal: path) {
+                        try await selected.engine.reportExternalIndeterminate(jobId: jobID, generation: generation)
+                    }
+                } else {
+                    deferred.insert(jobID)
+                }
             }
         }
+        return deferred
+    }
+
+    func photoBacklog(
+        engine: MobileEngine, storage: SharedStorage, usePhotoKit: Bool, allowTimedFallback: Bool
+    ) async throws -> (usePhotoKit: Bool, planned: Int) {
+        let submitted = Set(try await engine.externalCandidates().map(\.jobId))
+        let now = Date()
+        let plans = try storage.files(in: storage.photos).compactMap { id, file -> (PhotoUploadPlan, URL)? in
+            guard let plan = try storage.read(PhotoUploadPlan.self, from: file), plan.jobID == id,
+                  !submitted.contains(id.uuidString.lowercased()) else { return nil }
+            return (plan, file)
+        }
+        let usePhotoKit = usePhotoKit && !(allowTimedFallback && plans.contains { $0.0.needsFallback(at: now) })
+        guard !usePhotoKit else { return (true, plans.count) }
+
+        for (plan, file) in plans {
+            let jobID = plan.jobID.uuidString.lowercased()
+            if try await engine.releaseUnsubmitted(jobId: jobID, generation: plan.generation) {
+                try storage.delete(file)
+            } else if !(try await engine.externalCandidates().contains { $0.jobId == jobID }) {
+                // A stale plan may already have expired or completed. Recheck
+                // for a submission that raced the release before discarding it.
+                try storage.delete(file)
+            }
+        }
+        return (false, 0)
     }
 
     func submit(
-        _ item: FfiWorkspaceItem, resource: PhotoResource, engine: MobileEngine,
+        _ item: FfiWorkspaceItem, resource: PhotoResource, engine: MobileEngine, shared: SharedStorage,
         storage: SharedStorage, usePhotoKit: Bool, account: NASAccount, credentials: NASCredentials
     ) async throws -> Bool {
         try Task.checkCancellation()
         let jobID = UUID()
+        let jobKey = jobID.uuidString.lowercased()
         let plan: FfiTransferPlan
         do {
-            plan = try await engine.planExternal(itemId: item.id, jobId: jobID.uuidString.lowercased())
+            plan = try await engine.planExternal(itemId: item.id, jobId: jobKey)
         } catch FfiError.Operation(kind: .notFound, message: _) {
             // Rust may have verified a duplicate or excluded an item that's not yet due.
             return false
         }
+        let file = storage.export(jobID)
+        var task: URLSessionUploadTask?
+        var identity: TransferIdentity?
         do {
             try Task.checkCancellation()
             guard try storage.queueEnabled() else { throw CancellationError() }
@@ -139,30 +264,49 @@ final class BackgroundUploadCoordinator {
                     PhotoUploadPlan(jobID: jobID, plan: plan, asset: resource),
                     to: storage.file(jobID, in: storage.photos)
                 )
-            } else {
-                let request = try TransferPlanRequestBuilder().request(
-                    for: plan, jobID: jobID, accountID: account.id, credentials: credentials
-                )
-                let file = storage.export(jobID)
+                return true
+            }
+            let request = try TransferPlanRequestBuilder().request(
+                for: plan, jobID: jobID, accountID: account.id, credentials: credentials
+            )
+            guard let claim = TransferIdentity(request), let url = request.url else { throw AppIssue.invalidRequest }
+            identity = claim
+            do {
                 try await PhotoKitLibrary().export(resource, to: file)
+            } catch {
                 try Task.checkCancellation()
-                guard try storage.queueEnabled() else { throw CancellationError() }
-                let upload = session.uploadTask(with: request, fromFile: file)
+                throw AppIssue.sourceUnavailable
+            }
+            try Task.checkCancellation()
+            guard try storage.queueEnabled() else { throw CancellationError() }
+            let upload = session.uploadTask(with: request, fromFile: file)
+            upload.taskDescription = jobKey
+            task = upload
+            let submitted = try await handOffUpload {
+                try shared.writeSubmission(
+                    UploadSubmission(accountID: account.id, identity: claim, plannedURL: url,
+                                     exportName: file.lastPathComponent),
+                    taskID: upload.taskIdentifier
+                )
+            } fence: {
+                try await engine.markSubmitted(jobId: jobKey, generation: plan.claimGeneration)
+            } resume: {
+                drain.begin()
                 upload.resume()
             }
+            guard submitted else { throw AppIssue.submissionRefused }
             return true
-        } catch is CancellationError {
-            let candidate = FfiExternalCandidate(jobId: jobID.uuidString.lowercased(), generation: plan.claimGeneration)
-            _ = try await engine.reconcileExternal(candidates: [candidate], activeJobIds: [])
-            try storage.delete(storage.export(jobID))
-            throw CancellationError()
         } catch {
-            // Allocation succeeded in Rust but we never submitted the request to the OS.
-            // Route the failure through the engine's retry budget and remove the private export.
-            try await engine.reportExternalOutcome(jobId: jobID.uuidString.lowercased(),
-                                                   generation: plan.claimGeneration, status: 503, etag: nil)
-            try storage.delete(storage.export(jobID))
-            return false
+            // This task was never resumed. A cancellation callback can only
+            // race with release of the unsubmitted claim, which Rust ignores.
+            task?.cancel()
+            _ = try await engine.releaseUnsubmitted(jobId: jobKey, generation: plan.claimGeneration)
+            if let task, let identity { try shared.deleteSubmission(task.taskIdentifier, matching: identity) }
+            try storage.delete(file)
+            if error is CancellationError { throw error }
+            if case AppIssue.submissionRefused = error { return false }
+            if case AppIssue.sourceUnavailable = error { return false }
+            throw error
         }
     }
 }

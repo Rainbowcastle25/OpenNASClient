@@ -14,8 +14,8 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::{
-    BackupError, CancellationToken, Engine, EngineConfig, ExternalReporter, ItemId, RestoreRequest,
-    RestoreSelection,
+    BackupError, CancellationToken, Engine, EngineConfig, ExternalReporter, ItemId, PrehashedAsset,
+    RestoreRequest, RestoreSelection,
     testing::{FakeTransport, Fault, Gate, Operation},
 };
 
@@ -29,11 +29,14 @@ async fn prehashed_assets_share_planning_and_are_reserved_for_the_external_execu
     let hash = hash_reader(ORIGINAL, 256).unwrap().0;
     let enqueue = |kind: &str, id: &str, name: &'static str| {
         f.engine.enqueue_prehashed(
-            kind.into(),
-            id.into(),
-            ORIGINAL.len() as u64,
-            f.engine.clock.now(),
-            hash,
+            PrehashedAsset {
+                source_kind: kind.into(),
+                source_id: id.into(),
+                source_locator: None,
+                size: ORIGINAL.len() as u64,
+                mtime: f.engine.clock.now(),
+                hash,
+            },
             name,
         )
     };
@@ -86,11 +89,14 @@ async fn credential_free_reporting_fences_callbacks_and_defers_conflict_readback
     engine.start().await.unwrap();
     let id = engine
         .enqueue_prehashed(
-            "photo".into(),
-            "asset".into(),
-            ORIGINAL.len() as u64,
-            OffsetDateTime::UNIX_EPOCH,
-            hash_reader(ORIGINAL, 256).unwrap().0,
+            PrehashedAsset {
+                source_kind: "photo".into(),
+                source_id: "asset".into(),
+                source_locator: None,
+                size: ORIGINAL.len() as u64,
+                mtime: OffsetDateTime::UNIX_EPOCH,
+                hash: hash_reader(ORIGINAL, 256).unwrap().0,
+            },
             "asset.jpg",
         )
         .await
@@ -110,11 +116,23 @@ async fn credential_free_reporting_fences_callbacks_and_defers_conflict_readback
     let reporter_for_other_destination = reporter("other");
     assert!(matches!(
         reporter_for_other_destination
-            .report_external_outcome("os-job", plan.claim_generation, 201, None)
+            .mark_submitted("os-job", plan.claim_generation)
             .await,
         Err(BackupError::DestinationMismatch)
     ));
     let reporter = reporter("iPhone");
+    assert!(
+        reporter
+            .mark_submitted("os-job", plan.claim_generation)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        reporter_for_other_destination
+            .report_external_outcome("os-job", plan.claim_generation, 201, None)
+            .await,
+        Err(BackupError::DestinationMismatch)
+    ));
     reporter
         .report_external_outcome("os-job", plan.claim_generation + 1, 201, None)
         .await
@@ -156,16 +174,25 @@ async fn credential_free_reporting_fences_callbacks_and_defers_conflict_readback
 
     let id = engine
         .enqueue_prehashed(
-            "photo".into(),
-            "second-asset".into(),
-            ORIGINAL.len() as u64,
-            OffsetDateTime::UNIX_EPOCH,
-            hash_reader(ORIGINAL, 256).unwrap().0,
+            PrehashedAsset {
+                source_kind: "photo".into(),
+                source_id: "second-asset".into(),
+                source_locator: None,
+                size: ORIGINAL.len() as u64,
+                mtime: OffsetDateTime::UNIX_EPOCH,
+                hash: hash_reader(ORIGINAL, 256).unwrap().0,
+            },
             "second.jpg",
         )
         .await
         .unwrap();
     let original = engine.plan_external(id, "conflicted-job").await.unwrap();
+    assert!(
+        engine
+            .mark_submitted("conflicted-job", original.claim_generation)
+            .await
+            .unwrap()
+    );
     dav.seed_href(original.url.path().into(), DIFFERENT);
     reporter
         .report_external_outcome("conflicted-job", original.claim_generation, 412, None)
@@ -876,6 +903,12 @@ async fn external_plan_and_success_are_credential_free_and_job_scoped() {
     let f = Fixture::new().await;
     let id = f.enqueue("photo.jpg", ORIGINAL).await;
     let plan = f.engine.plan_external(id, "job-1").await.unwrap();
+    assert!(
+        f.engine
+            .mark_submitted("job-1", plan.claim_generation)
+            .await
+            .unwrap()
+    );
     assert_eq!(plan.transfer_id, id);
     assert_eq!(plan.method, "PUT");
     assert!(plan.url.username().is_empty() && plan.url.password().is_none());
@@ -929,6 +962,12 @@ async fn external_conflict_compares_bytes_and_rejects_stale_job_reuse() {
     let id = f.enqueue("photo.jpg", ORIGINAL).await;
     let path = f.path(id).await;
     let first = f.engine.plan_external(id, "job-1").await.unwrap();
+    assert!(
+        f.engine
+            .mark_submitted("job-1", first.claim_generation)
+            .await
+            .unwrap()
+    );
     f.dav.seed(&path, DIFFERENT);
     f.engine
         .report_external_outcome("job-1", first.claim_generation, 412, None)
@@ -945,6 +984,12 @@ async fn external_conflict_compares_bytes_and_rejects_stale_job_reuse() {
         Err(BackupError::Store(StoreError::DuplicateItem))
     ));
     let second = f.engine.plan_external(id, "job-2").await.unwrap();
+    assert!(
+        f.engine
+            .mark_submitted("job-2", second.claim_generation)
+            .await
+            .unwrap()
+    );
     f.engine
         .report_external_outcome("job-1", first.claim_generation, 201, None)
         .await
@@ -1001,6 +1046,12 @@ async fn timed_out_external_job_replans_a_foreign_destination_before_retrying() 
     let id = f.enqueue("photo.jpg", ORIGINAL).await;
     let original = f.path(id).await;
     let expired = f.engine.plan_external(id, "expired").await.unwrap();
+    assert!(
+        f.engine
+            .mark_submitted("expired", expired.claim_generation)
+            .await
+            .unwrap()
+    );
     f.dav.seed(&original, DIFFERENT);
     f.engine.clock.advance(Duration::days(8));
     f.engine
@@ -1216,7 +1267,13 @@ async fn f5_recovery_checks_final_write_intent_before_exhausting_attempts() {
 async fn f6_scheduler_expires_external_claim_without_restart() {
     let f = Fixture::new().await;
     let id = f.enqueue("photo.jpg", ORIGINAL).await;
-    f.engine.plan_external(id, "expired").await.unwrap();
+    let plan = f.engine.plan_external(id, "expired").await.unwrap();
+    assert!(
+        f.engine
+            .mark_submitted("expired", plan.claim_generation)
+            .await
+            .unwrap()
+    );
     f.engine.clock.advance(Duration::days(8));
     f.run().await;
     assert_eq!(f.engine.item(id).await.unwrap().state, Interrupted);
@@ -1297,9 +1354,27 @@ async fn r2_9_f6_reconciles_only_the_job_generations_in_the_snapshot() {
     let active = f.enqueue("active.jpg", ORIGINAL).await;
     let newer = f.enqueue("newer.jpg", ORIGINAL).await;
     let old = f.engine.plan_external(missing, "missing").await.unwrap();
+    assert!(
+        f.engine
+            .mark_submitted("missing", old.claim_generation)
+            .await
+            .unwrap()
+    );
     let plan = f.engine.plan_external(active, "active").await.unwrap();
+    assert!(
+        f.engine
+            .mark_submitted("active", plan.claim_generation)
+            .await
+            .unwrap()
+    );
     let snapshot = f.engine.external_candidates().await.unwrap();
-    f.engine.plan_external(newer, "newer").await.unwrap();
+    let plan = f.engine.plan_external(newer, "newer").await.unwrap();
+    assert!(
+        f.engine
+            .mark_submitted("newer", plan.claim_generation)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         f.engine
             .reconcile_external(&snapshot, &["active".to_owned()])
@@ -1436,6 +1511,12 @@ async fn r2_1_delayed_external_callback_preserves_the_foreign_replacement() {
         let id = f.enqueue("photo.jpg", ORIGINAL).await;
         let path = f.path(id).await;
         let plan = f.engine.plan_external(id, "job").await.unwrap();
+        assert!(
+            f.engine
+                .mark_submitted("job", plan.claim_generation)
+                .await
+                .unwrap()
+        );
         f.dav.seed(&path, ORIGINAL);
         f.dav.seed(&path, DIFFERENT);
         let extension = f.another_engine();
@@ -1689,10 +1770,22 @@ async fn r2_6_reconcile_does_not_expire_jobs_planned_after_the_snapshot() {
     let f = Fixture::new().await;
     let older = f.enqueue("old.jpg", ORIGINAL).await;
     let newer = f.enqueue("new.jpg", DIFFERENT).await;
-    f.engine.plan_external(older, "old").await.unwrap();
+    let plan = f.engine.plan_external(older, "old").await.unwrap();
+    assert!(
+        f.engine
+            .mark_submitted("old", plan.claim_generation)
+            .await
+            .unwrap()
+    );
     let candidates = f.engine.external_candidates().await.unwrap();
     assert_eq!(candidates.len(), 1);
-    f.engine.plan_external(newer, "new").await.unwrap();
+    let plan = f.engine.plan_external(newer, "new").await.unwrap();
+    assert!(
+        f.engine
+            .mark_submitted("new", plan.claim_generation)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         f.engine.reconcile_external(&candidates, &[]).await.unwrap(),
         1
@@ -1751,4 +1844,179 @@ async fn r2_3_lost_move_duplicate_verifies_despite_failed_temp_cleanup() {
     f.engine.clock.advance(Duration::seconds(2));
     f.run().await;
     assert!(f.dav.bytes(&temp).is_none());
+}
+
+#[tokio::test]
+async fn ios_planned_claims_are_fenced_and_can_be_released_without_an_attempt() {
+    let f = Fixture::new().await;
+    let id = f.enqueue("fence.jpg", ORIGINAL).await;
+    let expired = f.engine.plan_external(id, "expired-plan").await.unwrap();
+    f.engine.clock.advance(Duration::days(8));
+    assert!(!ios_mark(&f.engine, "expired-plan", expired.claim_generation).await);
+
+    let plan = f.engine.plan_external(id, "paused-plan").await.unwrap();
+    assert!(f.engine.external_candidates().await.unwrap().is_empty());
+    assert_eq!(
+        f.engine
+            .reconcile_external(&[("paused-plan".into(), plan.claim_generation)], &[])
+            .await
+            .unwrap(),
+        0
+    );
+    f.engine
+        .report_external_outcome("paused-plan", plan.claim_generation, 201, None)
+        .await
+        .unwrap();
+    assert_eq!(f.engine.item(id).await.unwrap().state, Transferring);
+    f.engine
+        .db(|store| store.set_paused_reason(Some(ErrorKind::StorageFull)))
+        .await
+        .unwrap();
+    assert!(!ios_mark(&f.engine, "paused-plan", plan.claim_generation).await);
+    assert!(!ios_release(&f.engine, "paused-plan", plan.claim_generation + 1).await);
+    assert!(ios_release(&f.engine, "paused-plan", plan.claim_generation).await);
+    let released = f.engine.item(id).await.unwrap();
+    assert_eq!((released.state, released.attempt), (Queued, 0));
+
+    f.engine.resume().await.unwrap();
+    let replacement = f
+        .engine
+        .plan_external(id, "replacement-plan")
+        .await
+        .unwrap();
+    assert!(!ios_mark(&f.engine, "paused-plan", plan.claim_generation).await);
+    assert!(!ios_mark(&f.engine, "replacement-plan", plan.claim_generation).await);
+    assert!(ios_mark(&f.engine, "replacement-plan", replacement.claim_generation).await);
+    assert!(!ios_mark(&f.engine, "replacement-plan", replacement.claim_generation).await);
+    assert!(!ios_release(&f.engine, "replacement-plan", replacement.claim_generation).await);
+    assert_eq!(
+        f.engine.external_candidates().await.unwrap(),
+        vec![("replacement-plan".into(), replacement.claim_generation)]
+    );
+}
+
+#[tokio::test]
+async fn ios_indeterminate_readback_accepts_only_matching_bytes() {
+    for found in [None, Some(DIFFERENT), Some(ORIGINAL)] {
+        let f = Fixture::new().await;
+        let id = f.enqueue("indeterminate.jpg", ORIGINAL).await;
+        let plan = f.engine.plan_external(id, "os-job").await.unwrap();
+        assert!(ios_mark(&f.engine, "os-job", plan.claim_generation).await);
+        if let Some(bytes) = found {
+            f.dav.seed_href(plan.url.path().into(), bytes);
+        }
+        ios_indeterminate(&f.engine, plan.claim_generation).await;
+        let item = f.engine.item(id).await.unwrap();
+        if found == Some(ORIGINAL) {
+            assert!(!item.owned_remote);
+            assert_eq!(
+                f.engine
+                    .verify_pending(CancellationToken::new())
+                    .await
+                    .unwrap()
+                    .verified,
+                1
+            );
+        } else {
+            assert_eq!(
+                (item.state, item.last_error_kind),
+                (Interrupted, Some(ErrorKind::Transient))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn ios_indeterminate_readback_pauses_on_storage_or_authentication_errors() {
+    for kind in [ErrorKind::StorageFull, ErrorKind::AuthRequired] {
+        let f = Fixture::new().await;
+        let id = f.enqueue("paused.jpg", ORIGINAL).await;
+        let plan = f.engine.plan_external(id, "os-job").await.unwrap();
+        assert!(ios_mark(&f.engine, "os-job", plan.claim_generation).await);
+        f.dav.inject(Operation::Stat, 1, Fault::Error(kind));
+        ios_indeterminate(&f.engine, plan.claim_generation).await;
+        assert_eq!(f.engine.status().await.unwrap().paused_reason, Some(kind));
+        assert_eq!(f.engine.item(id).await.unwrap().attempt, 0);
+    }
+}
+
+#[tokio::test]
+async fn ios_asset_locator_is_persisted_with_enqueue() {
+    let f = Fixture::new().await;
+    let id = ios_enqueue(&f.engine, "locator", "locator.jpg").await;
+    let locator = f
+        .engine
+        .db(move |store| Ok(store.get(id)?.unwrap().source_locator))
+        .await
+        .unwrap();
+    assert_eq!(locator.as_deref(), Some("opaque Photokit locator"));
+}
+
+#[tokio::test]
+async fn ios_external_cursor_survives_a_duplicate_leaving_the_previous_page() {
+    let f = Fixture::new().await;
+    for (id, name) in [
+        ("one", "one.jpg"),
+        ("two", "two.jpg"),
+        ("three", "three.jpg"),
+    ] {
+        ios_enqueue(&f.engine, id, name).await;
+    }
+    let first = ios_page(&f.engine, None, 1).await[0];
+    let plan = f.engine.plan_external(first, "duplicate").await.unwrap();
+    assert!(ios_mark(&f.engine, "duplicate", plan.claim_generation).await);
+    f.dav.seed_href(plan.url.path().into(), ORIGINAL);
+    f.engine
+        .report_external_outcome("duplicate", plan.claim_generation, 412, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.engine
+            .verify_pending(CancellationToken::new())
+            .await
+            .unwrap()
+            .verified,
+        1
+    );
+    let tail = ios_page(&f.engine, Some(first), 2).await;
+    assert_eq!(tail.len(), 2);
+    assert!(tail[0] > first && tail[1] > tail[0]);
+}
+
+async fn ios_mark(engine: &TestEngine, job: &str, generation: i64) -> bool {
+    engine.mark_submitted(job, generation).await.unwrap()
+}
+async fn ios_release(engine: &TestEngine, job: &str, generation: i64) -> bool {
+    engine.release_unsubmitted(job, generation).await.unwrap()
+}
+async fn ios_indeterminate(engine: &TestEngine, generation: i64) {
+    engine
+        .report_external_indeterminate("os-job", generation)
+        .await
+        .unwrap();
+}
+async fn ios_enqueue(engine: &TestEngine, source_id: &str, name: &str) -> ItemId {
+    engine
+        .enqueue_prehashed(
+            PrehashedAsset {
+                source_kind: "photokit".into(),
+                source_id: source_id.into(),
+                source_locator: Some("opaque Photokit locator".into()),
+                size: ORIGINAL.len() as u64,
+                mtime: engine.clock.now(),
+                hash: hash_reader(ORIGINAL, 256).unwrap().0,
+            },
+            name,
+        )
+        .await
+        .unwrap()
+}
+async fn ios_page(engine: &TestEngine, after: Option<ItemId>, limit: u32) -> Vec<ItemId> {
+    engine
+        .external_eligible(after, limit)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|item| item.id)
+        .collect()
 }

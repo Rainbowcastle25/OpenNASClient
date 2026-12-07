@@ -23,6 +23,12 @@ pub struct TransferPlan {
     pub headers: [(&'static str, String); 2],
 }
 
+enum ReportedOutcome {
+    Http(u16, Option<String>),
+    Indeterminate,
+    Redirected,
+}
+
 /// Records OS completions without acquiring the engine lock or contacting the NAS.
 #[derive(Debug)]
 pub struct ExternalReporter {
@@ -59,11 +65,31 @@ impl ExternalReporter {
             .report_outcome(
                 job_id,
                 claim_generation,
-                status,
-                etag,
+                ReportedOutcome::Http(status, etag),
                 &self.base_url,
                 async |_| None,
             )
+            .await
+    }
+    pub async fn report_external_redirect(
+        &self,
+        job_id: &str,
+        generation: i64,
+    ) -> Result<(), BackupError> {
+        self.engine
+            .report_outcome(
+                job_id,
+                generation,
+                ReportedOutcome::Redirected,
+                &self.base_url,
+                async |_| None,
+            )
+            .await
+    }
+
+    pub async fn mark_submitted(&self, job_id: &str, generation: i64) -> Result<bool, BackupError> {
+        self.engine
+            .mark_external_submitted(job_id, generation, &self.base_url)
             .await
     }
 }
@@ -198,12 +224,54 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         self.report_outcome(
             job_id,
             claim_generation,
-            status,
-            etag,
+            ReportedOutcome::Http(status, etag),
             self.transport.base_url(),
             async |item| Some(self.destination(item).await),
         )
         .await
+    }
+
+    pub async fn mark_submitted(&self, job_id: &str, generation: i64) -> Result<bool, BackupError> {
+        self.mark_external_submitted(job_id, generation, self.transport.base_url())
+            .await
+    }
+
+    pub async fn release_unsubmitted(
+        &self,
+        job_id: &str,
+        generation: i64,
+    ) -> Result<bool, BackupError> {
+        self.ensure_lease().await?;
+        let now = self.clock.now();
+        let job_id = job_id.to_owned();
+        self.db(move |store| store.release_unsubmitted(&job_id, generation, now))
+            .await
+    }
+
+    pub async fn report_external_indeterminate(
+        &self,
+        job_id: &str,
+        generation: i64,
+    ) -> Result<(), BackupError> {
+        self.report_outcome(
+            job_id,
+            generation,
+            ReportedOutcome::Indeterminate,
+            self.transport.base_url(),
+            async |item| Some(self.destination(item).await),
+        )
+        .await
+    }
+
+    pub async fn external_eligible(
+        &self,
+        after: Option<ItemId>,
+        limit: u32,
+    ) -> Result<Vec<ItemRecord>, BackupError> {
+        self.ensure_lease().await?;
+        let now = self.clock.now();
+        self.db(move |store| store.external_eligible(after, now, limit.min(1_000)))
+            .await
     }
 
     pub(crate) async fn expire_external(&self) -> Result<usize, BackupError> {
@@ -238,12 +306,33 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
 }
 
 impl<T, C: Clock, J: JitterRng> Engine<T, C, J> {
+    async fn mark_external_submitted(
+        &self,
+        job_id: &str,
+        generation: i64,
+        base_url: &Url,
+    ) -> Result<bool, BackupError> {
+        let destination = self.fingerprint_for(base_url)?;
+        let now = self.clock.now();
+        let job_id = job_id.to_owned();
+        self.db(move |store| {
+            if !store.destination_matches(destination)? {
+                return Err(StoreError::DestinationMismatch);
+            }
+            store.mark_submitted(&job_id, generation, now)
+        })
+        .await
+        .map_err(|error| match error {
+            BackupError::Store(StoreError::DestinationMismatch) => BackupError::DestinationMismatch,
+            other => other,
+        })
+    }
+
     async fn report_outcome(
         &self,
         job_id: &str,
         claim_generation: i64,
-        status: u16,
-        etag: Option<String>,
+        reported: ReportedOutcome,
         base_url: &Url,
         readback: impl AsyncFnOnce(&ItemRecord) -> Option<Result<Destination, BackupError>>,
     ) -> Result<(), BackupError> {
@@ -264,8 +353,8 @@ impl<T, C: Clock, J: JitterRng> Engine<T, C, J> {
             return Err(BackupError::DestinationMismatch);
         }
         let now = self.clock.now();
-        let outcome = match status {
-            200..=299 => {
+        let outcome = match reported {
+            ReportedOutcome::Http(200..=299, etag) => {
                 let mut patch = TransitionPatch::new(now);
                 patch.etag = etag
                     .as_deref()
@@ -274,7 +363,7 @@ impl<T, C: Clock, J: JitterRng> Engine<T, C, J> {
                 patch.final_etag = patch.etag.clone().filter(|tag| !tag.starts_with("W/"));
                 ExternalOutcome::Uploaded(patch)
             }
-            412 => match readback(&item).await {
+            ReportedOutcome::Http(412, _) => match readback(&item).await {
                 Some(Ok(Destination::Equal(entry))) => ExternalOutcome::Duplicate {
                     at: now,
                     etag: entry.etag,
@@ -304,7 +393,20 @@ impl<T, C: Clock, J: JitterRng> Engine<T, C, J> {
                     }
                 }
             },
-            _ => self.external_error(&item, ErrorKind::from_http_status(status)),
+            ReportedOutcome::Http(status, _) => {
+                self.external_error(&item, ErrorKind::from_http_status(status))
+            }
+            ReportedOutcome::Redirected => self.external_error(&item, ErrorKind::Permanent),
+            ReportedOutcome::Indeterminate => match readback(&item).await {
+                Some(Ok(Destination::Equal(entry))) => ExternalOutcome::Duplicate {
+                    at: now,
+                    etag: entry.etag,
+                },
+                Some(Err(error)) if error.kind().pauses_queue() => {
+                    self.external_error(&item, error.kind())
+                }
+                _ => self.external_error(&item, ErrorKind::Transient),
+            },
         };
         let result = self
             .db(move |store| store.report_external_outcome(&item, outcome))

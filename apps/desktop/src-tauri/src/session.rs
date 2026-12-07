@@ -417,6 +417,7 @@ mod tests {
             id: Uuid::new_v4(),
             source_kind: "file".into(),
             source_id: "sample.txt".into(),
+            source_locator: None,
             source_size: 0,
             source_mtime: now,
             created_at: now,

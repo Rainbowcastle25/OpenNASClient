@@ -294,6 +294,12 @@ async fn r2_9_f1_docker_preserves_replacement_before_the_external_callback() {
             .await
             .unwrap();
         let plan = engine.plan_external(id, "fixture-job").await.unwrap();
+        assert!(
+            engine
+                .mark_submitted("fixture-job", plan.claim_generation)
+                .await
+                .unwrap()
+        );
         let path = f
             .store("backup.db")
             .get(id)

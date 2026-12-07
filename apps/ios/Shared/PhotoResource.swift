@@ -39,6 +39,24 @@ struct PhotoResource: Codable, Equatable, Sendable {
     var sourceID: String { "\(assetID)|\(type)|\(ordinal)" }
     var mtime: Int64 { Int64((modifiedAt ?? createdAt ?? .distantPast).timeIntervalSince1970.rounded(.down)) }
 
+    func encodeLocator() throws -> String {
+        String(decoding: try JSONEncoder().encode(self), as: UTF8.self)
+    }
+
+    static func decodeLocator(_ item: FfiWorkspaceItem, legacyStorage: SharedStorage) throws -> Self? {
+        let resource: Self?
+        if let locator = item.sourceLocator {
+            resource = try JSONDecoder().decode(Self.self, from: Data(locator.utf8))
+        } else if let id = UUID(uuidString: item.id) {
+            // Rows migrated from schema 6 can still have a legacy sidecar.
+            resource = try legacyStorage.read(Self.self, from: legacyStorage.file(id, in: legacyStorage.assets))
+        } else {
+            resource = nil
+        }
+        guard let resource, resource.sourceID == item.sourceId else { return nil }
+        return resource
+    }
+
     func resolve() throws -> PHAssetResource {
         let assets = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil)
         guard let asset = assets.firstObject, asset.modificationDate == modifiedAt else {

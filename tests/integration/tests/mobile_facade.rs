@@ -8,7 +8,8 @@ use std::{
 use opennas_core::state::BackupState;
 use opennas_integration_tests::{DEADLINE, Environment};
 use opennas_mobile::{
-    ExternalReporter, FfiExternalCandidate, FfiServerConfig, FfiTrustConfig, MobileEngine,
+    ExternalReporter, FfiExternalCandidate, FfiExternalOutcome, FfiServerConfig, FfiTrustConfig,
+    MobileEngine,
 };
 use opennas_storage::Store;
 use reqwest::{Method, Url, header::ETAG};
@@ -51,10 +52,28 @@ async fn mobile_facade_hashes_an_asset_and_verifies_the_external_upload() {
         }
         let hash = hasher.finish().unwrap();
         assert_eq!(hash.size, asset.len() as u64);
+        assert!(matches!(
+            mobile
+                .enqueue_asset(
+                    "photo".into(),
+                    "synthetic-asset".into(),
+                    "opaque locator".into(),
+                    hash.size,
+                    0,
+                    "malformed".into(),
+                    "IMG 1.jpg".into(),
+                )
+                .await,
+            Err(opennas_mobile::FfiError::Operation {
+                kind: opennas_mobile::FfiErrorKind::InvalidInput,
+                ..
+            })
+        ));
         let id = mobile
             .enqueue_asset(
                 "photo".into(),
                 "synthetic-asset".into(),
+                "opaque locator".into(),
                 hash.size,
                 0,
                 hash.sha256_hex.clone(),
@@ -63,10 +82,23 @@ async fn mobile_facade_hashes_an_asset_and_verifies_the_external_upload() {
             .await
             .unwrap();
         assert_eq!(mobile.status().await.unwrap().counts_by_state["queued"], 1);
+        let eligible = mobile.external_eligible(None, 1).await.unwrap();
+        assert_eq!(eligible[0].id, id);
+        assert_eq!(
+            eligible[0].source_locator.as_deref(),
+            Some("opaque locator")
+        );
         let plan = mobile
             .plan_external(id.clone(), "mobile-os-job".into())
             .await
             .unwrap();
+        let reporter = ExternalReporter::open(db_path.clone(), config).unwrap();
+        assert!(
+            reporter
+                .mark_submitted("mobile-os-job".into(), plan.claim_generation)
+                .await
+                .unwrap()
+        );
         let candidates = mobile.external_candidates().await.unwrap();
         assert_eq!(
             candidates,
@@ -104,13 +136,14 @@ async fn mobile_facade_hashes_an_asset_and_verifies_the_external_upload() {
             .headers()
             .get(ETAG)
             .map(|tag| tag.to_str().unwrap().to_owned());
-        let reporter = ExternalReporter::open(db_path.clone(), config).unwrap();
         reporter
             .report_external_outcome(
                 "mobile-os-job".into(),
                 plan.claim_generation,
-                response.status().as_u16(),
-                etag,
+                FfiExternalOutcome::Http {
+                    status: response.status().as_u16(),
+                    etag,
+                },
             )
             .await
             .unwrap();
