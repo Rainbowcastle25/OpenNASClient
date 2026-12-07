@@ -74,4 +74,5 @@ jobs:
         run: |
           xcodebuild -project apps/ios/OpenNAS.xcodeproj -scheme OpenNAS \
             -destination "platform=iOS Simulator,id=$IOS_SIMULATOR_UDID" \
-            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test
+            -parallel-testing-enabled NO \
+            CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= test

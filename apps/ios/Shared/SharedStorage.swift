@@ -2,6 +2,8 @@ import Foundation
 
 enum AppIssue: Error {
     case invalidServer, keychain, sharedContainer, invalidRequest, sourceUnavailable, restoreUnavailable
+    /// A Security framework failure, with its OSStatus for diagnostics (never contains secrets).
+    case keychainStatus(OSStatus)
 }
 
 enum SharedConfiguration {

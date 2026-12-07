@@ -279,7 +279,7 @@ final class WorkspaceModel {
         case FfiError.Operation(kind: .forbidden, message: _): return "Access to this NAS collection was denied."
         case FfiError.Operation(kind: .invalidInput, message: _), AppIssue.invalidServer:
             return "Enter a valid HTTPS WebDAV collection."
-        case AppIssue.keychain: return "NAS credentials are unavailable. Check Settings and try again."
+        case AppIssue.keychain, AppIssue.keychainStatus: return "NAS credentials are unavailable. Check Settings and try again."
         case AppIssue.restoreUnavailable: return "This resource could not be imported into Photos."
         case AppIssue.sourceUnavailable: return "This Photos resource is no longer available."
         default: return "The operation could not finish. Check the NAS connection and try again."

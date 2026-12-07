@@ -57,6 +57,6 @@ struct KeychainStore {
     }
 
     private func check(_ status: OSStatus) throws {
-        guard status == errSecSuccess else { throw AppIssue.keychain }
+        guard status == errSecSuccess else { throw AppIssue.keychainStatus(status) }
     }
 }
