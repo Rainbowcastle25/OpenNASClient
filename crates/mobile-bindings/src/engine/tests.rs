@@ -25,9 +25,9 @@ async fn fake_session(dav: FakeTransport) -> Arc<Session<FakeTransport>> {
         device_label: "iPhone".into(),
         ..EngineConfig::default()
     };
-    let engine = Engine::new(store, dav, SystemClock, RandomJitter, config);
+    let engine = Engine::new(store, dav.clone(), SystemClock, RandomJitter, config);
     engine.start().await.unwrap();
-    Arc::new(Session::new(engine))
+    Arc::new(Session::new(engine, dav))
 }
 
 #[test]
@@ -89,6 +89,8 @@ async fn session_requires_recovery_and_surfaces_engine_lock_and_destination_erro
     assert_eq!(status.backed_up, 0);
     assert_eq!(status.counts_by_state.len(), 9);
     assert!(status.counts_by_state.values().all(|&count| count == 0));
+    assert!(contender.verified_items(0).await.unwrap().is_empty());
+    assert!(contender.external_queue(false, 0).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -140,7 +142,7 @@ async fn fake_transport_exercises_hash_metadata_plan_and_verified_status() {
         .await
         .unwrap();
     assert_eq!(session.status().await.unwrap().backed_up, 0);
-    assert_eq!(session.run_until_idle(&runtime).await.unwrap().verified, 1);
+    assert_eq!(session.run(&runtime, true).await.unwrap().verified, 1);
     assert_eq!(session.status().await.unwrap().backed_up, 1);
 }
 
@@ -161,11 +163,11 @@ async fn cancel_run_settles_claim_and_the_next_run_gets_a_fresh_token() {
     let running = tokio::spawn({
         let session = Arc::clone(&session);
         let runtime = Arc::clone(&runtime);
-        async move { session.run_until_idle(&runtime).await }
+        async move { session.run(&runtime, false).await }
     });
     gate.reached().await;
     assert_eq!(
-        session.run_until_idle(&runtime).await,
+        session.run(&runtime, false).await,
         Err(FfiError::RunInProgress)
     );
     session.cancel_run().unwrap();
@@ -174,6 +176,18 @@ async fn cancel_run_settles_claim_and_the_next_run_gets_a_fresh_token() {
         session.status().await.unwrap().counts_by_state["interrupted"],
         1
     );
-    assert_eq!(session.run_until_idle(&runtime).await.unwrap().verified, 1);
+    assert_eq!(session.run(&runtime, false).await.unwrap().verified, 1);
     assert_eq!(session.status().await.unwrap().backed_up, 1);
+}
+
+#[tokio::test]
+async fn browse_validates_folder_hrefs() {
+    let session = fake_session(FakeTransport::default()).await;
+    assert!(
+        session
+            .browse(Some("/dav/test/.opennas/".into()))
+            .await
+            .is_err()
+    );
+    assert!(session.browse(Some("/dav/outside/".into())).await.is_err());
 }

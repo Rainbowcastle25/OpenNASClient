@@ -1,4 +1,4 @@
-name: iOS bindings
+name: iOS simulator
 
 on:
   push:
@@ -31,12 +31,15 @@ jobs:
   bindings:
     runs-on: macos-15
     timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
       - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - run: brew install xcodegen
       - name: Audit first-party Rust for unsafe
         run: |
           if grep -REn --include='*.rs' '(^|[^[:alnum:]_])unsafe([^[:alnum:]_]|$)' crates/mobile-bindings; then
@@ -45,5 +48,30 @@ jobs:
             test "$?" -eq 1
           fi
       - name: Build XCFramework and generate Swift bindings
+        id: bindings
         run: scripts/build-ios-bindings.sh
-      # TODO(P3-3): Run the unsigned xcodebuild simulator tests once apps/ios exists.
+      - name: Generate Xcode project
+        env:
+          IOS_BINDINGS_DIR: ${{ steps.bindings.outputs.bindings_dir }}
+        run: apps/ios/generate-project.sh "$IOS_BINDINGS_DIR"
+      - name: Select an iPhone simulator
+        id: simulator
+        run: |
+          udid="$(xcrun simctl list devices available -j | jq -er '
+            [.devices | to_entries[]
+              | select(.key | startswith("com.apple.CoreSimulator.SimRuntime.iOS-"))
+              | (.key | capture("iOS-(?<major>[0-9]+)-(?<minor>[0-9]+)")) as $runtime
+              | select(($runtime.major | tonumber) >= 26)
+              | .value[]
+              | select(.isAvailable and (.name | startswith("iPhone")))
+              | {version: [$runtime.major, $runtime.minor] | map(tonumber), name, udid}]
+            | sort_by(.version, .name) | last | .udid
+          ')"
+          printf 'udid=%s\n' "$udid" >> "$GITHUB_OUTPUT"
+      - name: Build and test the unsigned app
+        env:
+          IOS_SIMULATOR_UDID: ${{ steps.simulator.outputs.udid }}
+        run: |
+          xcodebuild -project apps/ios/OpenNAS.xcodeproj -scheme OpenNAS \
+            -destination "platform=iOS Simulator,id=$IOS_SIMULATOR_UDID" \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test

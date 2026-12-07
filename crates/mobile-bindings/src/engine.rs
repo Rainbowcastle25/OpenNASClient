@@ -23,6 +23,7 @@ pub struct MobileEngine {
     runtime: Arc<MobileRuntime>,
     starting: tokio::sync::Mutex<()>,
     session: OnceLock<Arc<Session<WebDavTransport>>>,
+    records: Arc<Mutex<Option<Store>>>,
 }
 
 #[uniffi::export]
@@ -42,6 +43,7 @@ impl MobileEngine {
             runtime: MobileRuntime::new()?,
             starting: tokio::sync::Mutex::new(()),
             session: OnceLock::new(),
+            records: Arc::default(),
         }))
     }
 
@@ -49,6 +51,25 @@ impl MobileEngine {
         self: Arc<Self>,
         username: String,
         password: String,
+    ) -> Result<(), FfiError> {
+        self.start_session_inner(username, password, false).await
+    }
+
+    pub async fn connect_session(
+        self: Arc<Self>,
+        username: String,
+        password: String,
+    ) -> Result<(), FfiError> {
+        self.start_session_inner(username, password, true).await
+    }
+}
+
+impl MobileEngine {
+    async fn start_session_inner(
+        self: Arc<Self>,
+        username: String,
+        password: String,
+        check_destination: bool,
     ) -> Result<(), FfiError> {
         let credentials = Credentials {
             username,
@@ -63,6 +84,9 @@ impl MobileEngine {
                 }
                 let transport = WebDavTransport::new(self.config.clone(), credentials)
                     .map_err(BackupError::from)?;
+                if check_destination {
+                    transport.list_base(1).await.map_err(BackupError::from)?;
+                }
                 let db_path = self.db_path.clone();
                 let store = tokio::task::spawn_blocking(move || Store::open(db_path))
                     .await
@@ -73,15 +97,19 @@ impl MobileEngine {
                     device_label: self.config.device_label.clone(),
                     ..EngineConfig::default()
                 };
-                let engine = Engine::new(store, transport, SystemClock, RandomJitter, config);
+                let engine =
+                    Engine::new(store, transport.clone(), SystemClock, RandomJitter, config);
                 engine.start().await?;
                 self.session
-                    .set(Arc::new(Session::new(engine)))
+                    .set(Arc::new(Session::new(engine, transport)))
                     .map_err(|_| FfiError::SessionAlreadyStarted)
             })
             .await
     }
+}
 
+#[uniffi::export]
+impl MobileEngine {
     pub async fn status(&self) -> Result<FfiStatus, FfiError> {
         let session = self.session()?;
         self.runtime
@@ -105,7 +133,7 @@ impl MobileEngine {
     }
 
     pub async fn run_until_idle(&self) -> Result<FfiRunSummary, FfiError> {
-        self.session()?.run_until_idle(&self.runtime).await
+        self.session()?.run(&self.runtime, false).await
     }
 
     pub fn cancel_run(&self) -> Result<(), FfiError> {
@@ -113,16 +141,7 @@ impl MobileEngine {
     }
 
     pub async fn verify_pending(&self) -> Result<FfiRunSummary, FfiError> {
-        let session = self.session()?;
-        self.runtime
-            .dispatch(async move {
-                Ok(session
-                    .engine
-                    .verify_pending(CancellationToken::new())
-                    .await?
-                    .into())
-            })
-            .await
+        self.session()?.run(&self.runtime, true).await
     }
 
     pub async fn sweep_temp(&self) -> Result<u64, FfiError> {
@@ -266,13 +285,15 @@ fn parse_id(id: &str) -> Result<ItemId, FfiError> {
 #[derive(Debug)]
 struct Session<T> {
     engine: Engine<T, SystemClock, RandomJitter>,
+    transport: T,
     active_run: Mutex<Option<CancellationToken>>,
 }
 
 impl<T: Transport + 'static> Session<T> {
-    fn new(engine: Engine<T, SystemClock, RandomJitter>) -> Self {
+    fn new(engine: Engine<T, SystemClock, RandomJitter>, transport: T) -> Self {
         Self {
             engine,
+            transport,
             active_run: Mutex::new(None),
         }
     }
@@ -281,9 +302,10 @@ impl<T: Transport + 'static> Session<T> {
         Ok(self.engine.status().await?.into())
     }
 
-    async fn run_until_idle(
+    async fn run(
         self: &Arc<Self>,
         runtime: &Arc<MobileRuntime>,
+        verify_only: bool,
     ) -> Result<FfiRunSummary, FfiError> {
         let token = CancellationToken::new();
         {
@@ -296,7 +318,15 @@ impl<T: Transport + 'static> Session<T> {
         let run = ActiveRun(Arc::clone(self));
         let _cancel_on_drop = token.clone().drop_guard();
         runtime
-            .dispatch(async move { Ok(run.session().engine.run_until_idle(token).await?.into()) })
+            .dispatch(async move {
+                let engine = &run.session().engine;
+                let summary = if verify_only {
+                    engine.verify_pending(token).await?
+                } else {
+                    engine.run_until_idle(token).await?
+                };
+                Ok(summary.into())
+            })
             .await
     }
 
@@ -364,3 +394,5 @@ impl<T> Drop for ActiveRun<T> {
 
 #[cfg(test)]
 mod tests;
+
+mod workspace;

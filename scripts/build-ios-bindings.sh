@@ -37,3 +37,6 @@ xcodebuild -create-xcframework \
     -output "$output_dir/OpenNASMobile.xcframework"
 
 printf 'XCFramework and Swift sources: %s\n' "$output_dir"
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+    printf 'bindings_dir=%s\n' "$output_dir" >> "$GITHUB_OUTPUT"
+fi

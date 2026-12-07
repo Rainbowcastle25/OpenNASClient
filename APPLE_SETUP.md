@@ -1,28 +1,59 @@
-# Apple setup (do this after getting a paid Apple Developer account)
+# Apple setup
 
-Nothing here blocks development. CI builds an **unsigned simulator** app. Features are labelled as one of: **implemented** (code exists), **compiled** (builds in CI), **simulator-tested** (tests pass on the simulator), or **unverified (requires physical device)**.
+P3-3 targets iOS and iPadOS 26.0 or later. The unsigned simulator build uses the app container and its own Keychain.
 
-## 1. Account and identifiers
-1. Enroll in the Apple Developer Program.
-2. In Certificates, Identifiers & Profiles, create these App IDs (replace `com.example` with your own reverse-DNS prefix):
-   - `com.example.opennas`: main app
-   - `com.example.opennas.background-upload`: PhotoKit background-upload extension
-3. Create the App Group `group.com.example.opennas` and enable it on both IDs. The shared SQLite DB lives there (ADR-0004).
-4. Enable the **Background Modes** capability (background fetch/processing) on the app, and add `BGTaskSchedulerPermittedIdentifiers` to Info.plist (exact values are listed in Phase 3 docs).
-5. Enable **Keychain Sharing** with a shared access group if the extension needs credentials to build `Authorization` headers.
+| Feature | Implemented | Compiled | Simulator-tested | Unverified on device |
+| --- | --- | --- | --- | --- |
+| File Workspace on iPhone and iPad, HTTPS browsing and inspector | Yes | Pending macOS CI | Pending | Layout, Dynamic Type and VoiceOver |
+| Generic-password Keychain and transfer requests | Yes | Pending macOS CI | Tests written | Shared device access group |
+| Streaming Photos scan and Verified-only counts | Yes | Pending macOS CI | Fake-library and state tests written | Real library resources and iCloud downloads |
+| Background URLSession and reconciliation | Yes | Pending macOS CI | Pending | Suspension, relaunch and large file exports |
+| iOS 27 PhotoKit upload extension | Yes | Pending Xcode 27 | Device required | Extension registration, scheduling, response handling and acknowledgement |
+| Background verification | Yes | Pending macOS CI | Pending | BGProcessingTask launch and expiration |
+| Restore verified media with creation date and location | Yes | Pending macOS CI | Pending | Photos import and metadata fidelity |
+| App Group database and upload plan handoff | Yes | Pending signed build | Device required | Cross-process storage and locking |
 
-## 2. Signing
-- Use automatic signing in Xcode with your team for local device builds.
-- Signing in CI stays disabled. A manual `workflow_dispatch` release workflow will be added later, gated on repository secrets you create yourself. Never commit certificates or profiles.
+## Simulator build
 
-## 3. Things to verify on a device (Gate D checklist)
-- [ ] The Xcode 27 "Photos Background Upload" extension template: are there required Info.plist keys (for example a URL base)? Record them in ADR-0005.
-- [ ] `PHPhotoLibrary.setUploadJobExtensionEnabled(true)` succeeds with full library access.
-- [ ] Jobs upload to the NAS WebDAV URL, `If-None-Match: *` is honoured by UGREEN, and acknowledgement frees slots.
-- [ ] Background `URLSession` fallback uploads large videos (> 4 GiB) while the app is suspended.
-- [ ] TLS: OS-managed transfers trust your NAS certificate. If the NAS uses a self-signed certificate, either enable the NAS's Let's Encrypt certificate or install your NAS CA as a configuration profile (Settings → General → About → Certificate Trust Settings). In-app certificate pinning does **not** apply to OS background transfers.
-- [ ] App and extension share the App Group DB without lock errors.
-- [ ] Restore to the Photos library preserves creation date and location.
+On an Apple silicon Mac with Xcode 26 or later and an installed iOS 26 or later simulator runtime, run these commands from the repository root. Substitute the output directory printed by the bindings script and a simulator UDID from the list.
 
-## 4. Simulator-only CI (works today without an account)
-`xcodebuild -scheme OpenNAS -destination 'platform=iOS Simulator,name=iPhone 17' CODE_SIGNING_ALLOWED=NO build test` (added in Phase 3).
+```bash
+brew install xcodegen
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+scripts/build-ios-bindings.sh
+apps/ios/generate-project.sh target/ios-bindings.YOUR_OUTPUT
+xcrun simctl list devices available
+xcodebuild -project apps/ios/OpenNAS.xcodeproj -scheme OpenNAS \
+  -destination 'platform=iOS Simulator,id=YOUR_SIMULATOR_UDID' \
+  -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test
+```
+
+The GitHub Actions job selects an installed iPhone simulator and runs the same test command. It uses Xcode 26.3, which compiles the URLSession fallback and the guarded extension entry point. The PhotoKit job implementation requires Xcode 27.
+
+## Device signing and capabilities
+
+1. In Certificates, Identifiers & Profiles, register `com.example.opennas` for the app and `com.example.opennas.background-upload` for the extension. Use your own prefix and keep the extension ID under the app ID. Update their bundle identifiers in `apps/ios/project.yml`.
+2. Create the App Group `group.com.example.opennas` and enable it on both IDs. Update `OPENNAS_APP_GROUP_ID` in the `Device` build configuration. That configuration sets `OPENNAS_APP_GROUP` and gives both targets the same group entitlements.
+3. Enable Keychain Sharing for both targets. Set `OPENNAS_KEYCHAIN_GROUP` to your shared group, with the `$(AppIdentifierPrefix)` prefix. The default suffix is `com.example.opennas`. Neither the group ID nor the Keychain access group contains a credential.
+4. Enable Background processing on the app. The generated Info.plist permits `$(PRODUCT_BUNDLE_IDENTIFIER).verify`.
+5. Select the `OpenNAS-Device` scheme and set your Apple development team on both targets. Use automatic development signing on the device.
+6. For PhotoKit uploads, use Xcode 27 or later and set `OPENNAS_PHOTOKIT_BASE` to the HTTPS NAS collection or a parent collection when generating the project. Apple's Generic Extension template uses `EXAppExtensionAttributes.EXExtensionPointIdentifier` and a top-level `BackgroundUploadURLBase` for network access validation. The app uses the URLSession fallback on iOS 26, with a limited Photos library, or when the configured destination is outside that base. [Apple PhotoKit documentation](https://developer.apple.com/documentation/photokit/uploading-asset-resources-in-the-background)
+
+```bash
+OPENNAS_PHOTOKIT_BASE='https://nas.example.invalid/webdav/backup/' \
+  apps/ios/generate-project.sh target/ios-bindings.YOUR_OUTPUT
+```
+
+Keep development certificates and profiles in Xcode. CI signing stays disabled. Release signing belongs to a separate manual workflow.
+
+## Gate D checklist
+
+- [ ] Enable the PhotoKit extension with full library access and inspect the job lifecycle in Resource Upload Test Mode.
+- [ ] Confirm Apple accepts the configured base and that the NAS honors WebDAV conditional PUT. Use a direct collection URL and check redirects with both Apple-managed upload APIs.
+- [ ] Check acknowledgement, lost callbacks, 412 conflicts and authentication failures. PhotoKit exposes terminal state, headers and sanitized errors. URLSession supplies the HTTP status.
+- [ ] Back up a large video (> 4 GiB) with URLSession while the app is suspended. Confirm the relaunch hook records completion and removes the export.
+- [ ] Verify OS trust for the NAS. Use a publicly trusted certificate or install and trust your NAS CA on the device. Both background executors use system trust.
+- [ ] Check App Group database locking, shared Keychain access after first unlock and BGProcessingTask verification when the app is suspended.
+- [ ] Restore a photo, video, and RAW image. Check creation date and location in Photos. Live Photo resources are backed up individually. A paired video is restored as a video. Adjustment sidecars have no standalone Photos import.
+
+The Photos screen scans available resources when you start a run. The OS can finish submitted uploads after you pause the queue. Pausing stops submissions and cancels the current scan. Verification still has to complete before an upload appears as backed up.

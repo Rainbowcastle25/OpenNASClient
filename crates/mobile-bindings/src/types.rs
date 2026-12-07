@@ -200,6 +200,32 @@ pub struct FfiTransferPlan {
     pub claim_generation: i64,
 }
 
+#[derive(Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiDirectoryEntry {
+    pub href: String,
+    pub path: String,
+    pub name: String,
+    pub directory: bool,
+    pub bytes: Option<u64>,
+    pub modified_at: Option<i64>,
+}
+
+#[derive(Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiDirectoryListing {
+    pub entries: Vec<FfiDirectoryEntry>,
+    pub skipped_invalid: u64,
+    pub truncated: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWorkspaceItem {
+    pub id: String,
+    pub source_id: String,
+    pub path: String,
+    pub bytes: u64,
+    pub verified_at: Option<i64>,
+}
+
 impl From<TransferPlan> for FfiTransferPlan {
     fn from(plan: TransferPlan) -> Self {
         Self {
