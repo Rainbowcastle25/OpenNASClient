@@ -1,10 +1,12 @@
-//! WebDAV over HTTPS. Backup policy and durable ownership records live in the engine.
+//! WebDAV and companion pairing over HTTPS. Backup policy and durable
+//! ownership records live in the engine.
 
 #![forbid(unsafe_code)]
 
 mod error;
 mod metadata;
 mod multistatus;
+pub mod pair;
 mod tls;
 mod webdav;
 
