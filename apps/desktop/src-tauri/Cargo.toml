@@ -14,12 +14,12 @@ tauri-build = { version = "2.7", features = [] }
 
 [dependencies]
 futures-util.workspace = true
-imagesize = { version = "0.14", default-features = false, features = ["jpeg", "png"] }
+imagesize = { version = "0.15", default-features = false, features = ["jpeg", "png"] }
 opennas-backup = { path = "../../../crates/backup" }
 opennas-core = { path = "../../../crates/core" }
 opennas-protocol = { path = "../../../crates/protocol" }
 opennas-storage = { path = "../../../crates/storage" }
-rfd = "0.17"
+rfd = "0.18"
 rpassword = "7.5"
 serde.workspace = true
 tauri = { version = "2.12", features = [] }
