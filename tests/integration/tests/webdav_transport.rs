@@ -25,18 +25,25 @@ struct Fixture {
     url: Url,
     credentials: Credentials,
     ca_path: PathBuf,
+    leaf_path: PathBuf,
+    certificate_subject: &'static str,
 }
 
 impl Fixture {
-    fn test_root() -> Self {
-        Self::new("", "test")
+    async fn test_root() -> Self {
+        Self::load("", "test").await
     }
 
-    fn other_root() -> Self {
-        Self::new("OTHER_", "other")
+    async fn other_root() -> Self {
+        Self::load("OTHER_", "other").await
     }
 
-    fn new(env_prefix: &str, root: &str) -> Self {
+    async fn load(env_prefix: &str, root: &str) -> Self {
+        #[cfg(feature = "companion-tests")]
+        if env::var_os("OPENNAS_TEST_COMPANION_URL").is_some() {
+            return Self::companion().await;
+        }
+        // Keep the original two isolated, CA-signed roots for Gate B.
         let url = required_env(&format!("OPENNAS_TEST_WEBDAV_{env_prefix}URL"));
         assert_eq!(url, format!("https://127.0.0.1:8443/dav/{root}/"));
         let credentials = Credentials {
@@ -45,10 +52,37 @@ impl Fixture {
                 "OPENNAS_TEST_WEBDAV_{env_prefix}PASSWORD"
             ))),
         };
+        let ca_path = PathBuf::from(required_env("OPENNAS_TEST_CA"));
         Self {
             url: Url::parse(&url).unwrap(),
             credentials,
-            ca_path: PathBuf::from(required_env("OPENNAS_TEST_CA")),
+            leaf_path: ca_path.with_file_name("server.pem"),
+            ca_path,
+            certificate_subject: "CN=localhost",
+        }
+    }
+
+    #[cfg(feature = "companion-tests")]
+    async fn companion() -> Self {
+        use opennas_integration_tests::companion::{Admin, certificate_path, pair_device};
+        use tokio::sync::OnceCell;
+
+        static PAIRED: OnceCell<(Url, Credentials)> = OnceCell::const_new();
+        let (url, credentials) = PAIRED
+            .get_or_init(|| async {
+                let admin = Admin::connected().await;
+                let (link, _) = admin.issue_link().await;
+                let (account, credentials) = pair_device(&link, "Gate P WebDAV transport", 9).await;
+                (account.config.base_url, credentials)
+            })
+            .await;
+        let leaf_path = certificate_path();
+        Self {
+            url: url.clone(),
+            credentials: credentials.clone(),
+            ca_path: leaf_path.clone(),
+            leaf_path,
+            certificate_subject: "CN=OpenNAS Companion",
         }
     }
 
@@ -176,9 +210,8 @@ fn assert_status(error: TransportError, kind: ErrorKind, status: u16) {
 
 #[tokio::test]
 async fn custom_ca_and_pinned_leaf_connect_but_wrong_pin_and_system_roots_fail() {
-    let fixture = Fixture::test_root();
-    let leaf = fixture.ca_path.with_file_name("server.pem");
-    let leaf = CertificateDer::from_pem_slice(&fs::read(leaf).unwrap()).unwrap();
+    let fixture = Fixture::test_root().await;
+    let leaf = CertificateDer::from_pem_slice(&fs::read(&fixture.leaf_path).unwrap()).unwrap();
     let (pin, _) = hash(leaf.as_ref());
     let mut wrong_pin = *pin.as_bytes();
     wrong_pin[0] ^= 1;
@@ -199,7 +232,7 @@ async fn custom_ca_and_pinned_leaf_connect_but_wrong_pin_and_system_roots_fail()
     assert_eq!(error.message.as_str(), "WebDAV server certificate changed");
     let change = error.certificate_change.as_deref().unwrap();
     assert_eq!(change.fingerprint, pin);
-    assert_eq!(change.subject, "CN=localhost");
+    assert_eq!(change.subject, fixture.certificate_subject);
     assert!(change.not_before.ends_with('Z'));
     assert!(change.not_after > change.not_before);
     assert!(!error.to_string().contains(&pin.to_string()));
@@ -217,7 +250,7 @@ async fn custom_ca_and_pinned_leaf_connect_but_wrong_pin_and_system_roots_fail()
 
 #[tokio::test]
 async fn authentication_failure_is_sanitized_and_pauses_the_queue() {
-    let fixture = Fixture::test_root();
+    let fixture = Fixture::test_root().await;
     let password = "wrong-fixture-password";
     let mut credentials = fixture.credentials.clone();
     credentials.password = Secret::new(password.into());
@@ -239,7 +272,7 @@ async fn authentication_failure_is_sanitized_and_pauses_the_queue() {
 
 #[tokio::test]
 async fn lists_foreign_nfd_names_and_uses_their_original_hrefs_for_stat_and_get() {
-    let fixture = Fixture::test_root();
+    let fixture = Fixture::test_root().await;
     fixture
         .in_collection("foreign", async |base| {
             let nfd = base.join("Cafe%CC%81.txt").unwrap();
@@ -275,7 +308,7 @@ async fn lists_foreign_nfd_names_and_uses_their_original_hrefs_for_stat_and_get(
 
 #[tokio::test]
 async fn streams_20_mib_and_never_clobbers_existing_files() {
-    let fixture = Fixture::test_root();
+    let fixture = Fixture::test_root().await;
     fixture
         .in_collection("stream", async |base| {
             let transport =
@@ -406,7 +439,7 @@ async fn streams_20_mib_and_never_clobbers_existing_files() {
 
 #[tokio::test]
 async fn tmpfs_exhaustion_maps_to_storage_full() {
-    let fixture = Fixture::other_root();
+    let fixture = Fixture::other_root().await;
     fixture
         .in_collection("full", async |base| {
             let transport =

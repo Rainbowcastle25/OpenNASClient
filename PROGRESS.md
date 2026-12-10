@@ -277,3 +277,104 @@ An automated Linux WebKit smoke with isolated Secret Service and the loopback Do
 - **iOS (P3-3/P3-3F):** SwiftUI app plus the PhotoKit background-upload extension, Keychain, the URLSession fallback, and Rust-fenced handoffs (ADR-0005 Amendment 1). A Sol High review found 8 confirmed issues, all fixed. **Hosted macOS CI: the XCFramework builds, the app and extension compile, and 18/18 Swift tests pass on the iPhone simulator** (PR #2 at 34e13d2). Merged into `p3-file-workspace`.
 - **Gate C (end-to-end desktop + simulator):** partial. The desktop end-to-end run against the Docker WebDAV server was done manually on Linux (connect, browse, upload, verify, restore). The iOS app is tested at the unit and logic level on the simulator. A simulator end-to-end run against WebDAV isn't automated yet (the next task). Windows desktop runtime is unverified.
 - **Gate D (device + real UGREEN NAS):** pending the owner's Apple Developer account. See the `APPLE_SETUP.md` checklist.
+
+## 2026-12-10 P4-1 pairing contract and pinned client (Sol)
+
+Implemented the shared v1 link and wire types, credential generation, and version compatibility in core. The protocol client checks companion identity over pinned TLS and validates the returned WebDAV account before handing it to the native caller. The initial minimum companion version is `0.1.0`. The core and protocol crates add 18 tests, including property tests and loopback TLS tests.
+
+| Command | Result |
+| --- | --- |
+| `npm ci && npm run build` in `apps/desktop` | Passed. Built the frontend assets required for workspace Clippy. |
+| `mise x rust@1.100.0 -- cargo build -p opennas-protocol` | Passed after resolving dependencies and again after the serde_json update. |
+| `mise x rust@1.100.0 -- cargo fmt --all --check` and `git diff --check` | Passed. |
+| `mise x rust@1.100.0 -- cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed without warnings. Two earlier runs each found one lint that was fixed. |
+| `mise x rust@1.100.0 -- cargo test --locked -p opennas-core -p opennas-protocol` | 59 unit tests and 1 compile-fail doctest passed. 0 failed, 0 ignored. |
+| `mise x rust@1.100.0 -- cargo test --locked` | 157 unit tests passed (61 backup, 39 core, 7 mobile, 21 protocol, 29 storage), plus 1 compile-fail doctest. 0 failed, 0 ignored. |
+| `mise x rust@1.100.0 -- cargo deny check` | Advisories, bans, licenses and sources passed. 29 duplicate-version warnings, 5 unused license allowance or exception warnings, and 3 yanked Serde package warnings. |
+| `mise x rust@1.100.0 -- cargo test -p opennas-integration-tests --locked` with `scripts/webdav-test-env.sh env` and the rootless fixture | 47 passed, 0 failed, 0 ignored, 0 filtered out. |
+| `scripts/webdav-test-env.sh down` | Passed. Removed the loopback fixture container. |
+
+The Docker socket was inaccessible. Compose against rootless Podman rejected the `uid=33` mount option, so the fixture was started directly with Podman using the same pinned Apache image, test configuration, and 64 MiB tmpfs. The fixture initialization set the same ownership inside the container. An initial integration invocation that inherited the default Docker socket stopped after 4 passed and 2 fixture command failures. The complete rerun used the rootless socket for the suite's Compose exec calls.
+
+The first cargo-deny invocation found the tool missing. Cargo-deny 0.22.3 then found two advisories in the previously locked serde_json 1.0.156 (RUSTSEC-2026-0649 and RUSTSEC-2026-0650). The final audit passed after updating serde_json to 1.0.157.
+
+## 2026-12-10 P4-3 desktop paste-link pairing (Sol)
+
+Add NAS opens at launch and from Settings → Connection. Rust reads the clipboard, verifies the companion over pinned TLS, and shows the verified name, address and fingerprint prefix. The mandatory native confirmation precedes credential generation and claim. Pairing and the manual CLI share the same account-scoped credential storage and selection. The app opens the new collection through the existing connect command and preserves the active session if the replacement fails.
+
+The desktop paste action also runs inspection. The webview keeps the clipboard contents out of its input field, and Rust re-reads the link and checks the inspection digest before confirmation. The error notices use actual protocol results. The mockup's sample countdown, alternate fingerprint and copy-update button are omitted. The pairing API does not supply an expiry timestamp or an observed fingerprint, and update instructions depend on the NAS installation.
+
+| Command | Result |
+| --- | --- |
+| `mise x rust@1.100.0 -- npm ci` and `mise x rust@1.100.0 -- npm run check` in `apps/desktop` | Passed. 47 packages installed, 0 vulnerabilities, 0 Svelte errors and 0 Svelte warnings. An earlier Svelte check reported three element-binding warnings that were fixed. |
+| `mise x rust@1.100.0 -- npm run build` in `apps/desktop` | Passed. Built the frontend assets used by the Rust checks. |
+| `mise x rust@1.100.0 -- npm run tauri -- build --debug --no-bundle --ci -- --locked` | Passed. Built the Linux debug application. |
+| `mise x rust@1.100.0 -- cargo fmt --all --check` and `git diff --check` | Passed. |
+| `mise x rust@1.100.0 -- cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed without warnings. |
+| `mise x rust@1.100.0 -- cargo test --locked` | 158 unit tests and 1 compile-fail doctest passed. 0 failed, 0 ignored. |
+| `mise x rust@1.100.0 -- cargo test --locked -p opennas-desktop` | 13 passed, 0 failed, 0 ignored. |
+| `mise x rust@1.100.0 -- cargo deny check` | Advisories, bans, licenses and sources passed with cargo-deny 0.22.3. 29 duplicate-version warnings, 5 unused license allowance or exception warnings, and 3 yanked Serde package warnings. An earlier run rejected the Boost licenses for the two Windows clipboard packages. The final run used exceptions scoped to their locked versions. |
+| `mise x rust@1.100.0 -- cargo check --locked --target x86_64-pc-windows-gnu -p opennas-desktop` | Passed. Windows runtime remains unverified. |
+| `harness check` | Exit 0, UNWIRED in 0 seconds. No configured playtest scenarios. |
+| `python /tmp/opennas-p4-3-frontend-smoke.py apps/desktop/dist` | 4 UI groups passed and 0 failed in headless Chromium with simulated IPC. Covered the first-run route, manual fallback, paste and cancellation, opening the linked workspace, Settings, certificate and expiry errors, and both update notices. |
+
+The manual Linux smoke against a local companion remains pending P4-4. This checkout has no companion server for checking native confirmation, backup, restore and post-revocation authentication end to end.
+
+## 2026-12-10 P4-2 NAS companion service and image (Sol)
+
+Implemented the loopback Rust pairing and admin service, the approved NAS screens, and the unprivileged HTTPS Apache WebDAV image. Device hashes are persisted with the device records so startup can regenerate the Apache password file. The link page’s cancel action consumes the selected token. Apache serves devices’ files as attachments with a sandboxed content policy because WebDAV and the admin app share an origin.
+
+| Command | Result |
+| --- | --- |
+| `npm ci` and `npm run build` in `apps/desktop` | Passed. Built the frontend assets required for workspace Clippy. |
+| `mise x rust@1.100.0 -- cargo fmt --all --check` and `git diff --check` | Both passed. |
+| `mise x rust@1.100.0 -- cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed with 0 warnings. |
+| `mise x rust@1.100.0 -- cargo test --locked` | 177 unit tests passed (61 backup, 19 companion, 40 core, 7 mobile, 21 protocol, 29 storage), plus 1 compile-fail doctest. 0 failed, 0 ignored. |
+| `mise x rust@1.100.0 -- cargo check --locked --target x86_64-pc-windows-gnu --tests -p opennas-companion` | Passed. Cross-compiled the Windows test target for checking. Windows test execution remains unverified. |
+| `mise x rust@1.100.0 -- cargo deny check` with cargo-deny 0.22.3 on PATH | Advisories, bans, licenses and sources passed. 29 duplicate-version warnings, 5 unused license allowance or exception warnings, and 3 yanked Serde package warnings. |
+| `podman build --format=docker --layers -f companion/Dockerfile -t opennas-companion:p4-2 .` | Passed. Docker socket access was denied, so the build and run used rootless Podman. Docker image format preserved the healthcheck. |
+| `podman healthcheck run`, `curl --cacert … --resolve localhost:18443:127.0.0.1 https://localhost:18443/pair/v1/info`, and verified `openssl s_client` piped to `openssl x509 -noout -fingerprint -sha256` | Passed. The internal healthcheck exited 0, HTTPS info returned 200, and the TLS leaf’s SHA-256 matched the admin dashboard. |
+| `uv run --no-project --with /home/rain/dev/fleet/vendor/playtest-harness harness check` | Exit 0, UNWIRED. This checkout has no `tools/playtest/` configuration. |
+| Headless Chromium and curl smoke against the loopback container | 5 groups passed, 0 failed. Covered the source-header replacement, setup and CSS, fingerprint, clipboard, claim and replay, device polling, authenticated WebDAV PROPFIND and PUT/GET, immediate revocation, logout, login, and credential-free logs. |
+| `podman stop`, restart with the same mounts, child shutdown via `podman exec`, and a run with read-only data | 4 checks passed. SIGTERM yielded exit 0, restart kept the leaf and instance ID and rebuilt the revoked device’s empty password file, unexpected Apache exit yielded exit 1, and unwritable data yielded exit 1 with the path and Compose ownership guidance. All test containers were removed. |
+
+An initial image run inherited Apache’s SIGWINCH stop signal. The image now sets SIGTERM explicitly and forwards it to Apache. The first authenticated DAV request returned 401 because the SHA-crypt library encoded the salt to 22 characters. The salt is now 16 encoded characters, with a regression assertion alongside SHA-crypt verification. Gate P remains the P4-4 follow-up.
+
+## 2026-12-10 P4-4 Gate P integration suite + CI (Sol, finished by Opus)
+
+Sol wrote most of P4-4: the fixture script, the HTTPS admin harness, the pairing and expiry tests, the companion mode for `webdav_transport`, the `test-ttl` image stage and the CI job. Sol stopped twice on Codex rate limits (429). The owner chose to have Opus finish it. Opus added an injectable TTL lookup so a unit test proves release builds ignore `OPENNAS_TOKEN_TTL_SECS` (Rust 2024's `set_var` is `unsafe`, which the workspace forbids). Opus also ran every verification below.
+
+- `scripts/companion-test-env.sh` builds the release image and runs it on `127.0.0.1:18443` with tmpfs data and state. It drives the real HTTPS admin flow and runs `gate_p_pairing` and `webdav_transport` against the companion. It then rebuilds the `test-ttl` target for `gate_p_expiry`. It picks Docker, falls back to Podman, and honours a `CONTAINER_ENGINE` override.
+- The release image receives `OPENNAS_TOKEN_TTL_SECS=0` too, and `release_image_ignores_zero_token_ttl_override` confirms the link still lasts 300 s and can be claimed.
+
+| Command | Result |
+| --- | --- |
+| `scripts/companion-test-env.sh test`, run 1 (rootless Podman; the Docker socket is inaccessible here) | `gate_p_pairing` 7 passed, `webdav_transport` against the companion 5 passed, `gate_p_expiry` 1 passed. 13 passed, 0 failed, 0 ignored. Wall time 40.6 s. |
+| `scripts/companion-test-env.sh test`, run 2, consecutive | 13 passed, 0 failed, 0 ignored. Wall time 8.5 s. |
+| `scripts/companion-test-env.sh down` | Passed. No fixture container remains. |
+| `scripts/webdav-test-env.sh test` via a temporary rootless Podman API socket | 47 passed, 0 failed, 0 ignored (6 + 10 + 1 + 16 + 1 + 8 + 5). Podman rejects the tmpfs `uid=33` option, so for this local run only `compose.yaml` dropped that option and chowned `/srv/dav` inside the container. The file was restored unchanged afterwards. A first attempt without the chown failed 5 tests because Apache could not create its lock DB, which is a fixture permission artifact. Hosted CI runs the unmodified fixture on Docker. |
+| `cargo fmt --all --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings`, plus `-p opennas-companion --features test-ttl` and `-p opennas-integration-tests --features companion-tests` | All passed with 0 warnings. |
+| `cargo test --locked` | 179 unit tests passed, 0 failed, 0 ignored. |
+| `cargo test -p opennas-companion ttl`, with and without `--features test-ttl` | 1 passed each. |
+| `cargo deny check` (0.22.3) | Advisories, bans, licenses and sources all ok. |
+| `mise x actionlint@1.7.8 -- actionlint` | Passed. |
+| Grep for `danger_accept_invalid_certs`, `curl -k`, `--insecure`, `#[ignore]`, `continue-on-error` | No matches. |
+
+**Gate P: passed locally (two consecutive green runs).** Hosted CI is still to run on the PR. The manual desktop GUI smoke (paste link, native confirm, back up, restore, revoke) is still pending. The integration suite covers the same protocol path through `opennas_protocol::pair` and the engine.
+
+## 2026-12-10 Gate P: PASSED (Opus sign-off, pending Sol review)
+- PR #7 (draft) at 7b4d53d, rebased on main 7e19132 (includes the pinned X.509 v1 fix). **Hosted CI: all 8 checks passed**: `companion` (Gate P on hosted Docker, 3m26s), `integration` (Gate B with the unmodified fixture), `fmt-clippy`, `test`, `deny`, `test-windows`, `desktop-windows`, and macOS `bindings`.
+- Local: Gate P 13/13 in two consecutive runs plus one run after the rebase. 182 unit tests passed, 0 ignored.
+- At this point, Sol review, desktop runtime checks and real UGREEN NAS validation were pending.
+
+## 2026-12-10 Phase 4 review fixes
+
+- Apache DAV accepts request bodies over 1 GiB. The Gate P regression checks for `100 Continue` on an authenticated PUT whose declared length exceeds 1 GiB, without streaming that fixture payload. The pre-fix run returned 413.
+- Desktop startup opens the remembered companion account and retains its paired certificate policy. Opening that profile through **Other WebDAV** also requires re-pairing if its certificate changes. Pairing commands accept an empty IPC request and validate the native clipboard digest before claiming a link.
+- Claiming a link only completes the admin page that created it. Other outstanding links stay visible and cancellable.
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, clippy with `test-ttl` and `companion-tests`, and `cargo deny check` passed. `cargo test --locked` passed 183 tests, `cargo test --locked -p opennas-desktop` passed 16, and `cargo test --locked -p opennas-companion --features test-ttl` passed 21. No tests were ignored.
+- `CONTAINER_ENGINE=podman scripts/companion-test-env.sh test` passed 14/14 twice consecutively on loopback. The original integration suite passed 47/47 with a temporary Podman API socket and equivalent test-only fixture. Earlier attempts without the socket failed the two cases that call `docker compose exec`.
+- `npm run check` and the embedded Linux debug build passed. In a private Xvfb display and Secret Service session with a loopback companion, the desktop passed first launch, native clipboard and confirmation, automatic reconnect after restart, backup and verification, byte-for-byte restore, and denial on relaunch after revocation.
+- Sol High approved in round 3. Two rounds verified the five findings after the initial review.
+- Windows runtime and real UGREEN NAS validation (Gate D) remain open.

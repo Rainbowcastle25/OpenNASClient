@@ -9,7 +9,12 @@
 | **Gate B** | Full integration suite 100% green (see the project brief, items 1–7) | **Passed locally 2026-12-06** (hosted CI unverified) |
 | Phase 3 | UniFFI Swift bindings, Tauri desktop app (Svelte 5), SwiftUI app, unsigned simulator CI | Built; hosted CI green on Linux, Windows and macOS |
 | **Gate C** | End-to-end desktop + simulator validation | Partial (iOS simulator E2E not automated yet) |
-| Gate D | Physical iPhone/iPad + real UGREEN NAS validation (after the user gets an Apple Developer account) | Post-finals |
+| Phase 4 | NAS companion container (pairing + own WebDAV, ADR-0011) and desktop paste-link pairing | Built (P4-1 to P4-4), Sol High approved review fixes |
+| **Gate P** | Pairing end-to-end suite 100% green in hosted CI (no ignored tests); existing suites still green | **Passed 2026-12-10** on PR #7 (13/13 local and hosted). Review fixes added a regression, with 14/14 passing twice locally. Hosted CI for the fixes is pending. |
+| Gate D | Physical iPhone/iPad + real UGREEN NAS validation, with both plain UGOS WebDAV and the companion (after the user gets an Apple Developer account) | Post-finals |
+
+## Next phases (after Gate P)
+iPhone QR pairing (with a system-trust answer for background uploads), an in-app manual-connect form replacing `--save-credentials`, GHCR publishing with signatures, a UGOS App Center listing, and a signed desktop auto-updater.
 
 ## Deferred (don't scaffold)
-Android, macOS app packaging, optional Rust NAS server, SMB/SFTP/custom HTTPS API, AI search/faces/doc indexing, transcoding, multi-user admin, end-to-end encryption at rest.
+Android, macOS app packaging, SMB/SFTP, a custom file API (the companion serves standard WebDAV only), AI search/faces/doc indexing, transcoding, multi-user admin, end-to-end encryption at rest.

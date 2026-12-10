@@ -3,7 +3,7 @@
 Read this first. These rules apply to every agent working in this repo: Opus orchestrator, GPT Sol workers and reviewers.
 
 ## Objective
-Build a privacy-first, open-source NAS client that does verifiable photo, video and file backup to a user-owned NAS over WebDAV/HTTPS. Initial targets are Linux and Windows (Tauri 2) and iOS/iPadOS (SwiftUI). Android, macOS packaging, a custom server, SMB/SFTP and AI features are **deferred**. Do not scaffold them.
+Build a privacy-first, open-source NAS client that does verifiable photo, video and file backup to a user-owned NAS over WebDAV/HTTPS. Initial targets are Linux and Windows (Tauri 2), iOS/iPadOS (SwiftUI), and the `opennas-companion` NAS container (pairing + Apache WebDAV, ADR-0011). Android, macOS packaging, SMB/SFTP, a custom file API and AI features are **deferred**. Do not scaffold them.
 
 ## Required reading
 - `docs/architecture/overview.md`: layers, crate responsibilities, executors
@@ -13,10 +13,10 @@ Build a privacy-first, open-source NAS client that does verifiable photo, video 
 - `TASKS.md` (your task brief), `PROGRESS.md`, `ROADMAP.md`
 
 ## Phase gates (never bypass)
-Phase 0 → **Gate A** (Rust infra) → Phase 1–2 engine → **Gate B** (full integration suite 100% green, no ignored/skipped tests) → Phase 3 platform apps → **Gate C** → Gate D (physical device, post-finals). No production UI before Gate B passes.
+Phase 0 → **Gate A** (Rust infra) → Phase 1–2 engine → **Gate B** (full integration suite 100% green, no ignored/skipped tests) → Phase 3 platform apps → **Gate C** → Phase 4 companion + pairing → **Gate P** (pairing E2E green) → Gate D (physical device and real NAS, post-finals). No production UI before Gate B passes.
 
 ## Architecture boundaries
-- Dependency direction: `core` ← `protocol`, `storage` ← `backup` ← apps / `mobile-bindings`. `core` has no workspace deps. `protocol` never touches SQLite. `storage` never touches the network.
+- Dependency direction: `core` ← `protocol`, `storage` ← `backup` ← apps / `mobile-bindings`. `core` has no workspace deps. `protocol` never touches SQLite. `storage` never touches the network. `companion` (the NAS service) depends only on `core`; clients never depend on `companion`.
 - No backup business logic in Swift or TypeScript. UIs call engine APIs.
 - Never pass raw credentials, file descriptors or OS handles across FFI. Pass values and byte chunks.
 - Everything in the platform layer stays native: PhotoKit, Keychain/credential manager, background scheduling.
@@ -27,7 +27,8 @@ Phase 0 → **Gate A** (Rust infra) → Phase 1–2 engine → **Gate B** (full 
 - Never overwrite remote objects. Never delete anything except engine-owned temp or quarantine objects (`OwnedRemoteObject`). Never delete local originals.
 - Validate all untrusted input (server hrefs, XML, filenames, metadata) via typed validators (`RemotePath`, etc.).
 - `unsafe_code = "forbid"`. The only exception is generated UniFFI scaffolding, which needs an ADR.
-- Never connect to a real NAS, request personal credentials or expose network services. Tests use the Docker server on `127.0.0.1` with synthetic credentials only.
+- Client apps never expose network services. `opennas-companion` is the project's only network service: LAN-only, HTTPS-only (no HTTP listener), never given the Docker socket, and covered by the threat model (T16–T22). Its pairing and admin code is security-sensitive (Sol High review).
+- Never connect to a real NAS or request personal credentials. Tests use the Docker WebDAV server and the locally built companion on `127.0.0.1` with synthetic credentials only.
 - No custom crypto. SHA-256 comes from `sha2`. TLS comes from `rustls`.
 
 ## Coding conventions
@@ -54,6 +55,7 @@ cargo deny check                         # advisories, licenses, sources, bans
 scripts/webdav-test-env.sh up            # start isolated WebDAV (127.0.0.1:8443)
 scripts/webdav-test-env.sh test          # run integration tests against it
 scripts/webdav-test-env.sh down
+scripts/companion-test-env.sh test       # build the companion image and run the Gate P pairing suite (127.0.0.1)
 ```
 If `cargo` complains about no toolchain (mise shims), run it via `mise x rust@1.100.0 -- cargo ...`.
 

@@ -51,6 +51,12 @@ Dependencies only point downward. `core` depends on no other workspace crate. `p
 | `opennas-backup` | backup coordinator, deterministic retry/backoff, cancellation, crash recovery, conflict resolution, read-after-write verification, restore, reconciliation API for externally executed transfers (iOS) | contain UI or OS-specific code |
 | `mobile-bindings` (Phase 3) | UniFFI facade: narrow, value-typed API; no raw credentials or file handles cross FFI | duplicate business logic |
 
+## Companion pairing
+
+`opennas-core::pairing` owns the v1 link format, wire types and version compatibility rules shared by native clients and the NAS companion. The companion validates each decoded `ClaimRequest` before consuming a token. The native client calls `opennas-protocol::pair::fetch_info` to verify the companion identity and protocol version over pinned TLS, then checks software compatibility before calling `claim` with the same link.
+
+The device generates its credential in Rust. A successful claim supplies the WebDAV username and same-origin collection configuration for the OS credential profile. See [ADR-0011](../decisions/0011-nas-companion-pairing.md) for the companion service and trust model.
+
 ## Execution models
 
 The engine supports two transfer executors for the same durable state machine.

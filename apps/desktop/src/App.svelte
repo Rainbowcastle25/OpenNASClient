@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
-  import { api, type Entry, type Listing, type Status, type VerifiedFile } from './api';
+  import { onDestroy, onMount } from 'svelte';
+  import AddNas from './AddNas.svelte';
+  import { api, type Connection, type Entry, type Listing, type Status, type VerifiedFile } from './api';
 
   const library = [
     { id: 'overview', label: 'Overview' },
@@ -14,9 +15,9 @@
     { id: 'tasks', label: 'Task Manager' },
     { id: 'storage', label: 'Storage' },
     { id: 'apps', label: 'App Center' },
-    { id: 'control', label: 'Control Panel' },
+    { id: 'control', label: 'Settings' },
   ] as const;
-  type View = (typeof library | typeof management)[number]['id'] | 'notifications';
+  type View = (typeof library | typeof management)[number]['id'] | 'notifications' | 'add' | 'manual';
   const allPages = [...library, ...management, { id: 'notifications', label: 'Notifications' } as const];
   const pageSize = 100;
   const images = /\.(jpe?g|png|heic|gif|webp|avif|tiff?)$/i;
@@ -24,7 +25,7 @@
   const audio = /\.(mp3|m4a|wav|flac|ogg|aac)$/i;
   const previewable = /\.(jpe?g|png)$/i;
 
-  let current = $state<View>('files');
+  let current = $state<View>('add');
   let endpoint = $state('');
   let host = $state('');
   let pinned = $state(false);
@@ -32,6 +33,7 @@
   let notice = $state('');
   let error = $state('');
   let busy = $state(false);
+  let pairingBusy = $state(false);
   let running = $state(false);
   let stopping = $state(false);
   let loading = $state(false);
@@ -49,7 +51,8 @@
   let recordsVersion = 0;
   let verifiedCount = $derived(status?.verified ?? 0);
   let verifiedLabel = $derived(`${verifiedCount} file${verifiedCount === 1 ? '' : 's'} verified`);
-  let title = $derived(allPages.find(page => page.id === current)?.label ?? 'Files');
+  let title = $derived(current === 'add' ? 'Add NAS' : current === 'manual' ? 'Other WebDAV' :
+    allPages.find(page => page.id === current)?.label ?? 'Files');
   let query = $derived(search.trim().toLocaleLowerCase());
   let entries = $derived(listing?.entries ?? []);
   let matchingPages = $derived(allPages.filter(page => query && page.label.toLocaleLowerCase().includes(query)));
@@ -135,6 +138,7 @@
   }
 
   function navigate(view: View) {
+    if (pairingBusy) return;
     search = '';
     error = '';
     if (current !== view) clearSelection();
@@ -189,13 +193,38 @@
     }
   }
 
-  const connect = () => perform(async () => {
-    const connection = await api.connect(endpoint.trim());
+  async function showConnection(connection: Connection, showFiles: boolean) {
+    clearSelection();
+    ++recordsVersion;
+    verified = [];
+    offset = 0;
+    location = [];
+    listing = null;
+    status = null;
     host = connection.host;
     pinned = connection.pinned;
-    navigate('files');
+    if (showFiles) navigate('files');
     await Promise.all([loadFolder([]), refreshStatus()]);
+  }
+
+  async function openConnection(collection: string, showFiles = false) {
+    await showConnection(await api.connect(collection), showFiles);
+  }
+
+  onMount(() => {
+    void perform(async () => {
+      pairingBusy = true;
+      let connection;
+      try {
+        connection = await api.reconnect();
+      } finally {
+        pairingBusy = false;
+      }
+      if (connection) await showConnection(connection, true);
+    });
   });
+
+  const connect = () => perform(() => openConnection(endpoint.trim(), true));
   const addFiles = () => perform(async () => {
     try {
       const count = await api.chooseFiles();
@@ -236,15 +265,15 @@
 {#snippet navigation(group: typeof library | typeof management)}
   <ul>
     {#each group as item (item.id)}
-      <li><button type="button" aria-current={current === item.id && !query ? 'page' : undefined} onclick={() => navigate(item.id)}>{item.label}</button></li>
+      <li><button type="button" aria-current={!query && (current === item.id || (current === 'add' && item.id === 'control')) ? 'page' : undefined} disabled={pairingBusy || (!host && item.id !== 'control')} onclick={() => navigate(item.id)}>{item.label}</button></li>
     {/each}
   </ul>
 {/snippet}
 
 <header class="top">
   <div class="brand"><span aria-hidden="true" class="brand-mark"></span>OpenNAS</div>
-  <label class="search"><span aria-hidden="true">⌕</span><input type="search" aria-label="Search the open folder and workspace" placeholder="Search this folder and workspace" bind:value={search}></label>
-  <button class="button" onclick={() => navigate('notifications')}>Notifications{status?.pausedReason ? ' · 1' : ''}</button>
+  <label class="search"><span aria-hidden="true">⌕</span><input type="search" aria-label="Search the open folder and workspace" placeholder="Search this folder and workspace" bind:value={search} disabled={!host || current === 'add' || current === 'manual'}></label>
+  <button class="button" disabled={!host || pairingBusy} onclick={() => navigate('notifications')}>Notifications{status?.pausedReason ? ' · 1' : ''}</button>
 </header>
 
 <div class="workspace">
@@ -259,7 +288,7 @@
   <main>
     <header class="view-heading">
       <div>
-        <p class="eyebrow">{host || 'Workspace'}</p>
+        {#if current !== 'add' && current !== 'manual'}<p class="eyebrow">{host || 'Workspace'}</p>{/if}
         <h1>{query ? 'Search results' : title}</h1>
       </div>
       {#if host && !query && current === 'files'}<button class="button primary" onclick={addFiles} disabled={busy}>Back up files</button>{/if}
@@ -268,14 +297,14 @@
     {#if error}<p class="message error" role="alert">{error}</p>{/if}
     {#if notice}<p class="message good" role="status">{notice}</p>{/if}
 
-    {#if !host}
-      <form class="connect panel" onsubmit={(event) => { event.preventDefault(); void connect(); }}>
-        <h2>Connect your NAS</h2>
-        <p>OpenNAS connects to your WebDAV collection over HTTPS.</p>
-        <label>WebDAV collection URL<input type="url" placeholder="https://nas.example/dav/" autocomplete="off" bind:value={endpoint} required></label>
-        <p>Save the account in the system credential store using OpenNAS’s <code>--save-credentials</code> command.</p>
-        <button class="button primary" disabled={busy}>{busy ? 'Connecting…' : 'Connect'}</button>
-      </form>
+    {#if current === 'add'}
+      <AddNas bind:busy={pairingBusy} connect={openConnection} open={() => navigate('files')} manual={() => navigate('manual')} />
+    {:else if current === 'manual'}
+        <form class="connect panel" onsubmit={(event) => { event.preventDefault(); void connect(); }}>
+          <label>WebDAV collection URL<input type="url" placeholder="https://nas.example/dav/" autocomplete="off" bind:value={endpoint} required></label>
+          <p>Save the account in the system credential store using OpenNAS’s <code>--save-credentials</code> command.</p>
+          <div class="actions"><button class="button primary" disabled={busy}>{busy ? 'Connecting…' : 'Connect'}</button><button class="button" type="button" onclick={() => navigate('add')} disabled={busy}>Back to Add NAS</button></div>
+        </form>
     {:else if query || current === 'files' || current === 'photos' || current === 'music'}
       {#if query && matchingPages.length}
         <div class="matches" aria-label="Matching destinations">
@@ -362,7 +391,14 @@
     {:else}
       <section class="panels" aria-label={title}>
         {#if current === 'control'}
-          <div class="panel"><h2>Connection</h2><p class="online">Connected to {host} via HTTPS.</p><p>TLS trust: {pinned ? 'Pinned certificate' : 'System certificate store'}</p><p>Restart OpenNAS to connect to another collection.</p></div>
+          <div class="panel">
+            <h2>Connection</h2>
+            {#if host}
+              <p class="online">Connected to {host} via HTTPS.</p>
+              <p>TLS trust: {pinned ? 'Pinned certificate' : 'System certificate store'}</p>
+            {/if}
+            <div class="actions"><button class="button" disabled={busy} onclick={() => navigate('add')}>Add NAS</button></div>
+          </div>
         {:else if current === 'storage'}
           <div class="panel"><h2>Storage and health</h2><p>This connection does not expose NAS volume capacity, drive health, temperature, or resource usage.</p></div>
         {:else if current === 'apps'}
@@ -376,6 +412,6 @@
 </div>
 
 <footer>
-  <button onclick={() => navigate('tasks')}>Task Manager{status?.pausedReason ? ' · Paused' : ''}</button>
+  <button disabled={!host || pairingBusy} onclick={() => navigate('tasks')}>Task Manager{status?.pausedReason ? ' · Paused' : ''}</button>
   <span>{host ? verifiedLabel : 'No NAS connected'}</span>
 </footer>

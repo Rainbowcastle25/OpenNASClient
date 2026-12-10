@@ -21,6 +21,25 @@ export interface Connection {
   pinned: boolean;
 }
 
+export interface PairingCompatibility {
+  status: 'compatible' | 'update_client' | 'update_companion';
+  companion_version: string;
+  minimum_version: string | null;
+}
+
+export interface LinkSummary {
+  name: string;
+  host: string;
+  fingerprint_prefix: string;
+  compatibility: PairingCompatibility;
+}
+
+export interface PairedSummary {
+  endpoint: string;
+  name: string;
+  compatibility: PairingCompatibility;
+}
+
 export interface Status {
   counts: [string, number][];
   verified: number;
@@ -36,6 +55,9 @@ export interface VerifiedFile {
 
 export const api = {
   connect: (endpoint: string) => invoke<Connection>('connect', { endpoint }),
+  reconnect: () => invoke<Connection | null>('reconnect'),
+  inspectPairingLink: () => invoke<LinkSummary>('inspect_pairing_link'),
+  pairWithLink: () => invoke<PairedSummary>('pair_with_link'),
   browse: (href: string | null) => invoke<Listing>('browse', { href }),
   preview: (href: string | null, requestId: number) =>
     invoke<ArrayBuffer | number[]>('preview_file', { href, requestId }),

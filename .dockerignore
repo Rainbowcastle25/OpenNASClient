@@ -1,0 +1,16 @@
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**
+!apps/
+!apps/desktop/
+!apps/desktop/src-tauri/
+!apps/desktop/src-tauri/**
+apps/desktop/src-tauri/gen/
+!tests/
+!tests/integration/
+!tests/integration/**
+!companion/
+!companion/Dockerfile
+!companion/httpd.conf
