@@ -277,3 +277,23 @@ An automated Linux WebKit smoke with isolated Secret Service and the loopback Do
 - **iOS (P3-3/P3-3F):** SwiftUI app plus the PhotoKit background-upload extension, Keychain, the URLSession fallback, and Rust-fenced handoffs (ADR-0005 Amendment 1). A Sol High review found 8 confirmed issues, all fixed. **Hosted macOS CI: the XCFramework builds, the app and extension compile, and 18/18 Swift tests pass on the iPhone simulator** (PR #2 at 34e13d2). Merged into `p3-file-workspace`.
 - **Gate C (end-to-end desktop + simulator):** partial. The desktop end-to-end run against the Docker WebDAV server was done manually on Linux (connect, browse, upload, verify, restore). The iOS app is tested at the unit and logic level on the simulator. A simulator end-to-end run against WebDAV isn't automated yet (the next task). Windows desktop runtime is unverified.
 - **Gate D (device + real UGREEN NAS):** pending the owner's Apple Developer account. See the `APPLE_SETUP.md` checklist.
+
+## 2026-12-10 P4-1 pairing contract and pinned client (Sol)
+
+Implemented the shared v1 link and wire types, credential generation, and version compatibility in core. The protocol client checks companion identity over pinned TLS and validates the returned WebDAV account before handing it to the native caller. The initial minimum companion version is `0.1.0`. The core and protocol crates add 18 tests, including property tests and loopback TLS tests.
+
+| Command | Result |
+| --- | --- |
+| `npm ci && npm run build` in `apps/desktop` | Passed. Built the frontend assets required for workspace Clippy. |
+| `mise x rust@1.100.0 -- cargo build -p opennas-protocol` | Passed after resolving dependencies and again after the serde_json update. |
+| `mise x rust@1.100.0 -- cargo fmt --all --check` and `git diff --check` | Passed. |
+| `mise x rust@1.100.0 -- cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed without warnings. Two earlier runs each found one lint that was fixed. |
+| `mise x rust@1.100.0 -- cargo test --locked -p opennas-core -p opennas-protocol` | 59 unit tests and 1 compile-fail doctest passed. 0 failed, 0 ignored. |
+| `mise x rust@1.100.0 -- cargo test --locked` | 157 unit tests passed (61 backup, 39 core, 7 mobile, 21 protocol, 29 storage), plus 1 compile-fail doctest. 0 failed, 0 ignored. |
+| `mise x rust@1.100.0 -- cargo deny check` | Advisories, bans, licenses and sources passed. 29 duplicate-version warnings, 5 unused license allowance or exception warnings, and 3 yanked Serde package warnings. |
+| `mise x rust@1.100.0 -- cargo test -p opennas-integration-tests --locked` with `scripts/webdav-test-env.sh env` and the rootless fixture | 47 passed, 0 failed, 0 ignored, 0 filtered out. |
+| `scripts/webdav-test-env.sh down` | Passed. Removed the loopback fixture container. |
+
+The Docker socket was inaccessible. Compose against rootless Podman rejected the `uid=33` mount option, so the fixture was started directly with Podman using the same pinned Apache image, test configuration, and 64 MiB tmpfs. The fixture initialization set the same ownership inside the container. An initial integration invocation that inherited the default Docker socket stopped after 4 passed and 2 fixture command failures. The complete rerun used the rootless socket for the suite's Compose exec calls.
+
+The first cargo-deny invocation found the tool missing. Cargo-deny 0.22.3 then found two advisories in the previously locked serde_json 1.0.156 (RUSTSEC-2026-0649 and RUSTSEC-2026-0650). The final audit passed after updating serde_json to 1.0.157.
