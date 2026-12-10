@@ -122,6 +122,14 @@ impl Profile {
             .map_err(|_| KEYRING_ERROR)
     }
 
+    fn for_account(base: &Url, credentials: Credentials, trust: TrustPolicy) -> Self {
+        Self {
+            id: account_id(base, &credentials.username),
+            credentials,
+            trust,
+        }
+    }
+
     pub fn update_pin(&self, fingerprint: ContentHash) -> ProfileResult<()> {
         // Re-read the profile after the dialog and connection check so a password
         // rotation while the dialog was open is preserved.
@@ -132,6 +140,20 @@ impl Profile {
         latest.trust = TrustPolicy::Pinned(fingerprint);
         latest.save()
     }
+}
+
+pub fn save_and_select(
+    base: &Url,
+    credentials: Credentials,
+    trust: TrustPolicy,
+) -> ProfileResult<ContentHash> {
+    let profile = Profile::for_account(base, credentials, trust);
+    profile.save()?;
+    // Select the opaque account ID only after its credentials have been saved.
+    Profile::selection(base)?
+        .set_password(&profile.id.to_string())
+        .map_err(|_| KEYRING_ERROR)?;
+    Ok(profile.id)
 }
 
 pub fn save_credentials(endpoint: &str, pin: Option<&str>) -> ProfileResult<()> {
@@ -151,26 +173,39 @@ pub fn save_credentials(endpoint: &str, pin: Option<&str>) -> ProfileResult<()> 
     if username.expose().is_empty() || password.expose().is_empty() {
         return Err("Enter both a username and a password.");
     }
-    let profile = Profile {
-        id: account_id(&config.base_url, username.expose()),
-        credentials: Credentials {
+    save_and_select(
+        &config.base_url,
+        Credentials {
             username: username.expose().to_owned(),
             password,
         },
         trust,
-    };
-    profile.save()?;
-    // Keep the username in the native layer. The collection selects an opaque
-    // account ID, and becomes active only after that profile was saved.
-    Profile::selection(&config.base_url)?
-        .set_password(&profile.id.to_string())
-        .map_err(|_| KEYRING_ERROR)
+    )
+    .map(|_| ())
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_profiles_use_the_existing_normalized_account_id() {
+        let base = server_config("https://NAS.test:443/dav").unwrap().base_url;
+        let username = "device-00000000-0000-0000-0000-000000000001";
+        let credentials = Credentials {
+            username: username.into(),
+            password: Secret::new("synthetic-password".into()),
+        };
+        let paired = Profile::for_account(
+            &base,
+            credentials.clone(),
+            TrustPolicy::Pinned(ContentHash::from_bytes([5; 32])),
+        );
+        let manual = Profile::for_account(&base, credentials, TrustPolicy::SystemRoots);
+        assert_eq!(paired.id, manual.id);
+        assert_eq!(paired.id, hash(&["https://nas.test/dav/\n", username]));
+    }
 
     #[test]
     fn native_profile_preserves_the_account_id_across_password_and_trust_changes() {

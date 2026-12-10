@@ -17,6 +17,9 @@ allow = [
     "CDLA-Permissive-2.0", # Mozilla root certificate data in webpki-roots.
 ]
 exceptions = [
+    # Windows clipboard text stays in the native desktop host.
+    { crate = "clipboard-win@5.5.0", allow = ["BSL-1.0"] },
+    { crate = "error-code@3.4.0", allow = ["BSL-1.0"] },
     { name = "winx", allow = ["Apache-2.0 WITH LLVM-exception"] }, # Windows filesystem support in cap-std.
     { crate = "target-lexicon@0.13.6", allow = ["Apache-2.0 WITH LLVM-exception"] }, # Bindgen target triples.
     # Tauri's HTML/CSS parser and data-directory helper, kept at package scope.
