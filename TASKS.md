@@ -396,7 +396,7 @@ These come from the Sol High review of `cbc023f`. Design: **ADR-0005 Amendment 1
 
 Read ADR-0011, the threat model rows T16–T22, and ADR-0003/0010 first. Order: **P4-1** (shared contract) → **P4-2** and **P4-3** in parallel (different crates) → **P4-4** (Gate P). Every task: fmt, clippy `-D warnings`, `cargo test --locked`, `cargo deny check`, plus the task's own checks. Each new dependency gets a one-line justification in the commit message (ADR-0008). Never log tokens, secrets, passwords or cookies. Use `Secret<T>` for all of them.
 
-## P4-1: Pairing contract in `opennas-core` + pinned pairing client in `opennas-protocol` (status: todo)
+## P4-1: Pairing contract in `opennas-core` + pinned pairing client in `opennas-protocol` (status: done f046822 + ae8b0e5; Opus reviewed)
 
 **Files:** `crates/core/src/pairing.rs` (new, re-exported from `lib.rs`), `crates/protocol/src/pair.rs` (new), `crates/protocol/src/lib.rs`, and the `Cargo.toml` of both crates. **Don't edit `crates/protocol/src/tls.rs`** beyond making an existing function reachable (the `fix/pinned-v1-cert` branch is changing that file). If you need a shared `reqwest::Client` builder, add it in a new private helper that calls `tls::client_config`.
 
@@ -459,7 +459,7 @@ Read ADR-0011, the threat model rows T16–T22, and ADR-0003/0010 first. Order: 
 
 **Out of scope:** the companion server, desktop UI, and iOS.
 
-## P4-2: `opennas-companion` service + container image (status: todo, after P4-1)
+## P4-2: `opennas-companion` service + container image (status: in-progress (Sol))
 
 **Files:** `crates/companion/` (new bin crate `opennas-companion`; workspace member **and** default member; depends only on `opennas-core`), `companion/Dockerfile`, `companion/httpd.conf`, `companion/compose.yaml`, `docs/development/companion.md`, and the root `Cargo.toml`. Unix-only code (process supervision, signals, file modes) goes behind `#[cfg(unix)]`. On Windows the crate must still compile, and its pure-logic unit tests must run, because the Windows CI job runs default members.
 
@@ -569,7 +569,7 @@ Read ADR-0011, the threat model rows T16–T22, and ADR-0003/0010 first. Order: 
 
 **Out of scope:** desktop, iOS, QR rendering, GHCR publishing, and update checks against the internet.
 
-## P4-3: Desktop "Add NAS" paste-link pairing (status: todo, after P4-1; parallel with P4-2)
+## P4-3: Desktop "Add NAS" paste-link pairing (status: in-progress (Sol))
 
 **Files:** `apps/desktop/src-tauri/src/{main.rs,profile.rs,session.rs,pairing.rs (new)}`, `apps/desktop/src/*` (Svelte), `docs/development/desktop.md`.
 
