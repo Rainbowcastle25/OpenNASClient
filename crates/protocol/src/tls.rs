@@ -2,15 +2,18 @@ use std::sync::Arc;
 
 use opennas_core::{ContentHash, ErrorKind, StreamingHasher, TrustConfig};
 use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, Error, OtherError, RootCertStore,
-    SignatureScheme,
+    CertificateError, ClientConfig, DigitallySignedStruct, Error, OtherError, PeerMisbehaved,
+    RootCertStore, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
-    pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
+    crypto::{CryptoProvider, verify_tls13_signature_with_raw_key},
+    pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime, pem::PemObject},
 };
 use rustls_platform_verifier::BuilderVerifierExt;
 use subtle::ConstantTimeEq;
-use x509_cert::{Certificate, der::Decode};
+use x509_cert::{
+    Certificate,
+    der::{Decode, Encode},
+};
 
 use crate::{CertificateChange, TransportError};
 
@@ -56,6 +59,36 @@ fn invalid_ca() -> TransportError {
 struct PinnedLeaf {
     pin: ContentHash,
     provider: Arc<CryptoProvider>,
+}
+
+impl PinnedLeaf {
+    /// Returns the public key of `cert` once it matches the pin.
+    ///
+    /// The pin covers the whole certificate, so its key needs no further X.509
+    /// checks. rustls' default signature helpers parse the certificate with
+    /// webpki, which only accepts X.509 v3. Many NAS appliances, including UGREEN,
+    /// serve a self-signed v1 certificate, so the key is taken from the pinned
+    /// certificate directly instead.
+    fn pinned_key(
+        &self,
+        cert: &CertificateDer<'_>,
+    ) -> Result<SubjectPublicKeyInfoDer<'static>, Error> {
+        let mut hash = StreamingHasher::new();
+        hash.update(cert.as_ref());
+        let (actual, _) = hash.finalize();
+        // verify_server_cert already rejected any other certificate; check again so
+        // this key is never trusted without the pin.
+        if !bool::from(actual.as_bytes().ct_eq(self.pin.as_bytes())) {
+            return Err(CertificateError::ApplicationVerificationFailure.into());
+        }
+        let spki = Certificate::from_der(cert.as_ref())
+            .map_err(|_| CertificateError::BadEncoding)?
+            .tbs_certificate()
+            .subject_public_key_info()
+            .to_der()
+            .map_err(|_| CertificateError::BadEncoding)?;
+        Ok(SubjectPublicKeyInfoDer::from(spki))
+    }
 }
 
 impl ServerCertVerifier for PinnedLeaf {
@@ -104,12 +137,26 @@ impl ServerCertVerifier for PinnedLeaf {
         cert: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            signature,
-            &self.provider.signature_verification_algorithms,
-        )
+        let spki = self.pinned_key(cert)?;
+        let key = webpki::RawPublicKeyEntity::try_from(&spki)
+            .map_err(|_| CertificateError::BadEncoding)?;
+        // Mirrors rustls::crypto::verify_tls12_signature: TLS 1.2 schemes may map
+        // to several algorithms (for example ECDSA over different curves).
+        let algorithms = self
+            .provider
+            .signature_verification_algorithms
+            .mapping
+            .iter()
+            .find_map(|(scheme, algorithms)| (*scheme == signature.scheme).then_some(*algorithms))
+            .ok_or(PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme)?;
+        for algorithm in algorithms {
+            match key.verify_signature(*algorithm, message, signature.signature()) {
+                Ok(()) => return Ok(HandshakeSignatureValid::assertion()),
+                Err(webpki::Error::UnsupportedSignatureAlgorithmForPublicKeyContext(_)) => {}
+                Err(_) => break,
+            }
+        }
+        Err(CertificateError::BadSignature.into())
     }
 
     fn verify_tls13_signature(
@@ -118,9 +165,9 @@ impl ServerCertVerifier for PinnedLeaf {
         cert: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls13_signature(
+        verify_tls13_signature_with_raw_key(
             message,
-            cert,
+            &self.pinned_key(cert)?,
             signature,
             &self.provider.signature_verification_algorithms,
         )
@@ -144,8 +191,138 @@ fn check_validity(now: u64, not_before: u64, not_after: u64) -> Result<(), Certi
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
+    use rustls::{
+        ClientConnection, ServerConfig, ServerConnection, SupportedProtocolVersion,
+        pki_types::PrivateKeyDer,
+        server::{ClientHello, ResolvesServerCert},
+        sign::CertifiedKey,
+    };
+
     use super::*;
+
+    // A test-only X.509 v1 self-signed certificate, like the UGREEN WebDAV default.
+    const V1_CERT: &str = include_str!("../testdata/v1-self-signed-rsa.crt.pem");
+    const V1_KEY: &str = include_str!("../testdata/v1-self-signed-rsa.key.pem");
+    const OTHER_KEY: &str = include_str!("../testdata/other-rsa.key.pem");
+
+    #[derive(Debug)]
+    struct FixedCert(Arc<CertifiedKey>);
+
+    impl ResolvesServerCert for FixedCert {
+        fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            Some(Arc::clone(&self.0))
+        }
+    }
+
+    fn v1_leaf() -> CertificateDer<'static> {
+        CertificateDer::from_pem_slice(V1_CERT.as_bytes()).unwrap()
+    }
+
+    fn pin_of(cert: &CertificateDer<'_>) -> ContentHash {
+        let mut hash = StreamingHasher::new();
+        hash.update(cert.as_ref());
+        hash.finalize().0
+    }
+
+    /// Runs an in-memory handshake against a server presenting the v1 certificate.
+    fn handshake(
+        trust: TrustConfig,
+        version: &'static SupportedProtocolVersion,
+    ) -> Result<(), Error> {
+        handshake_signed_by(V1_KEY, trust, version)
+    }
+
+    fn handshake_signed_by(
+        server_key: &str,
+        trust: TrustConfig,
+        version: &'static SupportedProtocolVersion,
+    ) -> Result<(), Error> {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let key = provider
+            .key_provider
+            .load_private_key(PrivateKeyDer::from_pem_slice(server_key.as_bytes()).unwrap())
+            .unwrap();
+        // CertifiedKey::new skips the key/cert consistency check, which would also
+        // reject a v1 certificate on the server side.
+        let certified = Arc::new(CertifiedKey::new(vec![v1_leaf()], key));
+        let server = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(FixedCert(certified)));
+        let client = client_config(trust).unwrap();
+        let name = ServerName::try_from("192.0.2.1").unwrap();
+        let mut client = ClientConnection::new(Arc::new(client), name).unwrap();
+        let mut server = ServerConnection::new(Arc::new(server)).unwrap();
+        for _ in 0..10 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                return Ok(());
+            }
+            let mut wire = Vec::new();
+            client.write_tls(&mut wire).unwrap();
+            server.read_tls(&mut wire.as_slice()).unwrap();
+            // The client's failure is the interesting one; a server error here only
+            // reports the client's alert.
+            let server_result = server.process_new_packets().map(|_| ());
+            wire.clear();
+            server.write_tls(&mut wire).unwrap();
+            client.read_tls(&mut wire.as_slice()).unwrap();
+            client.process_new_packets()?;
+            server_result?;
+        }
+        panic!("handshake did not finish");
+    }
+
+    #[test]
+    fn pinned_v1_self_signed_certificates_connect_over_tls12_and_tls13() {
+        let pin = pin_of(&v1_leaf());
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            assert_eq!(
+                handshake(TrustConfig::PinnedLeafSha256(pin), version),
+                Ok(()),
+                "{version:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_certificates_still_fail_without_a_matching_pin() {
+        let mut wrong = *pin_of(&v1_leaf()).as_bytes();
+        wrong[0] ^= 1;
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            let result = handshake(
+                TrustConfig::PinnedLeafSha256(ContentHash::from_bytes(wrong)),
+                version,
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::InvalidCertificate(CertificateError::Other(_)))
+                ),
+                "{version:?}: {result:?}"
+            );
+            assert!(handshake(TrustConfig::SystemRoots, version).is_err());
+        }
+    }
+
+    #[test]
+    fn pinned_certificate_signed_by_another_key_is_rejected() {
+        let pin = pin_of(&v1_leaf());
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            let result =
+                handshake_signed_by(OTHER_KEY, TrustConfig::PinnedLeafSha256(pin), version);
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::InvalidCertificate(CertificateError::BadSignature))
+                ),
+                "{version:?}: {result:?}"
+            );
+        }
+    }
 
     #[test]
     fn pins_only_work_during_the_certificate_validity_period() {

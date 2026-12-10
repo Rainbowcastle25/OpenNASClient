@@ -17,6 +17,7 @@ quick-xml.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
+rustls-webpki.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 time.workspace = true
