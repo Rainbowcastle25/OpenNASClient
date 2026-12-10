@@ -3100,6 +3100,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rustls",
  "rustls-platform-verifier",
+ "rustls-webpki",
  "subtle",
  "thiserror 2.0.21",
  "time",
