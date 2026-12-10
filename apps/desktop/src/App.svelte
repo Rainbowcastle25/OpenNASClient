@@ -1,0 +1,381 @@
+<script lang="ts">
+  import { onDestroy } from 'svelte';
+  import { api, type Entry, type Listing, type Status, type VerifiedFile } from './api';
+
+  const library = [
+    { id: 'overview', label: 'Overview' },
+    { id: 'files', label: 'Files' },
+    { id: 'photos', label: 'Photos' },
+    { id: 'music', label: 'Music' },
+    { id: 'recycle', label: 'Recycle Bin' },
+  ] as const;
+  const management = [
+    { id: 'backup', label: 'Backup & Restore' },
+    { id: 'tasks', label: 'Task Manager' },
+    { id: 'storage', label: 'Storage' },
+    { id: 'apps', label: 'App Center' },
+    { id: 'control', label: 'Control Panel' },
+  ] as const;
+  type View = (typeof library | typeof management)[number]['id'] | 'notifications';
+  const allPages = [...library, ...management, { id: 'notifications', label: 'Notifications' } as const];
+  const pageSize = 100;
+  const images = /\.(jpe?g|png|heic|gif|webp|avif|tiff?)$/i;
+  const videos = /\.(mp4|m4v|mov|mkv|webm|avi)$/i;
+  const audio = /\.(mp3|m4a|wav|flac|ogg|aac)$/i;
+  const previewable = /\.(jpe?g|png)$/i;
+
+  let current = $state<View>('files');
+  let endpoint = $state('');
+  let host = $state('');
+  let pinned = $state(false);
+  let search = $state('');
+  let notice = $state('');
+  let error = $state('');
+  let busy = $state(false);
+  let running = $state(false);
+  let stopping = $state(false);
+  let loading = $state(false);
+  let location = $state<Entry[]>([]);
+  let listing = $state<Listing | null>(null);
+  let selected = $state<Entry | null>(null);
+  let preview = $state('');
+  let previewError = $state('');
+  let status = $state<Status | null>(null);
+  let verified = $state<VerifiedFile[]>([]);
+  let offset = $state(0);
+  let browseVersion = 0;
+  let previewVersion = 0;
+  let statusVersion = 0;
+  let recordsVersion = 0;
+  let verifiedCount = $derived(status?.verified ?? 0);
+  let verifiedLabel = $derived(`${verifiedCount} file${verifiedCount === 1 ? '' : 's'} verified`);
+  let title = $derived(allPages.find(page => page.id === current)?.label ?? 'Files');
+  let query = $derived(search.trim().toLocaleLowerCase());
+  let entries = $derived(listing?.entries ?? []);
+  let matchingPages = $derived(allPages.filter(page => query && page.label.toLocaleLowerCase().includes(query)));
+  let visibleEntries = $derived(entries.filter(entry => {
+    if (query) return entry.name.toLocaleLowerCase().includes(query);
+    if (entry.directory) return true;
+    if (current === 'photos') return images.test(entry.name) || videos.test(entry.name);
+    if (current === 'music') return audio.test(entry.name);
+    return true;
+  }));
+
+  const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  const quantity = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+  const date = (seconds: number | null) => seconds === null ? '—' : dateFormat.format(seconds * 1000);
+  function size(bytes: number | null) {
+    if (bytes === null) return '—';
+    let amount = bytes;
+    for (const unit of ['B', 'KiB', 'MiB', 'GiB', 'TiB']) {
+      if (amount < 1024 || unit === 'TiB') return `${quantity.format(amount)} ${unit}`;
+      amount /= 1024;
+    }
+    return '—';
+  }
+
+  function message(reason: unknown) {
+    return typeof reason === 'string' ? reason : 'OpenNAS could not complete this request.';
+  }
+
+  function resetPreview() {
+    if (preview) URL.revokeObjectURL(preview);
+    preview = '';
+    previewError = '';
+    return ++previewVersion;
+  }
+
+  function clearSelection() {
+    if (!selected) return;
+    selected = null;
+    // The cancellation only invalidates older Rust requests.
+    void api.preview(null, resetPreview()).catch(() => {});
+  }
+
+  onDestroy(clearSelection);
+
+  async function loadFolder(next: Entry[]) {
+    const version = ++browseVersion;
+    clearSelection();
+    loading = true;
+    error = '';
+    try {
+      const result = await api.browse(next.at(-1)?.href ?? null);
+      if (version !== browseVersion) return;
+      listing = result;
+      location = next;
+      clearSelection();
+    } catch (reason) {
+      if (version === browseVersion) error = message(reason);
+    } finally {
+      if (version === browseVersion) loading = false;
+    }
+  }
+
+  async function refreshStatus() {
+    const version = ++statusVersion;
+    try {
+      const result = await api.status();
+      if (version === statusVersion) status = result;
+    } catch (reason) {
+      if (version === statusVersion) error = message(reason);
+    }
+  }
+
+  async function loadVerified(nextOffset: number) {
+    const version = ++recordsVersion;
+    try {
+      const result = await api.verified(nextOffset);
+      if (version !== recordsVersion) return;
+      verified = result;
+      offset = nextOffset;
+    } catch (reason) {
+      if (version === recordsVersion) error = message(reason);
+    }
+  }
+
+  function navigate(view: View) {
+    search = '';
+    error = '';
+    if (current !== view) clearSelection();
+    current = view;
+    if (!host) return;
+    if (view === 'backup') void loadVerified(0);
+    if (view === 'overview' || view === 'tasks' || view === 'backup' || view === 'notifications') void refreshStatus();
+  }
+
+  async function openEntry(entry: Entry) {
+    if (query) {
+      search = '';
+      current = 'files';
+    }
+    if (entry.directory) {
+      await loadFolder([...location, entry]);
+      return;
+    }
+    selected = entry;
+    const version = resetPreview();
+    if (!previewable.test(entry.name)) {
+      void api.preview(null, version).catch(() => {});
+      return;
+    }
+    if (entry.bytes !== null && entry.bytes > 4 * 1024 * 1024) {
+      void api.preview(null, version).catch(() => {});
+      previewError = 'The image exceeds the 4 MiB preview limit.';
+      return;
+    }
+    try {
+      const data = await api.preview(entry.href, version);
+      if (version !== previewVersion) return;
+      const bytes = data instanceof ArrayBuffer ? data : new Uint8Array(data);
+      const type = /\.png$/i.test(entry.name) ? 'image/png' : 'image/jpeg';
+      preview = URL.createObjectURL(new Blob([bytes], { type }));
+    } catch (reason) {
+      if (version === previewVersion) previewError = message(reason);
+    }
+  }
+
+  async function perform(work: () => Promise<void>) {
+    if (busy) return;
+    busy = true;
+    error = '';
+    notice = '';
+    try {
+      await work();
+    } catch (reason) {
+      error = message(reason);
+    } finally {
+      busy = false;
+    }
+  }
+
+  const connect = () => perform(async () => {
+    const connection = await api.connect(endpoint.trim());
+    host = connection.host;
+    pinned = connection.pinned;
+    navigate('files');
+    await Promise.all([loadFolder([]), refreshStatus()]);
+  });
+  const addFiles = () => perform(async () => {
+    try {
+      const count = await api.chooseFiles();
+      if (count) notice = `${count} file${count === 1 ? '' : 's'} added to the backup queue.`;
+    } finally {
+      await refreshStatus();
+    }
+  });
+  const runBackup = (resume: boolean) => perform(async () => {
+    running = true;
+    const timer = setInterval(() => void refreshStatus(), 1000);
+    try {
+      const stopped = await api.run(resume);
+      if (stopped) notice = 'Backup run paused. Run the queue again to continue.';
+      if (current === 'backup') await loadVerified(0);
+      if (current === 'files') await loadFolder(location);
+    } finally {
+      clearInterval(timer);
+      running = false;
+      stopping = false;
+      await refreshStatus();
+    }
+  });
+  async function pauseBackup() {
+    stopping = true;
+    try {
+      await api.pause();
+    } catch (reason) {
+      error = message(reason);
+      stopping = false;
+    }
+  }
+  const restore = (id: string) => perform(async () => {
+    notice = await api.restore(id) ?? '';
+  });
+</script>
+
+{#snippet navigation(group: typeof library | typeof management)}
+  <ul>
+    {#each group as item (item.id)}
+      <li><button type="button" aria-current={current === item.id && !query ? 'page' : undefined} onclick={() => navigate(item.id)}>{item.label}</button></li>
+    {/each}
+  </ul>
+{/snippet}
+
+<header class="top">
+  <div class="brand"><span aria-hidden="true" class="brand-mark"></span>OpenNAS</div>
+  <label class="search"><span aria-hidden="true">⌕</span><input type="search" aria-label="Search the open folder and workspace" placeholder="Search this folder and workspace" bind:value={search}></label>
+  <button class="button" onclick={() => navigate('notifications')}>Notifications{status?.pausedReason ? ' · 1' : ''}</button>
+</header>
+
+<div class="workspace">
+  <nav aria-label="Workspace" class="sidebar">
+    <div class="device"><strong>{host || 'NAS connection'}</strong><span class:online={host}>{host ? 'Connected via HTTPS' : 'Disconnected'}</span></div>
+    <h2>Library</h2>
+    {@render navigation(library)}
+    <h2>Manage NAS</h2>
+    {@render navigation(management)}
+  </nav>
+
+  <main>
+    <header class="view-heading">
+      <div>
+        <p class="eyebrow">{host || 'Workspace'}</p>
+        <h1>{query ? 'Search results' : title}</h1>
+      </div>
+      {#if host && !query && current === 'files'}<button class="button primary" onclick={addFiles} disabled={busy}>Back up files</button>{/if}
+    </header>
+
+    {#if error}<p class="message error" role="alert">{error}</p>{/if}
+    {#if notice}<p class="message good" role="status">{notice}</p>{/if}
+
+    {#if !host}
+      <form class="connect panel" onsubmit={(event) => { event.preventDefault(); void connect(); }}>
+        <h2>Connect your NAS</h2>
+        <p>OpenNAS connects to your WebDAV collection over HTTPS.</p>
+        <label>WebDAV collection URL<input type="url" placeholder="https://nas.example/dav/" autocomplete="off" bind:value={endpoint} required></label>
+        <p>Save the account in the system credential store using OpenNAS’s <code>--save-credentials</code> command.</p>
+        <button class="button primary" disabled={busy}>{busy ? 'Connecting…' : 'Connect'}</button>
+      </form>
+    {:else if query || current === 'files' || current === 'photos' || current === 'music'}
+      {#if query && matchingPages.length}
+        <div class="matches" aria-label="Matching destinations">
+          {#each matchingPages as page (page.id)}<button class="button" onclick={() => navigate(page.id)}>{page.label}</button>{/each}
+        </div>
+      {/if}
+      <div class="browser">
+        <section class="file-list" aria-label="Files" aria-busy={loading}>
+          <div class="path">
+            <button onclick={() => loadFolder([])}>Root</button>
+            {#each location as dir, index (dir.href)}
+              <span aria-hidden="true">/</span><button onclick={() => loadFolder(location.slice(0, index + 1))}>{dir.name}</button>
+            {/each}
+            <button class="refresh" onclick={() => loadFolder(location)} disabled={loading}>Refresh</button>
+          </div>
+          {#if listing?.truncated || listing?.skippedInvalid}
+            <p class="message">The server returned an incomplete listing. {listing.skippedInvalid || ''} {listing.skippedInvalid ? 'invalid entries omitted.' : ''}</p>
+          {/if}
+          {#if listing?.duplicates}
+            <p class="message">Conflicting server entries omitted: {listing.duplicates}</p>
+          {/if}
+          {#if visibleEntries.length}
+            <table aria-label="Files in the current folder">
+              <thead><tr><th scope="col">Name</th><th scope="col">Size</th><th scope="col">Modified</th></tr></thead>
+              <tbody>
+                {#each visibleEntries as entry (entry.href)}
+                  <tr class:active={selected?.href === entry.href}>
+                    <td><button class="file" aria-pressed={entry.directory ? undefined : selected?.href === entry.href} onclick={() => openEntry(entry)}><span class:folder={entry.directory} class="file-icon" aria-hidden="true"></span>{entry.name}</button></td>
+                    <td>{size(entry.bytes)}</td><td>{date(entry.modifiedAt)}</td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          {:else}
+            <p class="empty">{loading ? 'Loading files…' : query ? 'No matching files in this folder.' : 'No files to show in this folder.'}</p>
+          {/if}
+        </section>
+
+        <aside class="inspector">
+          {#if selected && (!query || visibleEntries.some(entry => entry.href === selected?.href))}
+            <p class="eyebrow">File details</p>
+            <h2>{selected.name}</h2>
+            {#if preview}<img src={preview} alt={`Preview of ${selected.name}`} />
+            {:else if previewError}<p class="muted">{previewError}</p>{/if}
+            <dl><div><dt>Path</dt><dd>{selected.path}</dd></div><div><dt>Size</dt><dd>{size(selected.bytes)}</dd></div><div><dt>Modified</dt><dd>{date(selected.modifiedAt)}</dd></div></dl>
+            <button class="button" onclick={() => navigate('backup')}>Find verified backups</button>
+          {:else}
+            <p class="eyebrow">File details</p>
+            <p class="muted">Select a file to inspect it.</p>
+          {/if}
+        </aside>
+      </div>
+    {:else if current === 'backup'}
+      <section class="panels" aria-label="Verified backups">
+        <div class="panel">
+          <div class="row"><div><h2>Verified backups</h2><p>{verifiedLabel} by OpenNAS.</p></div><button class="button primary" onclick={addFiles} disabled={busy}>Back up files</button></div>
+          {#each verified as file (file.id)}
+            <div class="record row"><div><strong>{file.path}</strong><p>{size(file.bytes)} · Verified {date(file.verifiedAt)}</p></div><button class="button" onclick={() => restore(file.id)} disabled={busy}>Restore a copy</button></div>
+          {:else}
+            <p class="empty">No verified files on this page.</p>
+          {/each}
+          {#if offset || verified.length === pageSize}<div class="actions"><button class="button" disabled={!offset} onclick={() => loadVerified(offset - pageSize)}>Previous</button><button class="button" disabled={verified.length < pageSize} onclick={() => loadVerified(offset + pageSize)}>Next</button></div>{/if}
+        </div>
+        <button class="button" onclick={() => navigate('tasks')}>Open Task Manager</button>
+      </section>
+    {:else if current === 'tasks' || current === 'overview' || current === 'notifications'}
+      <section class="panels" aria-label={title}>
+        {#if current === 'overview'}
+          <div class="panel"><h2>{host}</h2><p class="online">Connected via HTTPS</p><div class="actions"><button class="button" onclick={() => navigate('files')}>Browse files</button><button class="button" onclick={() => navigate('storage')}>Storage</button></div></div>
+        {/if}
+        {#if current === 'notifications'}
+          <div class="panel"><h2>Backup alerts</h2><p>{status?.pausedReason ? `Backup paused · ${status.pausedReason}` : 'No backup alerts.'}</p>{#if status?.pausedReason}<button class="button" onclick={() => navigate('tasks')}>Open Task Manager</button>{/if}</div>
+        {:else}
+          <div class="panel">
+            <div class="row"><h2>Backup activity</h2><button class="button" onclick={refreshStatus}>Refresh</button></div>
+            {#if status?.pausedReason}<p class="message">Backup paused · {status.pausedReason}</p>{/if}
+            {#if status?.counts.length}
+              <dl class="counts">{#each status.counts as [state, count] (state)}<div><dt>{state}</dt><dd>{count}</dd></div>{/each}</dl>
+            {:else}<p>No backup activity yet.</p>{/if}
+            <div class="actions"><button class="button primary" onclick={() => runBackup(Boolean(status?.pausedReason))} disabled={busy}>{busy ? 'Working…' : status?.pausedReason ? 'Resume backups' : 'Run backup queue'}</button><button class="button" onclick={addFiles} disabled={busy}>Choose files</button>{#if running}<button class="button" onclick={pauseBackup} disabled={stopping}>{stopping ? 'Pausing…' : 'Pause backup run'}</button>{/if}</div>
+          </div>
+        {/if}
+      </section>
+    {:else}
+      <section class="panels" aria-label={title}>
+        {#if current === 'control'}
+          <div class="panel"><h2>Connection</h2><p class="online">Connected to {host} via HTTPS.</p><p>TLS trust: {pinned ? 'Pinned certificate' : 'System certificate store'}</p><p>Restart OpenNAS to connect to another collection.</p></div>
+        {:else if current === 'storage'}
+          <div class="panel"><h2>Storage and health</h2><p>This connection does not expose NAS volume capacity, drive health, temperature, or resource usage.</p></div>
+        {:else if current === 'apps'}
+          <div class="panel"><h2>NAS apps</h2><p>Manage installed apps such as Docker and Jellyfin through your NAS’s own interface.</p></div>
+        {:else}
+          <div class="panel"><h2>NAS recycle bin</h2><p>Use your NAS’s own interface to view or recover deleted items.</p></div>
+        {/if}
+      </section>
+    {/if}
+  </main>
+</div>
+
+<footer>
+  <button onclick={() => navigate('tasks')}>Task Manager{status?.pausedReason ? ' · Paused' : ''}</button>
+  <span>{host ? verifiedLabel : 'No NAS connected'}</span>
+</footer>

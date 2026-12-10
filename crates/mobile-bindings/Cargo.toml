@@ -1,0 +1,46 @@
+[package]
+name = "opennas-mobile"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["staticlib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+required-features = ["bindgen-cli"]
+
+[features]
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+opennas-backup = { path = "../backup" }
+opennas-core = { path = "../core" }
+opennas-protocol = { path = "../protocol" }
+opennas-storage = { path = "../storage" }
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+uniffi = { version = "=0.33.0", default-features = false, features = ["macro-scaffolding"] }
+uuid.workspace = true
+
+[dev-dependencies]
+opennas-backup = { path = "../backup", features = ["test-util"] }
+tempfile = "3"
+
+# Cargo only inherits workspace lints as a group. Mirror them with ADR-0010's
+# lint level for generated scaffolding.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "warn"
+dbg_macro = "deny"
+print_stdout = "deny"

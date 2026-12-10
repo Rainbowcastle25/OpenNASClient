@@ -1,0 +1,279 @@
+# Progress log
+
+Record **actual** command output summaries. Never record expected results as actual.
+
+## Environment and verification status
+| Item | Status |
+| --- | --- |
+| Local Linux build/tests | Gate B suite passing (46/46, 2 consecutive runs, 2026-12-06) |
+| Hosted GitHub Actions CI | **Unverified**. Nothing pushed (pushing needs owner authorization) |
+| iOS simulator | Not started (Phase 3) |
+| Physical device / real NAS | Not started (Gate D) |
+
+## 2026-12-06: Phase 0 (Opus)
+- Inspected the repo: it had only an initial README. Public GitHub repo, so standard hosted runners are free.
+- Wrote the architecture overview, backup state machine, threat model v0, ADRs 0001–0008, AGENTS.md, README, SECURITY.md, APPLE_SETUP.md, ROADMAP, TASKS (GA-1) and the tech-debt register.
+- iOS feasibility (ADR-0005): the PhotoKit background upload (`PHAssetResourceUploadJob`, iOS 26.1+, new extension protocol in iOS 27) accepts an arbitrary runtime `URLRequest`, and Nextcloud already uses it for WebDAV PUT. Bytes can't be transformed. The jobs must be acknowledged. The `BackgroundUploadURLBase` key was **not found** in public sources (open question). Self-signed TLS pinning won't apply to OS-managed transfers (major Gate D risk).
+- Gate A delegated to GPT Sol (GA-1).
+
+## 2026-12-06: GA-1 implementation (Sol)
+
+Local verification used Rust 1.100.0 through mise and Docker Compose 5.8.1.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed without warnings. |
+| `cargo test --locked` | 6 unit tests passed, including all 81 state pairs. 0 failed, 0 ignored. 0 doctests. |
+| `cargo deny check` | Advisories, bans, licenses and sources passed with development dependencies included. Warnings for duplicate `base64` and `windows-sys` versions and unused `BSD-2-Clause` and `Zlib` allowances. |
+| `scripts/webdav-test-env.sh test` | 8 passed, 0 failed, 0 ignored. Apache httpd 2.4.71 reported healthy on `127.0.0.1:8443`. |
+| `scripts/webdav-test-env.sh down` | Passed. The WebDAV container and network were removed. |
+| `actionlint` (1.7.8) | Passed. |
+| `bash -n scripts/webdav-test-env.sh` and `docker compose config -q` | Passed. |
+| `git status --short` after the implementation commits | Only the unrelated untracked `docs/architecture/engine-contracts.md` was present. |
+
+Apache returned HTTP 412 for `MOVE` with `Overwrite: F` and for `PUT` with `If-None-Match: *` when the target already existed. GET verified the original destination bytes after both requests and the original source bytes after MOVE. The second user could access its own DAV root and Apache returned 401 for `opennas-test` on that root. OpenSSL verified the server certificate for both `localhost` and `127.0.0.1`.
+
+CI prints Apache logs on every integration failure. In keeping with ADR-0008, only manual runs upload them as a three-day artifact. Hosted Linux and Windows jobs and Gate A sign-off are pending.
+
+## 2026-12-06: Gate A sign-off (Opus review)
+- Reviewed GA-1 commits dd064c5..d012f58. All four action SHAs match their tags through the GitHub API. No TLS bypass and no ignored tests.
+- Re-ran independently: clippy `-D warnings` was clean. `cargo test --locked`: 6 passed. `scripts/webdav-test-env.sh test`: 8 passed, 0 ignored.
+- **Gate A: PASSED locally.** Hosted CI is still unverified (TD-1).
+- P1-1 (core domain types) delegated to Sol.
+
+## 2026-12-06: P1-1 implementation (Sol)
+
+Local verification used Rust 1.100.0 through mise and cargo-deny 0.22.3.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` | Passed. |
+| `cargo check -p opennas-core --all-features` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed without warnings. |
+| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | Passed without warnings. |
+| `cargo test --locked` | 28 unit tests and 1 compile-fail doctest passed. 0 failed, 0 ignored. |
+| `cargo test --locked -p opennas-core --all-features` | 30 unit tests and 1 compile-fail doctest passed. 0 failed, 0 ignored. The feature tests exercise async hashing and the manual clock. |
+| `cargo deny check` and `cargo deny --all-features check` | Advisories, bans, licenses and sources passed. Warnings covered duplicate `base64`, `getrandom`, and `windows-sys` versions and the unused `BSD-2-Clause` allowance. The `--all-features` flag required placement before `check`. |
+| `git diff --check` | Passed. |
+
+The two seeded path properties each ran 512 cases. Adversarial unit cases cover literal and encoded dot segments, encoded separators, malformed UTF-8, mismatched origins, prefix siblings, Unicode expansion, and Windows device and drive names. The WebDAV integration suite is outside this core-only task's scope.
+
+`RemotePath::from_href` decodes each segment once, compares the decoded base before NFC normalization, and accepts one trailing slash on a collection href. `ServerConfig` checks the parsed base path for encoded separators and malformed escapes. Local restore rejects Windows-invalid names across platforms. HTTP 404 maps to `Permanent` under the state machine's fallback rule. The synchronous hash reader uses `buf_size` to limit each read within its fixed 256 KiB buffer. Retry jitter is additive up to the base delay, with a 15-minute cap on the result. The eight-attempt limit is reached first with the current constants.
+
+## 2026-12-06: P1-1 review (Opus)
+- Reviewed dd3cae0..1997a6b. Href containment, encoded separators, dot segments and the prefix-sibling base are correctly rejected. Secret redaction is tested. Re-ran `cargo test --locked`: passing.
+- Design gap found: NFC normalization means foreign NFD names can't be fetched by reconstructed URL. Fix scheduled in P1-3 (keep the raw href).
+- P1-2 (storage) and P1-3 (protocol) delegated in parallel.
+
+## 2026-12-06: P1-2 review (Opus)
+- Merged p1-2-storage (5618f29) fast-forward. Reviewed the schema CHECK constraints (required facts per state, `verified_sha256 = local_sha256` enforced in SQL), CAS transition SQL, IMMEDIATE-transaction claim and recovery, and the append-only event triggers.
+- Re-ran `cargo test --locked`: 28 core + 20 storage unit tests + 1 doctest passed, 0 ignored.
+- Notes carried into P1-4: (a) `Interrupted → Queued` clears `temp_path`, so the backup crate must delete the temp object (or record it) before re-queueing, and must also run a periodic sweep of `.opennas/tmp/` for orphaned `.part` files not referenced by any live item; (b) a late external OS callback must be matched by `external_job_id`, not just the item id.
+
+## 2026-12-06: P1-3 review and merge (Opus)
+- Reviewed the pinned-leaf verifier (constant-time fingerprint check, validity dates, TLS 1.2/1.3 handshake signatures verified via ring provider algorithms), redirects disabled, multistatus body cap, exact-href preservation, `OwnedRemoteObject` restriction.
+- Merged p1-3-protocol (resolved Cargo.toml conflict, regenerated lockfile). Verification on the merged tree: fmt ok; clippy `-D warnings` clean; unit tests 28 core + 9 protocol + 20 storage + 1 doctest passed; `cargo deny check`: advisories/bans/licenses/sources ok; `scripts/webdav-test-env.sh test`: 8 smoke + 5 transport passed, 0 ignored (507 storage-full confirmed).
+- **Phase 1 foundations complete.** P1-4 (backup engine) delegated.
+
+## 2026-12-06: P1-4 backup engine implementation (Sol)
+
+Local verification used Rust 1.100.0 through mise, cargo-deny 0.22.3, and the loopback Apache 2.4.71 Docker fixture.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` and `git diff --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed without warnings, including a second run with `--all-features`. |
+| `cargo test --locked` | 86 unit tests passed (26 backup, 29 core, 9 protocol, 22 storage) and 1 compile-fail doctest passed. 0 failed, 0 ignored. |
+| `cargo deny check` and `cargo deny --all-features check` | Advisories, bans, licenses and sources passed. Warnings covered duplicate `base64`, `getrandom`, `io-lifetimes`, `syn`, and `windows-sys` versions and the unused `BSD-2-Clause` allowance. |
+| `scripts/webdav-test-env.sh test` | 18 passed (5 backup, 8 smoke, 5 protocol), 0 failed, 0 ignored. The backup suite verified byte equality after restoring 5 MiB, distinct destinations, identical-file deduplication, bad-credential pause, and the quarantine source precondition. |
+| `scripts/webdav-test-env.sh down` | Passed. Removed the test container and network. |
+
+The expanded Docker suite initially exposed Apache returning 403 for two concurrent MKCOLs when the second filesystem create hit EEXIST. The transport now confirms the collection with PROPFIND after that response. The full suite passed after the fix.
+
+Storage v2 persists the original destination and conflict index, remembers used external job IDs, and commits duplicate resolution through the allowed state edges in one transaction. A migration regression exercises v1 records, including ambiguous legacy job IDs. Quarantine requires durable ownership, uses the exact href, and sends a source precondition when a strong ETag is available.
+
+Restore uses a directory-relative no-clobber hard link after hash verification. The destination filesystem must support hard links. Local source paths are UTF-8. A directory restore needs a trusted manifest hash or a verified SQLite hash for each file. The temp sweep uses the coordinating store's live references. Verification here was on Linux. Windows, actual NAS behavior, and Gate B sign-off remain pending.
+
+`cap-std` and `cap-fs-ext` provide no-follow filesystem operations with directory handles. `tokio-util` supplies cancellation tokens and streaming reads. `tempfile` is a development dependency for isolated local fixtures. The cargo-deny exception is scoped to the Windows dependency `winx` and its Apache-2.0 license with LLVM exception.
+
+## 2026-12-06 P1-5 review fixes (Sol)
+
+Local verification used Rust 1.100.0 through mise, cargo-deny, and the loopback Apache 2.4.71 Docker fixture.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` and `git diff --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed without warnings. |
+| `cargo test --locked` | 103 unit tests passed (40 backup, 29 core, 10 protocol, 24 storage), plus 1 compile-fail doctest. 0 failed, 0 ignored. |
+| `cargo deny check` | Advisories, bans, licenses and sources passed. Warnings covered duplicate `base64`, `getrandom`, `io-lifetimes`, `syn`, and `windows-sys` versions and the unused `BSD-2-Clause` allowance. |
+| `scripts/webdav-test-env.sh test` | 19 passed (6 backup, 8 smoke, 5 protocol), 0 failed, 0 ignored. |
+| `scripts/webdav-test-env.sh down` | Passed. The fixture container and network were removed. `docker compose ps` showed no running fixture. |
+
+| Finding | Regression evidence on the P1-4 baseline |
+| --- | --- |
+| 1 | The fake transport and Docker regressions both saw the replacement moved and the original bytes written at its former path. The passing tests cover a missing validator in the fake transport and strong and weak Apache validators. Apache fixture mtimes are set explicitly for deterministic ETags. |
+| 2 | The second store swept one live temp belonging to the first store. The v2 migration regression also confirmed the baseline stayed at schema 2. |
+| 3 | The late upload commit succeeded against the new claim. The passing tests exercise an actual second lease holder, recovery and re-claim, and renewal through the timeout boundary. |
+| 4 | Publishing succeeded after the staged file entry was substituted. |
+| 5 | The lost final MOVE at the retry limit produced `Failed`. The passing tests also cover cancellation after placement and crash recovery with an outstanding final-write intent. |
+| 6 | The expired job stayed `Transferring` during a scheduler pass. The passing tests also reconcile the OS job set and exercise job and generation guards from a non-holder. |
+| 7 | An mtime-only change left the existing version `Failed`. The passing tests also restart with a persisted rescan obligation. |
+| 8 | A listing with another valid child gave no truncation indication. The passing tests also check the explicit directory-restore error. |
+| 9 | A failed temp DELETE returned a transport error from the scheduler before the unrelated item could run. |
+| 10 | The attempt count was zero when the quarantine MOVE started. The passing tests also restart after a lost quarantine response and confirm that the count stays at one. |
+
+The v3 migration adds the store identity and engine lease, item claim generations, write and quarantine intent, final and orphan metadata, rescan obligations and temp cleanup backoff. The tests reopen a v2 store and exercise all 81 state pairs. The config-supplied ID still controls the final destination prefix. The SQLite-generated UUID scopes temporary files, and legacy unscoped files are preserved. Existing tests now take a second store lease for simulated restarts and check removal of temp bytes using their actual uploaded path after the reference is cleared. No tests were skipped. The state machine, module contracts, architecture overview, threat model and tech-debt register describe the changed behavior and accepted residual risks.
+
+The write validator follows ADR-0009 and comes from a separate PROPFIND. The tests verify protection against replacement after that observation. A replacement between the final write and its PROPFIND would require a validator tied to the write response to distinguish. Windows and physical devices were outside the local verification.
+
+## 2026-12-06: P1-4/P1-5 review rounds (Opus + Sol High reviewers)
+- Round 1 (independent Sol High review of P1-4) found 10 defects, including quarantine of foreign files, a cross-device temp sweep, stale-worker commits and a restore staging race. ADR-0009 was written and P1-5 fixed all 10 (each with a regression test that failed before the fix). Opus re-ran: 103 unit + 1 doctest + 19 integration passed.
+- Round 2: the first attempt was blocked by the provider content filter and re-run with correctness-focused wording. It found 8 more defects (a delayed external callback validator, lease takeover under a live worker, rescan loops, a reconcile snapshot race, an integrity budget bypass, restore across mounts). ADR-0009 Amendment 1 replaces the heartbeat lease with an OS file lock. P1-6 delegated.
+- Gate B remains blocked on P1-6.
+
+## 2026-12-06: P1-6 round-two correctness fixes
+
+Verified locally through mise with Rust 1.100.0 and the loopback Apache WebDAV fixture.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` and `git diff --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
+| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | Passed. |
+| `cargo test --locked` | 115 unit tests passed (50 backup, 29 core, 10 protocol, 26 storage) plus 1 compile-fail doctest. 0 failed, 0 ignored. Both exhaustive state-pair tests passed. |
+| `cargo deny check` | Advisories, bans, licenses and sources passed. Six warnings covered duplicate versions of `base64`, `getrandom`, `io-lifetimes`, `syn` and `windows-sys`, and the unused `BSD-2-Clause` allowance. |
+| `scripts/webdav-test-env.sh test` | 19 passed (6 backup, 8 smoke, 5 protocol). 0 failed, 0 ignored. |
+| `scripts/webdav-test-env.sh down` | Passed. The fixture container and network were removed. |
+
+| Finding | Regression and result before the fix |
+| --- | --- |
+| 1 | `r2_1_delayed_external_callback_preserves_the_foreign_replacement` failed because the callback recorded the replacement's validator and quarantine moved it. The callback now uses only a strong validator from the original PUT response. |
+| 2 | `r2_2_live_engine_excludes_takeover_across_clock_jumps_then_releases_on_drop` failed on live takeover. `r2_2_non_holder_can_only_report_external_outcomes` first failed on cancellation and later exposed unguarded reconciliation. `r2_2_cleanup_preserves_a_replacement_of_the_validated_temp` failed because DELETE removed the replacement. The OS lock fences recovery and cancellation, callback writes are job-scoped, and temp DELETE honors a known strong validator. `r2_2_engine_lock_requires_ownership_and_persists_diagnostic_generation` also checks drop, reacquisition and generation in SQLite. |
+| 3 | `r2_3_duplicate_verifies_while_temp_cleanup_retries_across_restart` and `r2_3_lost_move_duplicate_verifies_despite_failed_temp_cleanup` failed with the matching item still `Interrupted`. The duplicate enters unowned verification with an independent durable temp cleanup obligation. |
+| 4 | `r2_4_rescan_refreshes_historical_failed_hash_and_preserves_cancellation` failed because the historical version stayed `Failed`. Rescan settlement re-queues eligible failed versions and refreshes source facts atomically. Cancelled versions stay cancelled. |
+| 5 | `r2_5_twelve_source_changes_back_off_and_each_scheduler_run_terminates` failed because one run chased all twelve changes. Repeated source changes persist their next due time and carry their backoff across versions. `r2_4_r2_5_v3_upgrade_preserves_pending_rescans_and_engine_generation` failed on the missing schema columns before v4. |
+| 6 | `r2_6_reconcile_does_not_expire_jobs_planned_after_the_snapshot` failed by expiring both jobs. Reconciliation now matches only missing job ID and generation pairs from the pre-query snapshot. |
+| 7 | `r2_7_corrupt_placements_without_a_validator_exhaust_the_integrity_budget` failed with `Verified` and attempt 0 after eight corrupt placements. A suffix re-plan charges the integrity failure and the eighth attempt ends in `Failed(Integrity)`. |
+| 8 | `r2_8_stages_beside_the_target_to_avoid_cross_device_publish` failed with injected `CrossesDevices`. Staging and publish now share the target parent directory and cleanup still uses the open handle. |
+| 9 | The strengthened baseline run at `aaff9eb` had two failures and three passes. F3 failed on live takeover and F6 failed by expiring the post-snapshot job. Fake F1, trusted-hash F8 and the second-retry F9 already passed. Docker F1 ran separately and failed because it moved the replacement before re-uploading the original. All six pass with the fixes. |
+
+Schema v4 preserves diagnostic engine and item claim generations, removes the heartbeat, makes existing rescan obligations due, and adds rescan backoff, validated temp metadata and independent duplicate cleanup records. It clears old external quarantine validators captured after the write. The state machine, engine contracts, overview and ADR-0009 cross-references document the changes. The obsolete heartbeat-renewal test now exercises lock ownership and generation. The lost-MOVE cleanup fixture keeps the original temp content so it still matches the persisted PUT validator. The restore mount regression uses a publish seam that returns the cross-device error. Gate B sign-off remains with P2-1.
+
+## 2026-12-06: P1-6 verification (Opus)
+- Re-ran on 8879532: clippy `-D warnings` clean; unit tests 50 backup + 29 core + 10 protocol + 26 storage + 1 doctest passed; integration 6 backup + 8 smoke + 5 transport passed; 0 ignored. The engine lock uses `File::try_lock` (storage/src/lease.rs).
+- Review round 3 is deferred to the Gate B sign-off review, which covers the engine and the Gate B suite together. P2-1 delegated.
+
+## 2026-12-06 P2-1 Gate B integration suite (Sol)
+
+The suite covers every Gate B item with independent raw GET and recursive remote snapshots, persistent SQLite assertions, real tmpfs exhaustion and pipe-signalled child-process crashes. See the [Gate B test map](docs/development/gate-b.md).
+
+| Command | Result |
+| --- | --- |
+| `mise x rust@1.100.0 -- cargo fmt --all --check` | Passed. |
+| `mise x rust@1.100.0 -- cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed without warnings. |
+| `mise x rust@1.100.0 -- cargo test --locked` | 115 unit tests and 1 compile-fail doctest passed. 0 failed, 0 ignored. |
+| `mise x rust@1.100.0 -- cargo deny check` | Advisories, bans, licenses and sources passed. Warnings for duplicate base64, getrandom, io-lifetimes, syn and windows-sys versions and the unused BSD-2-Clause allowance. |
+| `scripts/webdav-test-env.sh test`, run 1 | 42 passed, 0 failed, 0 ignored, 0 filtered out. Wall time 75.157 s. |
+| `scripts/webdav-test-env.sh test`, run 2 | 42 passed, 0 failed, 0 ignored, 0 filtered out. Wall time 68.212 s. |
+| `scripts/webdav-test-env.sh down` | Passed. The fixture container and network were removed. |
+
+Each integration run included 23 new tests and the 19 existing tests. Wall times include fixture startup.
+
+The source traversal regression initially failed with `assertion left == right failed: left: Permanent, right: InvalidInput`. The engine already refused the path. The fix maps local invalid-input errors to `InvalidInput`.
+
+Apache returned a weak ETag immediately after a fresh MOVE, causing both initial corruption tests to report `Elapsed(())` while waiting for quarantine. The tests now backdate their fixture temp objects before MOVE so Apache emits the strong ETag required by the contract. The initial MOVE recovery assertions expected zero attempts and reported `left: 1, right: 0`. Both now assert the documented one-attempt charge on Interrupted → Queued and independently assert zero re-uploads and exactly one remote copy.
+
+The concurrent test stages both real uploads before controlling delivery order of the two final MOVE requests. The child recovery tests use actual SIGKILL at all three requested points on Linux. Gate B sign-off remains with Opus. Hosted CI remains unverified.
+
+## 2026-12-06: Gate B suite and review round 3 (Opus)
+- P2-1 is at dfa90d6. Opus re-ran it independently: fmt ok, clippy clean; 115 unit tests + 1 doctest; cargo deny ok; `scripts/webdav-test-env.sh test` gave 42 passed, 0 ignored, in 66.7 s.
+- Round 3 (Sol High) considers items 1–6, 7a–c, 7e, 7f, 7h and 7i adequately proven. Its confirmed findings: destination change falsely reports items as backed up (High); a partial upload persists until resume after a 507 (7g); a quarantined intact copy isn't restorable after a false mismatch; direct restore of an NFD directory returns 404; and 7d doesn't prove temp cleanup. **Gate B is held.** P2-2 delegated.
+
+## 2026-12-06 P2-2 round-three fixes (Sol)
+
+| Item | Regression evidence and fix |
+| --- | --- |
+| 1 | `r3_1_verified_store_refuses_a_different_destination_root` initially started and reported one backed-up item against the other DAV root. The store now binds the normalized HTTPS collection and device folder under the OS lock before recovery. The v4 migration regression initially failed on the missing fingerprint column and now checks adoption and reopening. A core test covers default ports, host case and URL encoding while preserving distinct collection names. |
+| 2 | `r3_2_real_tmpfs_exhaustion_cleans_the_partial_before_resume` initially returned 207 for the seeded partial where 404 was required. `r3_2_paused_cleanup_keeps_a_failed_delete_pending_with_backoff` initially observed zero cleanup failures because the engine had never attempted cleanup. The engine attempts DELETE while paused and keeps failed cleanup pending with backoff. After the fix, temporarily bypassing the engine's DELETE call reproduced the 207 in 7g. |
+| 3 | `r3_3_restore_recovers_an_intact_quarantine_after_the_source_disappears` initially returned `ItemUnavailable`. The engine now persists the quarantine path and expected hash and publishes item restores only after a matching readback. The corrupt-copy companion checks `Integrity` and an empty restore target. The v5 migration regression initially failed on the missing intent column and now checks that an existing pending move and its attempt charge survive the migration. |
+| 4 | `r3_4_restores_a_listed_nfd_directory_directly` initially returned HTTP 404. The directory restore API now takes the listed entry and uses its exact href at every level. |
+| 5 | `r3_5_reset_mid_put_retries_once_and_sweep_leaves_no_partial_upload` passed with the existing engine. The test writes and reads the cut body prefix at the recorded temp path before retry. Temporarily bypassing the shared engine DELETE call made it fail with 207 at that path after retry and sweep, where 404 was required. |
+
+Both DELETE mutations were reverted. Schema v5 adds destination binding for legacy and new stores. Schema v6 preserves pending quarantine intent and adds retained-copy metadata. The [engine contracts](docs/architecture/engine-contracts.md), [state machine](docs/architecture/backup-state-machine.md) and [Gate B test map](docs/development/gate-b.md) describe the changes. The lease and concurrency fixtures now preserve the configured device folder and proxy URL respectively when reopening stores. Their initial full checks exposed these fixture mismatches after destination binding was enabled.
+
+| Command | Result |
+| --- | --- |
+| `mise x rust@1.100.0 -- cargo fmt --all --check` and `git diff --check` | Passed. |
+| `mise x rust@1.100.0 -- cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed without warnings, including a separate run with `--all-features`. |
+| `mise x rust@1.100.0 -- cargo test --locked` | 119 unit tests passed (51 backup, 30 core, 10 protocol, 28 storage), plus 1 compile-fail doctest. 0 failed and 0 ignored. |
+| `mise x rust@1.100.0 -- cargo deny check` | Advisories, bans, licenses and sources passed. Existing warnings cover five duplicate dependency versions and the unused BSD-2-Clause allowance. |
+| `scripts/webdav-test-env.sh test`, final run 1 | 46 passed, 0 failed, 0 ignored and 0 filtered out. Wall time 74.347 s. |
+| `scripts/webdav-test-env.sh test`, final run 2 | 46 passed, 0 failed, 0 ignored and 0 filtered out. Wall time 69.837 s. |
+| `scripts/webdav-test-env.sh down` | Passed after the consecutive runs. Docker removed the fixture container and network. |
+
+## 2026-12-06: **Gate B: PASSED locally** (Opus sign-off)
+- HEAD ca70c7f. Independent Opus run: `cargo fmt --check` ok; clippy `--all-features -D warnings` clean; `cargo test --locked` gave 51 backup + 30 core + 10 protocol + 28 storage + 1 doctest = 120 passed, 0 ignored; `cargo deny check`: advisories, bans, licenses and sources ok; `scripts/webdav-test-env.sh test` **run 1: 46 passed / 0 failed / 0 ignored; run 2: 46 passed / 0 failed / 0 ignored**. No `#[ignore]`, `continue-on-error` or TLS bypass anywhere.
+- Review history: 3 independent Sol High rounds (10 + 8 + 5 confirmed findings, all fixed with regression tests that failed first). ADR-0009 and its amendment were written along the way.
+- Every Gate B item 1–7i is mapped in `docs/development/gate-b.md`.
+- **Unverified:** hosted GitHub Actions (nothing pushed; TD-1), Windows runtime behaviour, and real UGREEN WebDAV behaviour (Gate D).
+
+## 2026-12-06: Phase 3 started (Opus)
+- P3-1 UniFFI bindings merged (4ab12b1). Opus re-ran on the merged tree: clippy `--all-features -D warnings` clean; 127 unit tests passed; `scripts/webdav-test-env.sh test` 47 passed; 0 ignored. Swift sources generate on Linux. **Swift compile, XCFramework and simulator: unverified** (no macOS here, nothing pushed).
+- P3-0 mockup `design-mockups/opennas-v1.html` (icon-first, Blueprint) is waiting on Rain's approval. No production UI code until approved (Rain's design rule).
+
+## 2026-12-06: P3-2 Desktop File Workspace
+
+The approved text-led File Workspace is implemented in Tauri 2 and Svelte 5. The Rust host uses the system credential store, existing HTTPS WebDAV transport, and backup engine for file browsing, bounded previews, backups, and verified restores. The desktop workspace also filters the open folder by media type and displays queue status and engine alerts.
+
+| Command | Result |
+|---|---|
+| `npm ci` and `npm run check` in `apps/desktop` | Passed. Svelte reported 0 errors and 0 warnings. |
+| `npm run tauri -- build --debug --no-bundle --ci -- --locked` | Frontend build and Linux desktop binary passed. |
+| `cargo fmt --all --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
+| `cargo test --locked` | 127 passed including 1 doctest, 0 failed, 0 ignored. |
+| `cargo deny check` | Advisories, bans, licenses and sources passed, with warnings for duplicate versions and an unused license allowance. |
+| `scripts/webdav-test-env.sh test` | 47 passed, 0 failed, 0 ignored. |
+| `actionlint .github/workflows/rust.yml` | Passed. |
+| `npm audit` in `apps/desktop` | 0 vulnerabilities reported. |
+
+The Linux desktop smoke used the native credential store and file pickers with the Docker fixture. It connected over HTTPS, browsed the collection, uploaded and verified a PNG, reopened the app with the persisted verified record, and restored the PNG. The restored SHA-256 matched both the original and verified hashes in SQLite. `scripts/webdav-test-env.sh down` stopped and removed the fixture.
+
+The Linux CI job now builds the frontend and installs the native build dependencies before workspace clippy. Windows desktop, hosted CI, vendor-specific NAS integrations, and the SwiftUI app remain unverified or pending. See [desktop setup](docs/development/desktop.md).
+
+## 2026-12-06: First hosted CI (PR #1)
+- Branch `p3-file-workspace` pushed (owner authorized PRs). **Hosted CI, first run:** fmt-clippy, test, deny, integration (Docker WebDAV) and test-windows all **passed** on GitHub-hosted runners. The macOS `bindings` job was queued at the time of writing.
+- P3-2R desktop review (Sol High) confirmed 6 findings (account-keyed store, restorable names, preview bounds, duplicate hrefs, certificate rotation UX, Windows IPC scheme) and 1 plausible one (webview-controlled pin). P3-2F delegated.
+
+## 2026-12-06: P3-2F desktop review fixes (Sol)
+
+| Finding | Regression evidence and fix |
+| --- | --- |
+| 1. Account scope | `usernames_at_the_same_collection_never_share_verified_records` initially found one verified row under both accounts. The system credential profile and SQLite filename now use the same URL-and-username digest. `native_profile_preserves_the_account_id_across_password_and_trust_changes` checks the profile format and stable ID. The iOS bindings guide records the same keying rule. |
+| 2. Restore names | `verified_unix_name_with_a_colon_restores_unchanged` initially failed with `InvalidRestoreName`. Restore keeps valid Unix names, maps Windows-reserved names before suffixing, and returns the original and actual paths. `portable_restore_names_map_reserved_characters_and_windows_devices` and `portable_restore_applies_conflict_suffix_after_mapping_and_reports_the_name` exercise the mapping on any platform. |
+| 3. Preview limits | `newer_preview_cancels_the_previous_transfer_before_starting` initially observed an overlapping transfer and `preview_rejects_a_small_png_with_excessive_dimensions` initially accepted the oversized PNG. Rust serializes cancellable requests, parses JPEG/PNG dimensions and returns binary IPC. Companion tests cover a stale request and an image at the pixel limit. |
+| 4. Duplicate hrefs | `duplicate_hrefs_keep_first_metadata_and_leave_room_for_distinct_entries` initially returned the same href twice. The parser preserves the first entry, counts conflicting repetitions and applies the limit to unique hrefs. The desktop reports conflicts and keys rows by exact href. |
+| 5. Trust | `connect_rejects_webview_supplied_pin` initially accepted the pin. The native profile owns trust. A rejected pinned handshake reports sanitized text and supplies certificate details for a native confirmation dialog. The existing `custom_ca_and_pinned_leaf_connect_but_wrong_pin_and_system_roots_fail` integration test now checks the changed leaf details and sanitized message. |
+| 6. Windows IPC | `windows_webview_uses_the_ipc_scheme_allowed_by_csp` initially found HTTP selected with HTTPS allowed by CSP. The main window now uses the HTTPS scheme. A separate, non-required `desktop-windows` workflow builds changes under `apps/desktop/**` on `windows-2025`. |
+
+| Command | Result |
+| --- | --- |
+| `npm ci` and `npm run check` in `apps/desktop` | Passed. Svelte reported 0 errors and 0 warnings. npm reported 0 vulnerabilities. |
+| `mise x rust@1.100.0 -- npm run tauri -- build --debug --no-bundle --ci -- --locked` | Passed. Built the frontend and Linux debug desktop application. |
+| `mise x rust@1.100.0 -- cargo fmt --all --check` and `git diff --check` | Passed. |
+| `mise x rust@1.100.0 -- cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
+| `mise x rust@1.100.0 -- cargo test --locked` | 130 unit tests passed (56 backup, 30 core, 5 mobile, 11 protocol, 28 storage) plus 1 compile-fail doctest. 0 failed, 0 ignored. |
+| `mise x rust@1.100.0 -- cargo test --locked -p opennas-desktop` | 8 passed, 0 failed, 0 ignored. |
+| `mise x rust@1.100.0 -- cargo deny check` | Advisories, bans, licenses and sources passed. 29 duplicate dependency warnings and 5 unused license allowance or exception warnings. |
+| `scripts/webdav-test-env.sh test`, then `down` | 47 passed, 0 failed, 0 ignored. The Docker fixture and network were removed. |
+| `mise x actionlint@1.7.8 -- actionlint` | Passed. |
+| `harness check` | Exit 0, UNWIRED. The repo has no `tools/playtest/` configuration. |
+
+An automated Linux WebKit smoke with isolated Secret Service and the loopback Docker fixture verified that dismissing the native certificate prompt leaves the original pin set, confirming the prompt permits connection, and restarting uses the saved replacement. It also verified that an oversized PNG is rejected and that binary IPC renders a valid PNG. Windows runtime and the new hosted job remain unverified. The desktop adds `imagesize` for header-only image dimension checks, reuses `tempfile` for isolated database tests, and drops its direct `base64` dependency. Collection-only databases from earlier desktop builds stay in place. Save credentials again to open the new account-scoped store. Certificate changes during an open session require reconnecting from a fresh process.
+
+## 2026-12-07: Phase 3 status (Opus)
+- **Desktop (P3-2/P3-2F):** File Workspace (Tauri 2 + Svelte 5). The review findings are fixed (account-keyed stores, restorable names, preview bounds, native certificate trust). Hosted CI on PR #1 has all 7 checks green, including the Windows desktop build.
+- **iOS (P3-3/P3-3F):** SwiftUI app plus the PhotoKit background-upload extension, Keychain, the URLSession fallback, and Rust-fenced handoffs (ADR-0005 Amendment 1). A Sol High review found 8 confirmed issues, all fixed. **Hosted macOS CI: the XCFramework builds, the app and extension compile, and 18/18 Swift tests pass on the iPhone simulator** (PR #2 at 34e13d2). Merged into `p3-file-workspace`.
+- **Gate C (end-to-end desktop + simulator):** partial. The desktop end-to-end run against the Docker WebDAV server was done manually on Linux (connect, browse, upload, verify, restore). The iOS app is tested at the unit and logic level on the simulator. A simulator end-to-end run against WebDAV isn't automated yet (the next task). Windows desktop runtime is unverified.
+- **Gate D (device + real UGREEN NAS):** pending the owner's Apple Developer account. See the `APPLE_SETUP.md` checklist.

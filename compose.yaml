@@ -1,0 +1,31 @@
+name: opennas-webdav-test
+
+services:
+  webdav:
+    # httpd:2.4 (Apache httpd 2.4.71)
+    image: httpd:2.4@sha256:eef26a140e2817b6d9fa9b9eba883eb79b5a40032ca988503c8f7e40f90d0959
+    ports:
+      - "127.0.0.1:8443:443"
+    volumes:
+      - ./tests/fixtures/webdav:/usr/local/apache2/conf/opennas:ro
+      - ./target/webdav-test/tls:/run/webdav/tls:ro
+      - ./target/webdav-test/htpasswd:/run/webdav/htpasswd:ro
+    tmpfs:
+      - /srv/dav:size=64m,uid=33,gid=33,mode=0750,nosuid,nodev,noexec
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        install -d -o www-data -g www-data -m 0750 /srv/dav/test /srv/dav/other
+        exec httpd-foreground -f conf/opennas/httpd.conf
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          printf 'GET /dav/test/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' |
+          openssl s_client -quiet -verify_return_error -verify_ip 127.0.0.1
+          -CAfile /run/webdav/tls/ca.pem -connect 127.0.0.1:443 2>/dev/null |
+          awk '/^HTTP\/1\.1 401 / { ready = 1 } END { exit !ready }'
+      interval: 2s
+      timeout: 3s
+      retries: 10

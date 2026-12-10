@@ -1,0 +1,29 @@
+[package]
+name = "opennas-protocol"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes.workspace = true
+futures-util.workspace = true
+httpdate.workspace = true
+opennas-core = { path = "../core" }
+percent-encoding.workspace = true
+quick-xml.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+x509-cert.workspace = true
+
+[lints]
+workspace = true
