@@ -530,7 +530,7 @@ Read ADR-0011, the threat model rows T16–T22, and ADR-0003/0010 first. Order: 
   - `POST /admin/links` renders the link page. The link sits in `<code id="pair-link" data-link="…">` with a copy button and a 5-minute expiry notice.
     - The link `url` is `OPENNAS_PUBLIC_URL` if set. Otherwise it's `https://{Host}/`, built from the request's `Host` header, which must parse as a host plus optional port. If it doesn't, the page shows an error explaining `OPENNAS_PUBLIC_URL`.
   - `GET /admin/status` (session required) returns JSON with a device count and recent pairings, for polling.
-  - Styling: functional and neutral for now. **Opus applies the approved Icon-first mockup later**, so keep markup semantic and the CSS in one file.
+  - Styling: follow the **approved mockup** `design-mockups/opennas-pairing-v1.html` (NAS screens) and `design-mockups/APPLY-PLAN-pairing.md`. Copy the Blueprint dark tokens and component CSS into one `/admin/app.css`, use inline SVG symbols for icons, and load no external fonts or assets. Follow the word budget: icons with `aria-label` and `title`, and no helper paragraphs.
 - **CLI:**
   - `opennas-companion` with no args runs the service.
   - `opennas-companion healthcheck` does a GET on `http://127.0.0.1:8081/pair/v1/info` with `X-OpenNAS-Client-IP: 127.0.0.1` and exits 0 or 1. Use a plain loopback TCP request with no TLS; it's inside the container.
@@ -587,7 +587,7 @@ Read ADR-0011, the threat model rows T16–T22, and ADR-0003/0010 first. Order: 
 - **UI:** an "Add NAS" view with a paste field (the primary action), a Link button, a summary card after inspection, and progress and error states.
   - On success, call the existing `connect` with the returned endpoint.
   - Show compatibility notices: "Update the OpenNAS app on your NAS" or "Update this app".
-  - Follow the **approved mockup** (Opus will supply it in this task's brief).
+  - Follow the **approved mockup** `design-mockups/opennas-pairing-v1.html` (desktop screens) and `design-mockups/APPLY-PLAN-pairing.md`. It's the first-run screen and is also reachable from Settings → Connection.
   - Keep `--save-credentials` working as the fallback for plain UGOS WebDAV.
 - **Tests (Rust):**
   - The webview cannot supply a pin, secret or username (same pattern as `connect_rejects_webview_supplied_pin`).
