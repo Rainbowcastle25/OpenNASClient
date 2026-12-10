@@ -28,8 +28,8 @@ use crate::{
     admin,
     config::Identity,
     security::{
-        ClaimLimit, LINK_TTL, LoginLimit, PairingTokens, PasswordHash, Sessions, cookie_token,
-        lan_address, same_secret,
+        ClaimLimit, LoginLimit, PairingTokens, PasswordHash, Sessions, cookie_token, lan_address,
+        link_ttl, same_secret,
     },
     store::{Device, MAX_DEVICES, PersistentState, Store, StoreError, StoredDevice, random_uuid},
 };
@@ -551,7 +551,8 @@ async fn link(
             .into_response());
     };
     let Inner { tokens, rng, .. } = &mut *inner;
-    let token = tokens.issue(now, rng);
+    let ttl = link_ttl();
+    let token = tokens.issue(now, ttl, rng);
     let link = PairingLink {
         origin,
         leaf_sha256: app.fingerprint,
@@ -562,7 +563,7 @@ async fn link(
     Ok(admin::link(
         &app.identity.name,
         &link,
-        LINK_TTL,
+        ttl,
         &inner.persistent.devices,
         &csrf,
     ))

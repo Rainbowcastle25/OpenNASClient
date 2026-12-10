@@ -12,10 +12,27 @@ use subtle::{ConditionallySelectable, ConstantTimeEq};
 use time::{Duration, OffsetDateTime};
 
 pub(crate) const SETUP_TTL: Duration = Duration::minutes(15);
-pub(crate) const LINK_TTL: Duration = Duration::minutes(5);
+const LINK_TTL: Duration = Duration::minutes(5);
 const SESSION_IDLE: Duration = Duration::hours(12);
 const CLAIM_WINDOW: Duration = Duration::minutes(1);
 const LOGIN_WINDOW: Duration = Duration::minutes(15);
+
+pub(crate) fn link_ttl() -> Duration {
+    link_ttl_from(|name| std::env::var(name).ok())
+}
+
+/// Release builds ignore the override; only the `test-ttl` Gate P image honours it.
+fn link_ttl_from(lookup: impl Fn(&str) -> Option<String>) -> Duration {
+    #[cfg(feature = "test-ttl")]
+    if let Some(seconds) =
+        lookup("OPENNAS_TOKEN_TTL_SECS").and_then(|value| value.parse::<u32>().ok())
+    {
+        return Duration::seconds(i64::from(seconds));
+    }
+    #[cfg(not(feature = "test-ttl"))]
+    let _ = lookup;
+    LINK_TTL
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct PasswordHash(Secret<String>);
@@ -96,14 +113,19 @@ pub(crate) fn lan_address(ip: IpAddr) -> Option<IpAddr> {
 pub(crate) struct PairingTokens(VecDeque<(ContentHash, OffsetDateTime)>);
 
 impl PairingTokens {
-    pub(crate) fn issue(&mut self, now: OffsetDateTime, rng: &mut impl CryptoRng) -> PairingToken {
+    pub(crate) fn issue(
+        &mut self,
+        now: OffsetDateTime,
+        ttl: Duration,
+        rng: &mut impl CryptoRng,
+    ) -> PairingToken {
         self.0.retain(|(_, expires)| now < *expires);
         if self.0.len() == 5 {
             self.0.pop_front();
         }
         let token = PairingToken::generate(rng);
         self.0
-            .push_back((digest(token.expose().as_bytes()), now + LINK_TTL));
+            .push_back((digest(token.expose().as_bytes()), now + ttl));
         token
     }
 
@@ -216,13 +238,34 @@ mod tests {
     use opennas_core::{Clock, ManualClock};
     use rand::{SeedableRng, rngs::StdRng};
 
+    #[cfg(not(feature = "test-ttl"))]
+    #[test]
+    fn release_build_ignores_the_token_ttl_override() {
+        let lookup = |name: &str| (name == "OPENNAS_TOKEN_TTL_SECS").then(|| "0".to_owned());
+        assert_eq!(link_ttl_from(lookup), LINK_TTL);
+    }
+
+    #[cfg(feature = "test-ttl")]
+    #[test]
+    fn test_ttl_build_honours_a_valid_override_only() {
+        let ttl = |value: &'static str| {
+            link_ttl_from(move |name| (name == "OPENNAS_TOKEN_TTL_SECS").then(|| value.to_owned()))
+        };
+        assert_eq!(ttl("0"), Duration::ZERO);
+        assert_eq!(ttl("7"), Duration::seconds(7));
+        assert_eq!(ttl("-1"), LINK_TTL);
+        assert_eq!(link_ttl_from(|_| None), LINK_TTL);
+    }
+
     #[test]
     fn token_lookup_checks_all_slots_and_consumes_the_match_once() {
         let now = OffsetDateTime::UNIX_EPOCH;
         let mut rng = StdRng::seed_from_u64(4);
         for position in 0..5 {
             let mut tokens = PairingTokens::default();
-            let issued: Vec<_> = (0..5).map(|_| tokens.issue(now, &mut rng)).collect();
+            let issued: Vec<_> = (0..5)
+                .map(|_| tokens.issue(now, LINK_TTL, &mut rng))
+                .collect();
             assert!(!tokens.consume(&PairingToken::generate(&mut rng), now));
             assert!(tokens.consume(&issued[position], now));
             assert!(!tokens.consume(&issued[position], now));
@@ -239,7 +282,9 @@ mod tests {
         let now = OffsetDateTime::UNIX_EPOCH;
         let mut rng = StdRng::seed_from_u64(2);
         let mut tokens = PairingTokens::default();
-        let issued: Vec<_> = (0..6).map(|_| tokens.issue(now, &mut rng)).collect();
+        let issued: Vec<_> = (0..6)
+            .map(|_| tokens.issue(now, LINK_TTL, &mut rng))
+            .collect();
         assert!(!tokens.consume(&issued[0], now));
         assert!(tokens.consume(&issued[1], now + LINK_TTL - Duration::seconds(1)));
         assert!(!tokens.consume(&issued[5], now + LINK_TTL));
