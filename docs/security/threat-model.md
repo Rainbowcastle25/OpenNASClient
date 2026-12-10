@@ -1,6 +1,6 @@
 # Threat model (v0, Phase 0)
 
-Scope: the OpenNAS client (Rust engine, Tauri desktop app, iOS app and extension) talking WebDAV over HTTPS to a user-owned NAS. Review this model at every gate.
+Scope: the OpenNAS client (Rust engine, Tauri desktop app, iOS app and extension) talking WebDAV over HTTPS to a user-owned NAS, and the `opennas-companion` container on the NAS (ADR-0011), which serves WebDAV and device pairing. Review this model at every gate.
 
 ## Assets
 
@@ -9,6 +9,7 @@ Scope: the OpenNAS client (Rust engine, Tauri desktop app, iOS app and extension
 3. NAS credentials (username and password or app password).
 4. Backup metadata: the SQLite DB, manifests and logs. These reveal filenames, locations, timestamps and EXIF-derived data.
 5. Build and release pipeline integrity.
+6. Companion secrets: the admin password hash, pairing tokens, device secret hashes and the TLS private key in the companion state volume.
 
 ## Trust boundaries
 
@@ -16,6 +17,8 @@ Scope: the OpenNAS client (Rust engine, Tauri desktop app, iOS app and extension
 - Device ↔ network ↔ NAS
 - Main iOS app ↔ PhotoKit background-upload extension ↔ Photos daemon (which persists job requests)
 - Repository ↔ GitHub Actions ↔ third-party actions and crates
+- LAN ↔ companion container (httpd TLS listener) ↔ companion service on container loopback ↔ NAS host volumes
+- Admin browser ↔ companion admin UI (pairing links shown on screen)
 
 ## Threats and mitigations
 
@@ -36,6 +39,13 @@ Scope: the OpenNAS client (Rust engine, Tauri desktop app, iOS app and extension
 | T13 | **Malicious client on the same NAS share** (another device writing the same paths) | Per-device subdirectories. Conflict-safe writes. Restore verifies against the manifest hash. | Concurrent conflict test |
 | T14 | **Resource exhaustion** (huge directory listings, giant files, storage full) | Streaming everywhere, bounded listing pages and response sizes, a 507 pauses the queue. | Storage exhaustion test |
 | T15 | **Unsafe Rust / FFI memory bugs** | `#![forbid(unsafe_code)]` in all first-party crates except UniFFI-generated scaffolding, which is documented and audited in Phase 3. | Workspace lints |
+| T16 | **Pairing link exposure** (shoulder-surfing, screenshots, clipboard history) | Tokens are 128-bit, single-use and expire after 5 minutes. Only a hash is stored. The payload is in the URL fragment, never sent to a server. The admin page lists paired devices with Revoke, so an unexpected device is visible. | Companion unit tests; Gate P E2E (expired, reused and wrong tokens rejected) |
+| T17 | **LAN attacker against the companion admin page or claim API** | HTTPS-only listener. First-run setup window (15 minutes, first visitor). Argon2id admin password. Rate limits on login and claim. `Secure; HttpOnly; SameSite=Strict` session cookie plus CSRF token on POSTs. Private-address source filter (best effort behind Docker NAT). **Accepted risk:** a LAN attacker can race the setup window; the owner notices because setup is already claimed and recreates the state volume. | Companion unit tests; Gate P E2E |
+| T18 | **Stolen device secret** | Each device has its own secret, scoped to the companion share (not a NAS account), revocable with immediate effect (htpasswd re-read per request). Stored only as a hash on the NAS and in the OS credential store on the client. **Accepted risk:** a device can read and write the whole share, which cross-device restore needs. | Gate P E2E (revoke then 401) |
+| T19 | **Companion container compromise** | Runs non-root with a read-only root filesystem and `cap_drop: ALL`. Only the data and state volumes are mounted. Never mounts the Docker socket. httpd and the companion service run as unprivileged users. | Compose and Dockerfile review; CI image build |
+| T20 | **Companion reachable from the internet** | LAN-only by default: no UPnP or NAT-PMP, docs warn against port forwarding, and the admin and pair routes reject non-private client addresses. | Docs; companion unit tests for the address filter |
+| T21 | **Companion image supply chain** | The base image is pinned by digest. The Rust binary is built from the locked workspace with cargo-deny. Publishing (GHCR, signatures and SBOM) is a later phase and needs the owner's OK. | CI |
+| T22 | **Pin substitution via a forged link** (attacker gets the user to paste a link pointing at their own server) | The link only pairs with the server it names. An attacker's server would receive backups only if the user pastes an attacker's link. The desktop shows the NAS name, address and fingerprint prefix and asks for confirmation before saving. | Desktop review; P4-3 tests |
 
 ## Out of scope (for now)
 
@@ -45,4 +55,4 @@ Scope: the OpenNAS client (Rust engine, Tauri desktop app, iOS app and extension
 
 ## Test environment rule
 
-Tests use only the isolated Docker WebDAV server bound to `127.0.0.1`, a test CA generated per run, and synthetic credentials (`opennas-test`), which are not secrets. Tests must never reference real hosts.
+Tests use only the isolated Docker WebDAV server and the locally built companion container, both bound to `127.0.0.1`, a test CA generated per run, and synthetic credentials (`opennas-test`), which are not secrets. Tests must never reference real hosts.
