@@ -272,3 +272,20 @@ proptest! {
         prop_assert_eq!(PairingLink::parse(&link.encode()), Ok(link));
     }
 }
+
+#[test]
+fn companion_info_rejects_unsafe_display_names() {
+    let info = |name: &str| {
+        serde_json::json!({
+            "v": 1,
+            "cid": "7f3e5a2c-1b4d-4e8f-9a0b-c1d2e3f4a5b6",
+            "name": name,
+            "version": "0.1.0",
+            "min_client_version": "0.1.0",
+        })
+    };
+    assert!(serde_json::from_value::<CompanionInfo>(info("Home NAS")).is_ok());
+    for name in ["", "line\nbreak", &"x".repeat(65)] {
+        assert!(serde_json::from_value::<CompanionInfo>(info(name)).is_err());
+    }
+}

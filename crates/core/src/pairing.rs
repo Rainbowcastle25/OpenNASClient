@@ -259,6 +259,8 @@ fn validate_encoded_value(value: &str, expected_bytes: usize) -> Option<()> {
 pub struct CompanionInfo {
     pub v: u32,
     pub cid: Uuid,
+    /// Shown to the user, so it follows the same rules as the link's display name.
+    #[serde(deserialize_with = "deserialize_name")]
     pub name: String,
     pub version: String,
     pub min_client_version: String,

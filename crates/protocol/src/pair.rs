@@ -140,6 +140,8 @@ fn pinned_client(link: &PairingLink) -> Result<Client, PairError> {
         .retry(retry::never())
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
+        // Bound the whole exchange too, so a slow-drip response can't stall pairing.
+        .timeout(Duration::from_secs(60))
         .build()
         .map_err(PairError::request)
 }
