@@ -569,7 +569,7 @@ Read ADR-0011, the threat model rows T16–T22, and ADR-0003/0010 first. Order: 
 
 **Out of scope:** desktop, iOS, QR rendering, GHCR publishing, and update checks against the internet.
 
-## P4-3: Desktop "Add NAS" paste-link pairing (status: in-progress (Sol))
+## P4-3: Desktop "Add NAS" paste-link pairing (status: done 55ec8f0 + e76c6c2, merged 0a657f0; Opus reviewed; E2E smoke in P4-4)
 
 **Files:** `apps/desktop/src-tauri/src/{main.rs,profile.rs,session.rs,pairing.rs (new)}`, `apps/desktop/src/*` (Svelte), `docs/development/desktop.md`.
 
