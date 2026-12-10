@@ -366,5 +366,15 @@ Sol wrote most of P4-4: the fixture script, the HTTPS admin harness, the pairing
 ## 2026-12-10 Gate P: PASSED (Opus sign-off, pending Sol review)
 - PR #7 (draft) at 7b4d53d, rebased on main 7e19132 (includes the pinned X.509 v1 fix). **Hosted CI: all 8 checks passed**: `companion` (Gate P on hosted Docker, 3m26s), `integration` (Gate B with the unmodified fixture), `fmt-clippy`, `test`, `deny`, `test-windows`, `desktop-windows`, and macOS `bindings`.
 - Local: Gate P 13/13 in two consecutive runs plus one run after the rebase. 182 unit tests passed, 0 ignored.
-- **Open:** the Sol High review (sol-loop). Codex returned 429 three times on 2026-12-10, and the review runs when it resets. The hands-on desktop GUI smoke and Windows runtime are not verified. Real UGREEN NAS validation is Gate D.
+- At this point, Sol review, desktop runtime checks and real UGREEN NAS validation were pending.
 
+## 2026-12-10 Phase 4 review fixes
+
+- Apache DAV accepts request bodies over 1 GiB. The Gate P regression checks for `100 Continue` on an authenticated PUT whose declared length exceeds 1 GiB, without streaming that fixture payload. The pre-fix run returned 413.
+- Desktop startup opens the remembered companion account and retains its paired certificate policy. Opening that profile through **Other WebDAV** also requires re-pairing if its certificate changes. Pairing commands accept an empty IPC request and validate the native clipboard digest before claiming a link.
+- Claiming a link only completes the admin page that created it. Other outstanding links stay visible and cancellable.
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, clippy with `test-ttl` and `companion-tests`, and `cargo deny check` passed. `cargo test --locked` passed 183 tests, `cargo test --locked -p opennas-desktop` passed 16, and `cargo test --locked -p opennas-companion --features test-ttl` passed 21. No tests were ignored.
+- `CONTAINER_ENGINE=podman scripts/companion-test-env.sh test` passed 14/14 twice consecutively on loopback. The original integration suite passed 47/47 with a temporary Podman API socket and equivalent test-only fixture. Earlier attempts without the socket failed the two cases that call `docker compose exec`.
+- `npm run check` and the embedded Linux debug build passed. In a private Xvfb display and Secret Service session with a loopback companion, the desktop passed first launch, native clipboard and confirmation, automatic reconnect after restart, backup and verification, byte-for-byte restore, and denial on relaunch after revocation.
+- Sol High approved in round 3. Two rounds verified the five findings after the initial review.
+- Windows runtime and real UGREEN NAS validation (Gate D) remain open.

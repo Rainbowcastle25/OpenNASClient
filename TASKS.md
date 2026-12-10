@@ -573,11 +573,11 @@ Read ADR-0011, the threat model rows T16–T22, and ADR-0003/0010 first. Order: 
 
 **Files:** `apps/desktop/src-tauri/src/{main.rs,profile.rs,session.rs,pairing.rs (new)}`, `apps/desktop/src/*` (Svelte), `docs/development/desktop.md`.
 
-- **Tauri command `inspect_pairing_link(link: String) -> LinkSummary`:**
-  - The webview input is untrusted. Parse it with `PairingLink::parse` and call `protocol::pair::fetch_info`.
+- **Tauri command `inspect_pairing_link() -> LinkSummary`:**
+  - The Rust host reads and parses the native clipboard, calls `protocol::pair::fetch_info`, and retains the digest of the inspected text.
   - Return `{name, host (origin host[:port]), fingerprint_prefix (first 16 hex chars in groups of 4), compatibility}` with no token.
-- **Tauri command `pair_with_link(link: String) -> PairedSummary`:**
-  - Re-parse the link. Never cache it between commands.
+- **Tauri command `pair_with_link() -> PairedSummary`:**
+  - Read and parse the native clipboard again. Require a match with the inspected digest before confirming.
   - Show a native `rfd` confirmation dialog: "Link this computer to *name* at *host*? Certificate begins *prefix*". The webview must not be able to skip it.
   - On confirmation:
     - Generate a `DeviceSecret` natively with the OS RNG. Use the hostname as `device_name` (sanitized, fallback `Desktop`), and `Platform::Linux` or `Windows`.
@@ -585,7 +585,7 @@ Read ADR-0011, the threat model rows T16–T22, and ADR-0003/0010 first. Order: 
     - Return `{endpoint: <dav base URL string>, name, compatibility}`. The secret never reaches the webview.
   - Map `PairError` to user text: "This link expired or was already used. Create a new link on the NAS." and so on.
 - **UI:** an "Add NAS" view with a paste field (the primary action), a Link button, a summary card after inspection, and progress and error states.
-  - On success, call the existing `connect` with the returned endpoint.
+  - On success, call `connect` with the returned endpoint. Remember the opened companion profile and check its account and saved pin on launch.
   - Show compatibility notices: "Update the OpenNAS app on your NAS" or "Update this app".
   - Follow the **approved mockup** `design-mockups/opennas-pairing-v1.html` (desktop screens) and `design-mockups/APPLY-PLAN-pairing.md`. It's the first-run screen and is also reachable from Settings → Connection.
   - Keep `--save-credentials` working as the fallback for plain UGOS WebDAV.
@@ -597,7 +597,7 @@ Read ADR-0011, the threat model rows T16–T22, and ADR-0003/0010 first. Order: 
   - The shared save-and-select helper produces the same `account_id` as `save_credentials`.
 - **Verification:** `npm ci && npm run check`, then `mise x rust@1.100.0 -- npm run tauri -- build --debug --no-bundle --ci -- --locked`, plus a manual Linux smoke against a local companion. Paste the link, back up, restore, revoke on the admin page, and confirm the next desktop request shows an auth error.
 
-## P4-4: Gate P integration suite + CI (status: done; Sol + Opus after Codex 429s; Gate P green locally x2, hosted CI pending)
+## P4-4: Gate P integration suite + CI (status: done; Sol + Opus after Codex 429s; Gate P passed on PR #7 before review fixes)
 
 - **`scripts/companion-test-env.sh up|test|down`** builds `companion/Dockerfile` and runs it bound to `127.0.0.1:18443` only, with tmpfs data and state.
   - `test` drives the real HTTPS admin flow with `reqwest` (cookie store, CSRF from the form) and a pinned client. Read the fingerprint from the admin dashboard's `data-fingerprint` attribute, then check it independently against the TLS handshake.
@@ -611,6 +611,7 @@ Read ADR-0011, the threat model rows T16–T22, and ADR-0003/0010 first. Order: 
   - Admin routes without a session give a redirect or 401. A POST without CSRF gives 403.
   - A non-private `X-OpenNAS-Client-IP` sent from outside is stripped and has no effect.
   - The existing `webdav_transport` tests also pass against the companion `/dav/`. Generalize the fixture env if it hardcodes `127.0.0.1:8443`, without weakening its assertions.
+- **`tests/integration/tests/gate_p_large_upload.rs`:** use authenticated `Expect: 100-continue` to verify the DAV server accepts a declared upload over 1 GiB.
 - **CI:** add a `companion` job (Docker build plus `scripts/companion-test-env.sh test`) to `.github/workflows/rust.yml`. Fleet check (2026-12-10): the repo is public, so GitHub-hosted `ubuntu-24.04` is free. Use it like the existing `integration` job and keep the workflow's `concurrency` block. Don't publish images.
 - **Gate P passes when:** two consecutive local runs and one hosted run are 100% green, with 0 ignored, and the existing suites are still green. Record the numbers in `PROGRESS.md`.
 
