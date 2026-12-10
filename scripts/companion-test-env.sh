@@ -123,7 +123,7 @@ test_suite() {
     export OPENNAS_TEST_COMPANION_ADMIN_PASSWORD=opennas-gate-p-test-password
 
     up
-    run_tests --test gate_p_pairing --test webdav_transport
+    run_tests --test gate_p_pairing --test gate_p_large_upload --test webdav_transport
     build "$expiry_image" --target test-ttl
     start "$expiry_image"
     run_tests --test gate_p_expiry

@@ -18,6 +18,10 @@ required-features = ["companion-tests"]
 name = "gate_p_expiry"
 required-features = ["companion-tests"]
 
+[[test]]
+name = "gate_p_large_upload"
+required-features = ["companion-tests"]
+
 [dependencies]
 bytes.workspace = true
 futures-util.workspace = true
@@ -37,6 +41,7 @@ tokio = { workspace = true, features = ["io-util", "net", "process", "sync", "ti
 uuid.workspace = true
 
 [dev-dependencies]
+base64 = "0.23"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
