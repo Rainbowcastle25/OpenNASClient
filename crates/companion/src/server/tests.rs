@@ -97,6 +97,8 @@ impl Fixture {
         let (_, rest) = page.split_once(r#"id="pair-link" data-link=""#).unwrap();
         let link = PairingLink::parse(rest.split('"').next().unwrap()).unwrap();
         assert!(!page.contains(link.token.expose()));
+        let hash = digest(link.token.expose().as_bytes());
+        assert!(page.contains(&format!(r#"data-link-hash="{hash}""#)));
         link
     }
 
@@ -109,6 +111,43 @@ impl Fixture {
         )
         .await
     }
+}
+
+#[tokio::test]
+async fn link_status_reports_only_the_requested_successful_claim() {
+    let fixture = Fixture::new();
+    let (session, csrf) = fixture.establish_admin().await;
+    let first = fixture.issue_link(&session, &csrf).await;
+    let second = fixture.issue_link(&session, &csrf).await;
+    let status = |cookie: &str, token: &PairingToken| {
+        request(Method::GET, "/admin/status")
+            .header(header::COOKIE, cookie)
+            .header(LINK_HASH, digest(token.expose().as_bytes()).to_string())
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    assert_eq!(
+        fixture
+            .claim(&claim_with(first.token.clone()))
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        fixture.send(status("", &first.token)).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for (link, expected) in [(&first, true), (&second, false)] {
+        let response = fixture.send(status(&session, &link.token)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&read_body(response).await).unwrap();
+        assert_eq!(body["link_claimed"], expected);
+    }
+    assert_eq!(
+        fixture.claim(&claim_with(second.token)).await.status(),
+        StatusCode::CREATED
+    );
 }
 
 fn request(method: Method, path: &str) -> axum::http::request::Builder {

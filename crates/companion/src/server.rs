@@ -1,4 +1,4 @@
-use std::{fmt, net::IpAddr, sync::Arc};
+use std::{collections::VecDeque, fmt, net::IpAddr, sync::Arc};
 
 use axum::{
     Form, Json, Router,
@@ -41,6 +41,7 @@ const POLICY: &str =
 const SESSION: &str = "opennas_session";
 const FORM_COOKIE: &str = "__Host-opennas_csrf";
 const CLIENT_IP: &str = "x-opennas-client-ip";
+const LINK_HASH: &str = "x-opennas-link-hash";
 const RECENT_WINDOW: Duration = Duration::minutes(1);
 const ADMIN_HOME: &str = "/admin/";
 
@@ -65,6 +66,7 @@ struct Inner {
     persistent: PersistentState,
     rng: StdRng,
     tokens: PairingTokens,
+    completed_links: VecDeque<(ContentHash, OffsetDateTime)>,
     claims: ClaimLimit,
     logins: LoginLimit,
     sessions: Sessions,
@@ -89,6 +91,7 @@ impl App {
                 persistent,
                 rng,
                 tokens: PairingTokens::default(),
+                completed_links: VecDeque::new(),
                 claims: ClaimLimit::default(),
                 logins: LoginLimit::default(),
                 sessions: Sessions::default(),
@@ -189,7 +192,7 @@ async fn claim(
     State(app): State<Arc<App>>,
     request: Result<Json<ClaimRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ClaimResponse>), StatusCode> {
-    let mut rng = {
+    let (completed_link, mut rng) = {
         let mut inner = app.inner.lock().await;
         let now = app.clock.now();
         if inner.claims.blocked(now) {
@@ -205,17 +208,17 @@ async fn claim(
                 ));
             }
         };
-        if !inner.tokens.consume(&request.tok, now) {
+        let Some(link) = inner.tokens.consume(&request.tok, now) else {
             return Err(claim_failure(
                 &mut inner.claims,
                 now,
                 StatusCode::UNAUTHORIZED,
             ));
-        }
+        };
         if inner.persistent.devices.len() >= MAX_DEVICES {
             return Err(StatusCode::CONFLICT);
         }
-        StdRng::from_rng(&mut inner.rng)
+        (link, StdRng::from_rng(&mut inner.rng))
     };
     let Json(request) = request.map_err(|_| StatusCode::BAD_REQUEST)?;
 
@@ -238,6 +241,14 @@ async fn claim(
             return Err(StatusCode::CONFLICT);
         }
         app.commit(&mut inner, next)?;
+        let now = app.clock.now();
+        if now < completed_link.1 {
+            inner.completed_links.retain(|(_, expires)| now < *expires);
+            if inner.completed_links.len() == MAX_DEVICES {
+                inner.completed_links.pop_front();
+            }
+            inner.completed_links.push_back(completed_link);
+        }
         Ok(ClaimResponse {
             username,
             dav_path: "/dav/".to_owned(),
@@ -560,13 +571,7 @@ async fn link(
         companion_id: inner.persistent.cid,
         name: app.identity.name.clone(),
     };
-    Ok(admin::link(
-        &app.identity.name,
-        &link,
-        ttl,
-        &inner.persistent.devices,
-        &csrf,
-    ))
+    Ok(admin::link(&app.identity.name, &link, ttl, &csrf))
 }
 
 #[derive(Debug, Deserialize)]
@@ -597,15 +602,25 @@ async fn cancel_link(
 struct AdminStatus<'a> {
     device_count: usize,
     recent_pairings: Vec<&'a Device>,
+    link_claimed: bool,
 }
 
 async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response, StatusCode> {
     let mut inner = app.inner.lock().await;
     let now = app.clock.now();
     authenticate(&mut inner, &headers, now).ok_or(StatusCode::UNAUTHORIZED)?;
+    let link_claimed = single_header(&headers, &HeaderName::from_static(LINK_HASH))
+        .and_then(|value| value.parse::<ContentHash>().ok())
+        .is_some_and(|wanted| {
+            inner
+                .completed_links
+                .iter()
+                .any(|(hash, expires)| *hash == wanted && now < *expires)
+        });
     let devices = &inner.persistent.devices;
     Ok(Json(AdminStatus {
         device_count: devices.len(),
+        link_claimed,
         recent_pairings: devices
             .iter()
             .rev()

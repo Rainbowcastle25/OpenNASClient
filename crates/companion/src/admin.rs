@@ -309,34 +309,26 @@ pub(crate) fn link(
     name: &str,
     link: &PairingLink,
     ttl: Duration,
-    devices: &[StoredDevice],
     csrf: &Secret<String>,
 ) -> Response {
     let encoded = Secret::new(link.encode());
     // The wire format has no HTML-significant characters. Escape it at the rendering boundary too.
     let value = Secret::new(escape(encoded.expose()));
+    let token_hash = digest(link.token.expose().as_bytes()).to_string();
     let cancel = post_form(
         "/admin/links/cancel",
         csrf,
         &format!(
             "{}{}",
-            hidden(
-                "token_hash",
-                &digest(link.token.expose().as_bytes()).to_string()
-            ),
+            hidden("token_hash", &token_hash),
             icon_button("x", "Cancel link", "ib--ghost", "type=submit"),
         ),
     );
-    let known_devices = devices
-        .iter()
-        .map(|record| record.device.id.to_string())
-        .collect::<Vec<_>>()
-        .join(" ");
     page(
         name,
         Some(csrf),
         &format!(
-            r##"<div class="linkbox">{}<code id="pair-link" data-link="{value}" data-devices="{known_devices}">{value}</code>{}</div>
+            r##"<div class="linkbox">{}<code id="pair-link" data-link="{value}" data-link-hash="{token_hash}">{value}</code>{}</div>
 <div class="row link-time">{}{}{cancel}</div>
 <div class="row" id="link-waiting" role="status">{}<span class="grow muted">Waiting</span></div>
 <div id="link-expired" hidden>{}<div class="return">{}</div></div>"##,

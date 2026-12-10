@@ -29,7 +29,6 @@ if (setupClock) {
 
 const pairLink = document.querySelector("#pair-link");
 if (pairLink) {
-  const knownDevices = new Set(pairLink.dataset.devices.split(" "));
   const clock = document.querySelector("[data-link-clock]");
   let expired = false;
   countdown(clock, () => {
@@ -46,14 +45,18 @@ if (pairLink) {
   async function poll() {
     if (expired) return;
     try {
-      const response = await fetch("/admin/status", { cache: "no-store", signal: AbortSignal.timeout(4000) });
+      const response = await fetch("/admin/status", {
+        cache: "no-store",
+        headers: { "X-OpenNAS-Link-Hash": pairLink.dataset.linkHash },
+        signal: AbortSignal.timeout(4000),
+      });
       if (response.status === 401) {
         window.location.replace("/admin/");
         return;
       }
       if (response.ok) {
         const status = await response.json();
-        if (status.recent_pairings.some((device) => !knownDevices.has(device.id))) {
+        if (status.link_claimed) {
           window.location.replace("/admin/");
           return;
         }

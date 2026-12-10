@@ -129,11 +129,23 @@ impl PairingTokens {
         token
     }
 
-    pub(crate) fn consume(&mut self, token: &PairingToken, now: OffsetDateTime) -> bool {
-        self.discard(digest(token.expose().as_bytes()), now)
+    pub(crate) fn consume(
+        &mut self,
+        token: &PairingToken,
+        now: OffsetDateTime,
+    ) -> Option<(ContentHash, OffsetDateTime)> {
+        self.take(digest(token.expose().as_bytes()), now)
     }
 
     pub(crate) fn discard(&mut self, wanted: ContentHash, now: OffsetDateTime) -> bool {
+        self.take(wanted, now).is_some()
+    }
+
+    fn take(
+        &mut self,
+        wanted: ContentHash,
+        now: OffsetDateTime,
+    ) -> Option<(ContentHash, OffsetDateTime)> {
         self.0.retain(|(_, expires)| now < *expires);
 
         // Compare every live hash without early exit or a hash-table lookup.
@@ -141,7 +153,7 @@ impl PairingTokens {
         for (i, (hash, _)) in (0u8..).zip(&self.0) {
             index.conditional_assign(&i, hash.as_bytes().ct_eq(wanted.as_bytes()));
         }
-        self.0.remove(usize::from(index)).is_some()
+        self.0.remove(usize::from(index))
     }
 }
 
@@ -266,12 +278,16 @@ mod tests {
             let issued: Vec<_> = (0..5)
                 .map(|_| tokens.issue(now, LINK_TTL, &mut rng))
                 .collect();
-            assert!(!tokens.consume(&PairingToken::generate(&mut rng), now));
-            assert!(tokens.consume(&issued[position], now));
-            assert!(!tokens.consume(&issued[position], now));
+            assert!(
+                tokens
+                    .consume(&PairingToken::generate(&mut rng), now)
+                    .is_none()
+            );
+            assert!(tokens.consume(&issued[position], now).is_some());
+            assert!(tokens.consume(&issued[position], now).is_none());
             for (i, token) in issued.iter().enumerate() {
                 if i != position {
-                    assert!(tokens.consume(token, now));
+                    assert!(tokens.consume(token, now).is_some());
                 }
             }
         }
@@ -285,9 +301,13 @@ mod tests {
         let issued: Vec<_> = (0..6)
             .map(|_| tokens.issue(now, LINK_TTL, &mut rng))
             .collect();
-        assert!(!tokens.consume(&issued[0], now));
-        assert!(tokens.consume(&issued[1], now + LINK_TTL - Duration::seconds(1)));
-        assert!(!tokens.consume(&issued[5], now + LINK_TTL));
+        assert!(tokens.consume(&issued[0], now).is_none());
+        assert!(
+            tokens
+                .consume(&issued[1], now + LINK_TTL - Duration::seconds(1))
+                .is_some()
+        );
+        assert!(tokens.consume(&issued[5], now + LINK_TTL).is_none());
         assert!(!format!("{tokens:?}").contains(issued[5].expose()));
     }
 
