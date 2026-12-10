@@ -297,3 +297,23 @@ Implemented the shared v1 link and wire types, credential generation, and versio
 The Docker socket was inaccessible. Compose against rootless Podman rejected the `uid=33` mount option, so the fixture was started directly with Podman using the same pinned Apache image, test configuration, and 64 MiB tmpfs. The fixture initialization set the same ownership inside the container. An initial integration invocation that inherited the default Docker socket stopped after 4 passed and 2 fixture command failures. The complete rerun used the rootless socket for the suite's Compose exec calls.
 
 The first cargo-deny invocation found the tool missing. Cargo-deny 0.22.3 then found two advisories in the previously locked serde_json 1.0.156 (RUSTSEC-2026-0649 and RUSTSEC-2026-0650). The final audit passed after updating serde_json to 1.0.157.
+
+## 2026-12-10 P4-2 NAS companion service and image (Sol)
+
+Implemented the loopback Rust pairing and admin service, the approved NAS screens, and the unprivileged HTTPS Apache WebDAV image. Device hashes are persisted with the device records so startup can regenerate the Apache password file. The link page’s cancel action consumes the selected token. Apache serves devices’ files as attachments with a sandboxed content policy because WebDAV and the admin app share an origin.
+
+| Command | Result |
+| --- | --- |
+| `npm ci` and `npm run build` in `apps/desktop` | Passed. Built the frontend assets required for workspace Clippy. |
+| `mise x rust@1.100.0 -- cargo fmt --all --check` and `git diff --check` | Both passed. |
+| `mise x rust@1.100.0 -- cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed with 0 warnings. |
+| `mise x rust@1.100.0 -- cargo test --locked` | 177 unit tests passed (61 backup, 19 companion, 40 core, 7 mobile, 21 protocol, 29 storage), plus 1 compile-fail doctest. 0 failed, 0 ignored. |
+| `mise x rust@1.100.0 -- cargo check --locked --target x86_64-pc-windows-gnu --tests -p opennas-companion` | Passed. Cross-compiled the Windows test target for checking. Windows test execution remains unverified. |
+| `mise x rust@1.100.0 -- cargo deny check` with cargo-deny 0.22.3 on PATH | Advisories, bans, licenses and sources passed. 29 duplicate-version warnings, 5 unused license allowance or exception warnings, and 3 yanked Serde package warnings. |
+| `podman build --format=docker --layers -f companion/Dockerfile -t opennas-companion:p4-2 .` | Passed. Docker socket access was denied, so the build and run used rootless Podman. Docker image format preserved the healthcheck. |
+| `podman healthcheck run`, `curl --cacert … --resolve localhost:18443:127.0.0.1 https://localhost:18443/pair/v1/info`, and verified `openssl s_client` piped to `openssl x509 -noout -fingerprint -sha256` | Passed. The internal healthcheck exited 0, HTTPS info returned 200, and the TLS leaf’s SHA-256 matched the admin dashboard. |
+| `uv run --no-project --with /home/rain/dev/fleet/vendor/playtest-harness harness check` | Exit 0, UNWIRED. This checkout has no `tools/playtest/` configuration. |
+| Headless Chromium and curl smoke against the loopback container | 5 groups passed, 0 failed. Covered the source-header replacement, setup and CSS, fingerprint, clipboard, claim and replay, device polling, authenticated WebDAV PROPFIND and PUT/GET, immediate revocation, logout, login, and credential-free logs. |
+| `podman stop`, restart with the same mounts, child shutdown via `podman exec`, and a run with read-only data | 4 checks passed. SIGTERM yielded exit 0, restart kept the leaf and instance ID and rebuilt the revoked device’s empty password file, unexpected Apache exit yielded exit 1, and unwritable data yielded exit 1 with the path and Compose ownership guidance. All test containers were removed. |
+
+An initial image run inherited Apache’s SIGWINCH stop signal. The image now sets SIGTERM explicitly and forwards it to Apache. The first authenticated DAV request returned 401 because the SHA-crypt library encoded the salt to 22 characters. The salt is now 16 encoded characters, with a regression assertion alongside SHA-crypt verification. Gate P remains the P4-4 follow-up.
