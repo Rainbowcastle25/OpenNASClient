@@ -8,7 +8,8 @@ mod session;
 use std::{ffi::OsString, sync::Arc};
 
 use opennas_core::ContentHash;
-use pairing::{LinkSummary, PairedSummary, PairingInput, PairingIssue};
+use pairing::{LinkSummary, PairedSummary, PairingIssue};
+use profile::{KEYRING_ERROR, RememberedCompanion};
 use serde::Deserialize;
 use session::{Connection, Listing, Session, Status, VerifiedFile};
 use tauri::{
@@ -43,17 +44,11 @@ impl ConnectionSlot {
         Ok(())
     }
 
-    fn account_for_connect(&self, endpoint: &str) -> Result<Option<ContentHash>, &'static str> {
-        let paired_account = self
-            .paired
+    fn account_for_connect(&self, endpoint: &str) -> Option<ContentHash> {
+        self.paired
             .as_ref()
             .filter(|(paired_endpoint, _)| paired_endpoint == endpoint)
-            .map(|(_, id)| *id);
-        if self.session.is_some() && paired_account.is_none() {
-            return Err("Restart OpenNAS to connect to a different collection.");
-        }
-        self.ensure_idle()?;
-        Ok(paired_account)
+            .map(|(_, id)| *id)
     }
 }
 
@@ -94,16 +89,56 @@ async fn connect(
         .connection
         .try_lock()
         .map_err(|_| "A connection is already being opened.")?;
-    let paired_account = workspace.account_for_connect(&endpoint)?;
-    let directory = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|_| "The app data directory is unavailable.")?;
-    let session = Session::open(directory, endpoint, paired_account).await?;
+    workspace.ensure_idle()?;
+    let paired_account = workspace.account_for_connect(&endpoint);
+    let session = open_session(&app, endpoint.clone(), paired_account).await?;
+    let companion_account = session.companion_account;
+    tokio::task::spawn_blocking(move || match companion_account {
+        Some(id) => RememberedCompanion::save(&endpoint, id),
+        None => RememberedCompanion::clear(),
+    })
+    .await
+    .map_err(|_| KEYRING_ERROR)??;
     let connection = session.connection.clone();
     workspace.session = Some(Arc::new(session));
     workspace.paired = None;
     Ok(connection)
+}
+
+#[tauri::command]
+async fn reconnect(
+    app: AppHandle,
+    state: State<'_, Workspace>,
+) -> Result<Option<Connection>, String> {
+    let mut workspace = state
+        .connection
+        .try_lock()
+        .map_err(|_| "A connection is already being opened.")?;
+    if workspace.session.is_some() || workspace.paired.is_some() {
+        return Ok(None);
+    }
+    let Some(saved) = tokio::task::spawn_blocking(RememberedCompanion::load)
+        .await
+        .map_err(|_| KEYRING_ERROR)??
+    else {
+        return Ok(None);
+    };
+    let session = open_session(&app, saved.endpoint, Some(saved.account)).await?;
+    let connection = session.connection.clone();
+    workspace.session = Some(Arc::new(session));
+    Ok(Some(connection))
+}
+
+async fn open_session(
+    app: &AppHandle,
+    endpoint: String,
+    paired_account: Option<ContentHash>,
+) -> Result<Session, String> {
+    let directory = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| "The app data directory is unavailable.")?;
+    Session::open(directory, endpoint, paired_account).await
 }
 
 #[tauri::command]
@@ -112,15 +147,15 @@ async fn inspect_pairing_link(
     state: State<'_, Workspace>,
     request: Request<'_>,
 ) -> Result<LinkSummary, PairingIssue> {
-    let input = PairingInput::parse(request.body())?;
+    pairing::check_request(request.body())?;
     let mut inspected = state
         .clipboard_inspection
         .try_lock()
         .map_err(|_| "Pairing is already in progress.")?;
     *inspected = None;
-    let (link, clipboard_digest) = input.read(&app).await?;
+    let (link, clipboard_digest) = pairing::read_clipboard(&app).await?;
     let summary = pairing::inspect(&link).await?;
-    *inspected = clipboard_digest;
+    *inspected = Some(clipboard_digest);
     Ok(summary)
 }
 
@@ -130,15 +165,13 @@ async fn pair_with_link(
     state: State<'_, Workspace>,
     request: Request<'_>,
 ) -> Result<PairedSummary, PairingIssue> {
-    let input = PairingInput::parse(request.body())?;
+    pairing::check_request(request.body())?;
     let mut inspected = state
         .clipboard_inspection
         .try_lock()
         .map_err(|_| "Pairing is already in progress.")?;
-    let (link, clipboard_digest) = input.read(&app).await?;
-    if clipboard_digest.is_some() && clipboard_digest != *inspected {
-        return Err("The pairing link changed. Paste it again to review it.".into());
-    }
+    let (link, clipboard_digest) = pairing::read_clipboard(&app).await?;
+    pairing::require_inspection(*inspected, clipboard_digest)?;
     // Keep the existing connection until the confirmed account can be opened.
     // No workspace operations may start while the native confirmation is open.
     let mut workspace = state
@@ -262,6 +295,7 @@ fn main() {
             .manage(Workspace::default())
             .invoke_handler(tauri::generate_handler![
                 connect,
+                reconnect,
                 inspect_pairing_link,
                 pair_with_link,
                 browse,

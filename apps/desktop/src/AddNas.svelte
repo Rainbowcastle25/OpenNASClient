@@ -160,7 +160,7 @@
       <div class="row pair-row pair-other">
         {@render icon('server')}
         <span class="pair-grow">Other WebDAV</span>
-        <button class="button pair-button" aria-label="Connect manually" title="Connect manually" onclick={manual}>
+        <button class="button pair-button" aria-label="Connect manually" title="Connect manually" onclick={manual} disabled={busy}>
           {@render icon('refresh')}
         </button>
       </div>

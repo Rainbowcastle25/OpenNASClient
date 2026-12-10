@@ -55,6 +55,7 @@ export interface VerifiedFile {
 
 export const api = {
   connect: (endpoint: string) => invoke<Connection>('connect', { endpoint }),
+  reconnect: () => invoke<Connection | null>('reconnect'),
   inspectPairingLink: () => invoke<LinkSummary>('inspect_pairing_link'),
   pairWithLink: () => invoke<PairedSummary>('pair_with_link'),
   browse: (href: string | null) => invoke<Listing>('browse', { href }),

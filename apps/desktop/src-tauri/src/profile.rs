@@ -5,6 +5,7 @@ pub const KEYRING_ERROR: &str = "NAS credentials are unavailable in the system c
 pub const BAD_PIN: &str = "The certificate fingerprint must contain 64 hexadecimal characters.";
 const BAD_ENDPOINT: &str =
     "Enter an HTTPS WebDAV collection URL without credentials, query, or fragment.";
+const COMPANION_PIN: &str = "companion:";
 
 type ProfileResult<T> = Result<T, &'static str>;
 
@@ -34,13 +35,25 @@ pub(crate) fn account_id(base: &Url, username: &str) -> ContentHash {
 pub enum TrustPolicy {
     SystemRoots,
     Pinned(ContentHash),
+    CompanionPinned(ContentHash),
+}
+
+impl TrustPolicy {
+    pub fn require_manual_pin_change(self) -> ProfileResult<()> {
+        if matches!(self, Self::CompanionPinned(_)) {
+            return Err("The NAS certificate changed. Copy a new pairing link from the NAS.");
+        }
+        Ok(())
+    }
 }
 
 impl From<TrustPolicy> for TrustConfig {
     fn from(policy: TrustPolicy) -> Self {
         match policy {
             TrustPolicy::SystemRoots => Self::SystemRoots,
-            TrustPolicy::Pinned(pin) => Self::PinnedLeafSha256(pin),
+            TrustPolicy::Pinned(pin) | TrustPolicy::CompanionPinned(pin) => {
+                Self::PinnedLeafSha256(pin)
+            }
         }
     }
 }
@@ -91,6 +104,8 @@ impl Profile {
         }
         let trust = if policy == "system" {
             TrustPolicy::SystemRoots
+        } else if let Some(pin) = policy.strip_prefix(COMPANION_PIN) {
+            TrustPolicy::CompanionPinned(pin.parse().map_err(|_| KEYRING_ERROR)?)
         } else {
             TrustPolicy::Pinned(policy.parse().map_err(|_| KEYRING_ERROR)?)
         };
@@ -108,6 +123,7 @@ impl Profile {
         let policy = match self.trust {
             TrustPolicy::SystemRoots => "system".to_owned(),
             TrustPolicy::Pinned(pin) => pin.to_string(),
+            TrustPolicy::CompanionPinned(pin) => format!("{COMPANION_PIN}{pin}"),
         };
         Secret::new(format!(
             "{policy}\n{}\n{}",
@@ -131,6 +147,7 @@ impl Profile {
     }
 
     pub fn update_pin(&self, fingerprint: ContentHash) -> ProfileResult<()> {
+        self.trust.require_manual_pin_change()?;
         // Re-read the profile after the dialog and connection check so a password
         // rotation while the dialog was open is preserved.
         let mut latest = Self::load_id(self.id)?;
@@ -139,6 +156,48 @@ impl Profile {
         }
         latest.trust = TrustPolicy::Pinned(fingerprint);
         latest.save()
+    }
+}
+
+pub struct RememberedCompanion {
+    pub endpoint: String,
+    pub account: ContentHash,
+}
+
+impl RememberedCompanion {
+    fn entry() -> ProfileResult<keyring::Entry> {
+        keyring::Entry::new("OpenNAS startup", "companion").map_err(|_| KEYRING_ERROR)
+    }
+
+    pub fn load() -> ProfileResult<Option<Self>> {
+        Self::read(&Self::entry()?)
+    }
+
+    fn read(entry: &keyring::Entry) -> ProfileResult<Option<Self>> {
+        let value = match entry.get_password() {
+            Ok(value) => value,
+            Err(keyring::Error::NoEntry) => return Ok(None),
+            Err(_) => return Err(KEYRING_ERROR),
+        };
+        let (account, endpoint) = value.split_once('\n').ok_or(KEYRING_ERROR)?;
+        Ok(Some(Self {
+            endpoint: server_config(endpoint)?.base_url.to_string(),
+            account: account.parse().map_err(|_| KEYRING_ERROR)?,
+        }))
+    }
+
+    pub fn save(endpoint: &str, account: ContentHash) -> ProfileResult<()> {
+        let endpoint = server_config(endpoint)?.base_url;
+        Self::entry()?
+            .set_password(&format!("{account}\n{endpoint}"))
+            .map_err(|_| KEYRING_ERROR)
+    }
+
+    pub fn clear() -> ProfileResult<()> {
+        match Self::entry()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => Err(KEYRING_ERROR),
+        }
     }
 }
 
@@ -190,6 +249,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn startup_uses_only_the_saved_https_endpoint_and_account() {
+        let entry =
+            keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
+        assert!(RememberedCompanion::read(&entry).unwrap().is_none());
+
+        let id = ContentHash::from_bytes([11; 32]);
+        entry
+            .set_password(&format!("{id}\nhttps://NAS.test:443/dav"))
+            .unwrap();
+        let remembered = RememberedCompanion::read(&entry).unwrap().unwrap();
+        assert_eq!(remembered.endpoint, "https://nas.test/dav/");
+        assert_eq!(remembered.account, id);
+
+        entry
+            .set_password(&format!("{id}\nhttps://nas.test/dav/?token=untrusted"))
+            .unwrap();
+        assert!(RememberedCompanion::read(&entry).is_err());
+    }
+
+    #[test]
     fn paired_profiles_use_the_existing_normalized_account_id() {
         let base = server_config("https://NAS.test:443/dav").unwrap().base_url;
         let username = "device-00000000-0000-0000-0000-000000000001";
@@ -200,11 +279,31 @@ mod tests {
         let paired = Profile::for_account(
             &base,
             credentials.clone(),
-            TrustPolicy::Pinned(ContentHash::from_bytes([5; 32])),
+            TrustPolicy::CompanionPinned(ContentHash::from_bytes([5; 32])),
         );
         let manual = Profile::for_account(&base, credentials, TrustPolicy::SystemRoots);
         assert_eq!(paired.id, manual.id);
         assert_eq!(paired.id, hash(&["https://nas.test/dav/\n", username]));
+    }
+
+    #[test]
+    fn saved_companion_pin_requires_pairing_even_when_the_endpoint_is_entered_manually() {
+        let id = ContentHash::from_bytes([7; 32]);
+        let pin = ContentHash::from_bytes([5; 32]);
+        let paired =
+            Profile::decode(id, &format!("{COMPANION_PIN}{pin}\ndevice\npassword")).unwrap();
+        let reopened = Profile::decode(id, paired.encode().expose()).unwrap();
+        assert_eq!(reopened.trust, TrustPolicy::CompanionPinned(pin));
+        assert!(reopened.trust.require_manual_pin_change().is_err());
+        assert!(
+            reopened
+                .update_pin(ContentHash::from_bytes([6; 32]))
+                .is_err()
+        );
+
+        let manual = Profile::decode(id, &format!("{pin}\naccount\npassword")).unwrap();
+        assert_eq!(manual.trust, TrustPolicy::Pinned(pin));
+        assert!(manual.trust.require_manual_pin_change().is_ok());
     }
 
     #[test]

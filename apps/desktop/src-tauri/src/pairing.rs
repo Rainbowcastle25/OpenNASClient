@@ -10,7 +10,7 @@ use rand::{
     SeedableRng,
     rngs::{StdRng, SysRng},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::{AppHandle, ipc::InvokeBody};
 use url::Position;
 
@@ -22,50 +22,32 @@ const CLIPBOARD_ERROR: &str = "Copy the pairing link from your NAS and paste it 
 const SAVE_ERROR: &str =
     "Could not save the device credentials. Revoke this device on the NAS and try again.";
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PairingInput {
-    // The app uses the native clipboard. Accept a literal link for callers
-    // supplying one as a single untrusted value, without separate auth fields.
-    link: Option<SecretLink>,
-}
-
-#[derive(Deserialize)]
-#[serde(from = "String")]
-struct SecretLink(Secret<String>);
-
-impl From<String> for SecretLink {
-    fn from(link: String) -> Self {
-        Self(Secret::new(link))
+pub fn check_request(body: &InvokeBody) -> Result<(), PairingIssue> {
+    match body {
+        InvokeBody::Json(value) if value.as_object().is_some_and(|fields| fields.is_empty()) => {
+            Ok(())
+        }
+        _ => Err("Invalid pairing request.".into()),
     }
 }
 
-impl PairingInput {
-    pub fn parse(body: &InvokeBody) -> Result<Self, PairingIssue> {
-        let InvokeBody::Json(value) = body else {
-            return Err("Invalid pairing request.".into());
-        };
-        Self::deserialize(value).map_err(|_| "Invalid pairing request.".into())
-    }
+pub async fn read_clipboard(app: &AppHandle) -> Result<(PairingLink, ContentHash), PairingIssue> {
+    let raw = clipboard_link(app).await?;
+    let link = PairingLink::parse(raw.expose()).map_err(|_| INVALID_LINK)?;
+    // Keep only a digest between inspection and claim.
+    let mut hasher = StreamingHasher::new();
+    hasher.update(raw.expose().as_bytes());
+    Ok((link, hasher.finalize().0))
+}
 
-    pub async fn read(
-        self,
-        app: &AppHandle,
-    ) -> Result<(PairingLink, Option<ContentHash>), PairingIssue> {
-        let (raw, clipboard) = match self.link {
-            Some(SecretLink(link)) => (link, false),
-            None => (clipboard_link(app).await?, true),
-        };
-        let link = PairingLink::parse(raw.expose()).map_err(|_| INVALID_LINK)?;
-        // Keep only a digest of the inspected clipboard content. The claim reads
-        // the clipboard again so a different link cannot replace the preview.
-        let digest = clipboard.then(|| {
-            let mut hasher = StreamingHasher::new();
-            hasher.update(raw.expose().as_bytes());
-            hasher.finalize().0
-        });
-        Ok((link, digest))
+pub fn require_inspection(
+    inspected: Option<ContentHash>,
+    clipboard: ContentHash,
+) -> Result<(), PairingIssue> {
+    if inspected != Some(clipboard) {
+        return Err("The pairing link changed. Paste it again to review it.".into());
     }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -294,7 +276,7 @@ pub async fn confirm_and_claim(
         password: request.secret.into_secret(),
     };
     let id = tokio::task::spawn_blocking(move || {
-        profile::save_and_select(&base, credentials, TrustPolicy::Pinned(pin))
+        profile::save_and_select(&base, credentials, TrustPolicy::CompanionPinned(pin))
     })
     .await
     .map_err(|_| SAVE_ERROR)?
@@ -320,17 +302,24 @@ mod tests {
 
     #[test]
     fn pairing_rejects_webview_supplied_auth_fields() {
-        assert!(PairingInput::parse(&InvokeBody::Json(serde_json::json!({}))).is_ok());
-        let request = serde_json::json!({"link": "opennas://pair/v1#example"});
-        assert!(PairingInput::parse(&InvokeBody::Json(request.clone())).is_ok());
-        for field in ["pin", "token", "secret", "username", "confirmed"] {
-            let mut request = request.clone();
+        assert!(check_request(&InvokeBody::Json(serde_json::json!({}))).is_ok());
+        for field in ["link", "pin", "token", "secret", "username", "confirmed"] {
+            let mut request = serde_json::json!({});
             request[field] = "webview value".into();
             assert!(
-                PairingInput::parse(&InvokeBody::Json(request)).is_err(),
+                check_request(&InvokeBody::Json(request)).is_err(),
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    fn claim_requires_the_inspected_clipboard() {
+        let inspected = ContentHash::from_bytes([1; 32]);
+        let different = ContentHash::from_bytes([2; 32]);
+        assert!(require_inspection(None, inspected).is_err());
+        assert!(require_inspection(Some(inspected), different).is_err());
+        assert!(require_inspection(Some(inspected), inspected).is_ok());
     }
 
     #[test]

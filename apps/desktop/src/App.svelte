@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import AddNas from './AddNas.svelte';
-  import { api, type Entry, type Listing, type Status, type VerifiedFile } from './api';
+  import { api, type Connection, type Entry, type Listing, type Status, type VerifiedFile } from './api';
 
   const library = [
     { id: 'overview', label: 'Overview' },
@@ -193,8 +193,7 @@
     }
   }
 
-  async function openConnection(collection: string, showFiles = false) {
-    const connection = await api.connect(collection);
+  async function showConnection(connection: Connection, showFiles: boolean) {
     clearSelection();
     ++recordsVersion;
     verified = [];
@@ -207,6 +206,23 @@
     if (showFiles) navigate('files');
     await Promise.all([loadFolder([]), refreshStatus()]);
   }
+
+  async function openConnection(collection: string, showFiles = false) {
+    await showConnection(await api.connect(collection), showFiles);
+  }
+
+  onMount(() => {
+    void perform(async () => {
+      pairingBusy = true;
+      let connection;
+      try {
+        connection = await api.reconnect();
+      } finally {
+        pairingBusy = false;
+      }
+      if (connection) await showConnection(connection, true);
+    });
+  });
 
   const connect = () => perform(() => openConnection(endpoint.trim(), true));
   const addFiles = () => perform(async () => {
@@ -284,15 +300,11 @@
     {#if current === 'add'}
       <AddNas bind:busy={pairingBusy} connect={openConnection} open={() => navigate('files')} manual={() => navigate('manual')} />
     {:else if current === 'manual'}
-      {#if host}
-        <div class="connect panel"><p>Restart OpenNAS to connect to another WebDAV collection.</p><button class="button" onclick={() => navigate('add')}>Back to Add NAS</button></div>
-      {:else}
         <form class="connect panel" onsubmit={(event) => { event.preventDefault(); void connect(); }}>
           <label>WebDAV collection URL<input type="url" placeholder="https://nas.example/dav/" autocomplete="off" bind:value={endpoint} required></label>
           <p>Save the account in the system credential store using OpenNAS’s <code>--save-credentials</code> command.</p>
           <div class="actions"><button class="button primary" disabled={busy}>{busy ? 'Connecting…' : 'Connect'}</button><button class="button" type="button" onclick={() => navigate('add')} disabled={busy}>Back to Add NAS</button></div>
         </form>
-      {/if}
     {:else if query || current === 'files' || current === 'photos' || current === 'music'}
       {#if query && matchingPages.length}
         <div class="matches" aria-label="Matching destinations">
