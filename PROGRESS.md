@@ -339,3 +339,26 @@ Implemented the loopback Rust pairing and admin service, the approved NAS screen
 | `podman stop`, restart with the same mounts, child shutdown via `podman exec`, and a run with read-only data | 4 checks passed. SIGTERM yielded exit 0, restart kept the leaf and instance ID and rebuilt the revoked device’s empty password file, unexpected Apache exit yielded exit 1, and unwritable data yielded exit 1 with the path and Compose ownership guidance. All test containers were removed. |
 
 An initial image run inherited Apache’s SIGWINCH stop signal. The image now sets SIGTERM explicitly and forwards it to Apache. The first authenticated DAV request returned 401 because the SHA-crypt library encoded the salt to 22 characters. The salt is now 16 encoded characters, with a regression assertion alongside SHA-crypt verification. Gate P remains the P4-4 follow-up.
+
+## 2026-12-10 P4-4 Gate P integration suite + CI (Sol, finished by Opus)
+
+Sol wrote most of P4-4: the fixture script, the HTTPS admin harness, the pairing and expiry tests, the companion mode for `webdav_transport`, the `test-ttl` image stage and the CI job. Sol stopped twice on Codex rate limits (429). The owner chose to have Opus finish it. Opus added an injectable TTL lookup so a unit test proves release builds ignore `OPENNAS_TOKEN_TTL_SECS` (Rust 2024's `set_var` is `unsafe`, which the workspace forbids). Opus also ran every verification below.
+
+- `scripts/companion-test-env.sh` builds the release image and runs it on `127.0.0.1:18443` with tmpfs data and state. It drives the real HTTPS admin flow and runs `gate_p_pairing` and `webdav_transport` against the companion. It then rebuilds the `test-ttl` target for `gate_p_expiry`. It picks Docker, falls back to Podman, and honours a `CONTAINER_ENGINE` override.
+- The release image receives `OPENNAS_TOKEN_TTL_SECS=0` too, and `release_image_ignores_zero_token_ttl_override` confirms the link still lasts 300 s and can be claimed.
+
+| Command | Result |
+| --- | --- |
+| `scripts/companion-test-env.sh test`, run 1 (rootless Podman; the Docker socket is inaccessible here) | `gate_p_pairing` 7 passed, `webdav_transport` against the companion 5 passed, `gate_p_expiry` 1 passed. 13 passed, 0 failed, 0 ignored. Wall time 40.6 s. |
+| `scripts/companion-test-env.sh test`, run 2, consecutive | 13 passed, 0 failed, 0 ignored. Wall time 8.5 s. |
+| `scripts/companion-test-env.sh down` | Passed. No fixture container remains. |
+| `scripts/webdav-test-env.sh test` via a temporary rootless Podman API socket | 47 passed, 0 failed, 0 ignored (6 + 10 + 1 + 16 + 1 + 8 + 5). Podman rejects the tmpfs `uid=33` option, so for this local run only `compose.yaml` dropped that option and chowned `/srv/dav` inside the container. The file was restored unchanged afterwards. A first attempt without the chown failed 5 tests because Apache could not create its lock DB, which is a fixture permission artifact. Hosted CI runs the unmodified fixture on Docker. |
+| `cargo fmt --all --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings`, plus `-p opennas-companion --features test-ttl` and `-p opennas-integration-tests --features companion-tests` | All passed with 0 warnings. |
+| `cargo test --locked` | 179 unit tests passed, 0 failed, 0 ignored. |
+| `cargo test -p opennas-companion ttl`, with and without `--features test-ttl` | 1 passed each. |
+| `cargo deny check` (0.22.3) | Advisories, bans, licenses and sources all ok. |
+| `mise x actionlint@1.7.8 -- actionlint` | Passed. |
+| Grep for `danger_accept_invalid_certs`, `curl -k`, `--insecure`, `#[ignore]`, `continue-on-error` | No matches. |
+
+**Gate P: passed locally (two consecutive green runs).** Hosted CI is still to run on the PR. The manual desktop GUI smoke (paste link, native confirm, back up, restore, revoke) is still pending. The integration suite covers the same protocol path through `opennas_protocol::pair` and the engine.

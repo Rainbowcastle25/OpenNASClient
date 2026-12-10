@@ -597,7 +597,7 @@ Read ADR-0011, the threat model rows T16–T22, and ADR-0003/0010 first. Order: 
   - The shared save-and-select helper produces the same `account_id` as `save_credentials`.
 - **Verification:** `npm ci && npm run check`, then `mise x rust@1.100.0 -- npm run tauri -- build --debug --no-bundle --ci -- --locked`, plus a manual Linux smoke against a local companion. Paste the link, back up, restore, revoke on the admin page, and confirm the next desktop request shows an auth error.
 
-## P4-4: Gate P integration suite + CI (status: in-progress (Sol))
+## P4-4: Gate P integration suite + CI (status: done; Sol + Opus after Codex 429s; Gate P green locally x2, hosted CI pending)
 
 - **`scripts/companion-test-env.sh up|test|down`** builds `companion/Dockerfile` and runs it bound to `127.0.0.1:18443` only, with tmpfs data and state.
   - `test` drives the real HTTPS admin flow with `reqwest` (cookie store, CSRF from the form) and a pinned client. Read the fingerprint from the admin dashboard's `data-fingerprint` attribute, then check it independently against the TLS handshake.

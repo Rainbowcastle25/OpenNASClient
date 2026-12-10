@@ -9,8 +9,8 @@
 | **Gate B** | Full integration suite 100% green (see the project brief, items 1–7) | **Passed locally 2026-12-06** (hosted CI unverified) |
 | Phase 3 | UniFFI Swift bindings, Tauri desktop app (Svelte 5), SwiftUI app, unsigned simulator CI | Built; hosted CI green on Linux, Windows and macOS |
 | **Gate C** | End-to-end desktop + simulator validation | Partial (iOS simulator E2E not automated yet) |
-| Phase 4 | NAS companion container (pairing + own WebDAV, ADR-0011) and desktop paste-link pairing | In progress |
-| **Gate P** | Pairing end-to-end suite 100% green in hosted CI (no ignored tests); existing suites still green | Pending |
+| Phase 4 | NAS companion container (pairing + own WebDAV, ADR-0011) and desktop paste-link pairing | Built (P4-1 to P4-4); Sol review pending |
+| **Gate P** | Pairing end-to-end suite 100% green in hosted CI (no ignored tests); existing suites still green | Passed locally 2026-12-10 (2 consecutive runs, 13/13); hosted CI pending |
 | Gate D | Physical iPhone/iPad + real UGREEN NAS validation, with both plain UGOS WebDAV and the companion (after the user gets an Apple Developer account) | Post-finals |
 
 ## Next phases (after Gate P)

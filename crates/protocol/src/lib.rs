@@ -22,6 +22,16 @@ pub use error::{CertificateChange, SanitizedString, TransportError};
 pub use metadata::{RemoteEntry, parse_etag};
 pub use webdav::WebDavTransport;
 
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    /// Apply the protocol's production TLS verifier to fixture-only HTTPS requests.
+    pub fn tls_config(
+        trust: opennas_core::TrustConfig,
+    ) -> Result<rustls::ClientConfig, super::TransportError> {
+        super::tls::client_config(trust)
+    }
+}
+
 /// An upload source or download body, polled a chunk at a time.
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, TransportError>> + Send>>;
 

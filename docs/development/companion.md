@@ -53,3 +53,15 @@ docker stop opennas-companion-smoke
 ```
 
 The development run assumes your mount directories are writable by UID/GID 1000 inside the container. With rootless Podman on a UID/GID 1000 host, use `--userns=keep-id` to preserve that ownership.
+
+## Gate P integration suite
+
+```sh
+scripts/companion-test-env.sh test
+scripts/companion-test-env.sh test
+scripts/companion-test-env.sh down
+```
+
+The fixture publishes HTTPS on `127.0.0.1:18443` and keeps data and state in tmpfs. The script prefers a working Docker engine and falls back to Podman. Set `CONTAINER_ENGINE` to choose the executable explicitly. Use `up` to start just the release fixture with empty state. Its public certificate is copied to `target/companion-test/cert.pem` for the local tests.
+
+The release image runs the HTTPS admin, pairing, backup and restore tests, then the existing WebDAV transport suite with a credential issued by the companion. Both image runs receive `OPENNAS_TOKEN_TTL_SECS=0`. The release tests check that a link still has its five-minute lifetime and can be claimed. The separate `test-ttl` Docker target enables the Cargo feature for the expiry test, which issues an immediately expired link and verifies rejection without waiting. `test` leaves the last fixture available for log inspection until `down`.
