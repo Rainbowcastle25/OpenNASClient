@@ -297,3 +297,25 @@ Implemented the shared v1 link and wire types, credential generation, and versio
 The Docker socket was inaccessible. Compose against rootless Podman rejected the `uid=33` mount option, so the fixture was started directly with Podman using the same pinned Apache image, test configuration, and 64 MiB tmpfs. The fixture initialization set the same ownership inside the container. An initial integration invocation that inherited the default Docker socket stopped after 4 passed and 2 fixture command failures. The complete rerun used the rootless socket for the suite's Compose exec calls.
 
 The first cargo-deny invocation found the tool missing. Cargo-deny 0.22.3 then found two advisories in the previously locked serde_json 1.0.156 (RUSTSEC-2026-0649 and RUSTSEC-2026-0650). The final audit passed after updating serde_json to 1.0.157.
+
+## 2026-12-10 P4-3 desktop paste-link pairing (Sol)
+
+Add NAS opens at launch and from Settings → Connection. Rust reads the clipboard, verifies the companion over pinned TLS, and shows the verified name, address and fingerprint prefix. The mandatory native confirmation precedes credential generation and claim. Pairing and the manual CLI share the same account-scoped credential storage and selection. The app opens the new collection through the existing connect command and preserves the active session if the replacement fails.
+
+The desktop paste action also runs inspection. The webview keeps the clipboard contents out of its input field, and Rust re-reads the link and checks the inspection digest before confirmation. The error notices use actual protocol results. The mockup's sample countdown, alternate fingerprint and copy-update button are omitted. The pairing API does not supply an expiry timestamp or an observed fingerprint, and update instructions depend on the NAS installation.
+
+| Command | Result |
+| --- | --- |
+| `mise x rust@1.100.0 -- npm ci` and `mise x rust@1.100.0 -- npm run check` in `apps/desktop` | Passed. 47 packages installed, 0 vulnerabilities, 0 Svelte errors and 0 Svelte warnings. An earlier Svelte check reported three element-binding warnings that were fixed. |
+| `mise x rust@1.100.0 -- npm run build` in `apps/desktop` | Passed. Built the frontend assets used by the Rust checks. |
+| `mise x rust@1.100.0 -- npm run tauri -- build --debug --no-bundle --ci -- --locked` | Passed. Built the Linux debug application. |
+| `mise x rust@1.100.0 -- cargo fmt --all --check` and `git diff --check` | Passed. |
+| `mise x rust@1.100.0 -- cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed without warnings. |
+| `mise x rust@1.100.0 -- cargo test --locked` | 158 unit tests and 1 compile-fail doctest passed. 0 failed, 0 ignored. |
+| `mise x rust@1.100.0 -- cargo test --locked -p opennas-desktop` | 13 passed, 0 failed, 0 ignored. |
+| `mise x rust@1.100.0 -- cargo deny check` | Advisories, bans, licenses and sources passed with cargo-deny 0.22.3. 29 duplicate-version warnings, 5 unused license allowance or exception warnings, and 3 yanked Serde package warnings. An earlier run rejected the Boost licenses for the two Windows clipboard packages. The final run used exceptions scoped to their locked versions. |
+| `mise x rust@1.100.0 -- cargo check --locked --target x86_64-pc-windows-gnu -p opennas-desktop` | Passed. Windows runtime remains unverified. |
+| `harness check` | Exit 0, UNWIRED in 0 seconds. No configured playtest scenarios. |
+| `python /tmp/opennas-p4-3-frontend-smoke.py apps/desktop/dist` | 4 UI groups passed and 0 failed in headless Chromium with simulated IPC. Covered the first-run route, manual fallback, paste and cancellation, opening the linked workspace, Settings, certificate and expiry errors, and both update notices. |
+
+The manual Linux smoke against a local companion remains pending P4-4. This checkout has no companion server for checking native confirmation, backup, restore and post-revocation authentication end to end.

@@ -14,11 +14,13 @@ tauri-build = { version = "2.7", features = [] }
 
 [dependencies]
 futures-util.workspace = true
+hostname = "0.4"
 imagesize = { version = "0.14", default-features = false, features = ["jpeg", "png"] }
 opennas-backup = { path = "../../../crates/backup" }
 opennas-core = { path = "../../../crates/core" }
 opennas-protocol = { path = "../../../crates/protocol" }
 opennas-storage = { path = "../../../crates/storage" }
+rand.workspace = true
 rfd = "0.17"
 rpassword = "7.5"
 serde.workspace = true
@@ -29,12 +31,15 @@ url.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
 keyring = { version = "3.6", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+clipboard-win = "5.4"
 keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
 
 [dev-dependencies]
+serde_json = "1"
 tempfile = "3"
 
 [features]

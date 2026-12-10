@@ -184,7 +184,11 @@ pub struct VerifiedFile {
 }
 
 impl Session {
-    pub async fn open(app_dir: PathBuf, endpoint: String) -> AppResult<Self> {
+    pub async fn open(
+        app_dir: PathBuf,
+        endpoint: String,
+        paired_account: Option<ContentHash>,
+    ) -> AppResult<Self> {
         let config = server_config(&endpoint)?;
         let host = config
             .base_url
@@ -196,6 +200,9 @@ impl Session {
         let profile = tokio::task::spawn_blocking(move || Profile::load(&base))
             .await
             .map_err(|_| KEYRING_ERROR)??;
+        if paired_account.is_some_and(|id| id != profile.id) {
+            return Err("The selected NAS account changed after pairing.".into());
+        }
         let database_id = profile.id;
         let (transport, pinned) = connect_transport(config, profile).await?;
         let (store, records) =
