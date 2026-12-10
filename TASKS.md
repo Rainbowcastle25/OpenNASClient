@@ -611,7 +611,7 @@ Read ADR-0011, the threat model rows T16–T22, and ADR-0003/0010 first. Order: 
   - Admin routes without a session give a redirect or 401. A POST without CSRF gives 403.
   - A non-private `X-OpenNAS-Client-IP` sent from outside is stripped and has no effect.
   - The existing `webdav_transport` tests also pass against the companion `/dav/`. Generalize the fixture env if it hardcodes `127.0.0.1:8443`, without weakening its assertions.
-- **CI:** add a `companion` job (Docker build plus `scripts/companion-test-env.sh test`) to `.github/workflows/rust.yml`. Opus checks the runner and minutes budget with the `fleet` skill before it lands. Don't publish images.
+- **CI:** add a `companion` job (Docker build plus `scripts/companion-test-env.sh test`) to `.github/workflows/rust.yml`. Fleet check (2026-12-10): the repo is public, so GitHub-hosted `ubuntu-24.04` is free. Use it like the existing `integration` job and keep the workflow's `concurrency` block. Don't publish images.
 - **Gate P passes when:** two consecutive local runs and one hosted run are 100% green, with 0 ignored, and the existing suites are still green. Record the numbers in `PROGRESS.md`.
 
 ---
