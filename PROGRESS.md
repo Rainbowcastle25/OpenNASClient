@@ -362,3 +362,9 @@ Sol wrote most of P4-4: the fixture script, the HTTPS admin harness, the pairing
 | Grep for `danger_accept_invalid_certs`, `curl -k`, `--insecure`, `#[ignore]`, `continue-on-error` | No matches. |
 
 **Gate P: passed locally (two consecutive green runs).** Hosted CI is still to run on the PR. The manual desktop GUI smoke (paste link, native confirm, back up, restore, revoke) is still pending. The integration suite covers the same protocol path through `opennas_protocol::pair` and the engine.
+
+## 2026-12-10 Gate P: PASSED (Opus sign-off, pending Sol review)
+- PR #7 (draft) at 7b4d53d, rebased on main 7e19132 (includes the pinned X.509 v1 fix). **Hosted CI: all 8 checks passed**: `companion` (Gate P on hosted Docker, 3m26s), `integration` (Gate B with the unmodified fixture), `fmt-clippy`, `test`, `deny`, `test-windows`, `desktop-windows`, and macOS `bindings`.
+- Local: Gate P 13/13 in two consecutive runs plus one run after the rebase. 182 unit tests passed, 0 ignored.
+- **Open:** the Sol High review (sol-loop). Codex returned 429 three times on 2026-12-10, and the review runs when it resets. The hands-on desktop GUI smoke and Windows runtime are not verified. Real UGREEN NAS validation is Gate D.
+
