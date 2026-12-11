@@ -24,6 +24,7 @@
   const videos = /\.(mp4|m4v|mov|mkv|webm|avi)$/i;
   const audio = /\.(mp3|m4a|wav|flac|ogg|aac)$/i;
   const previewable = /\.(jpe?g|png)$/i;
+  const android = /\bAndroid\b/.test(navigator.userAgent);
 
   let current = $state<View>('add');
   let endpoint = $state('');
@@ -298,7 +299,7 @@
     {#if notice}<p class="message good" role="status">{notice}</p>{/if}
 
     {#if current === 'add'}
-      <AddNas bind:busy={pairingBusy} connect={openConnection} open={() => navigate('files')} manual={() => navigate('manual')} />
+      <AddNas bind:busy={pairingBusy} connect={openConnection} open={() => navigate('files')} manual={android ? undefined : () => navigate('manual')} />
     {:else if current === 'manual'}
         <form class="connect panel" onsubmit={(event) => { event.preventDefault(); void connect(); }}>
           <label>WebDAV collection URL<input type="url" placeholder="https://nas.example/dav/" autocomplete="off" bind:value={endpoint} required></label>
