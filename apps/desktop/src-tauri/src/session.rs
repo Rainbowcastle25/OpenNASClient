@@ -14,9 +14,13 @@ use opennas_core::{
 use opennas_protocol::{ListOutcome, RemoteEntry, Transport, WebDavTransport};
 use opennas_storage::{Page, Store};
 use serde::Serialize;
+use tauri::AppHandle;
 use uuid::Uuid;
 
-use crate::profile::{KEYRING_ERROR, Profile, TrustPolicy, server_config};
+use crate::{
+    profile::{Profile, TrustPolicy, server_config},
+    secrets::KEYRING_ERROR,
+};
 
 const LIST_LIMIT: usize = 10_000;
 const BACKUP_PAGE_SIZE: u32 = 100;
@@ -45,6 +49,7 @@ fn open_stores(app_dir: &Path, id: ContentHash) -> Result<(Store, Store), &'stat
 }
 
 async fn connect_transport(
+    app: &AppHandle,
     mut config: ServerConfig,
     profile: Profile,
 ) -> AppResult<(WebDavTransport, bool)> {
@@ -59,17 +64,11 @@ async fn connect_transport(
         return Err(error.message.to_string());
     };
     profile.trust.require_manual_pin_change()?;
-    let confirm = rfd::AsyncMessageDialog::new()
-        .set_level(rfd::MessageLevel::Warning)
-        .set_title("NAS certificate changed")
-        .set_description(format!(
-            "Collection: {}\nSHA-256: {}\nSubject: {}\nValid from: {}\nValid until: {}\n\nVerify the fingerprint independently. Trust this certificate?",
-            config.base_url, change.fingerprint, change.subject, change.not_before, change.not_after,
-        ))
-        .set_buttons(rfd::MessageButtons::YesNo)
-        .show()
-        .await;
-    if confirm != rfd::MessageDialogResult::Yes {
+    let message = format!(
+        "Collection: {}\nSHA-256: {}\nSubject: {}\nValid from: {}\nValid until: {}\n\nVerify the fingerprint independently. Trust this certificate?",
+        config.base_url, change.fingerprint, change.subject, change.not_before, change.not_after,
+    );
+    if !crate::dialogs::confirm(app, "NAS certificate changed", message).await {
         return Err(error.message.to_string());
     }
     let fingerprint = change.fingerprint;
@@ -93,6 +92,8 @@ pub struct Session {
     engine: DesktopEngine,
     records: Arc<Mutex<Store>>,
     active_run: Mutex<Option<CancellationToken>>,
+    #[cfg(target_os = "android")]
+    pub app_dir: PathBuf,
     pub connection: Connection,
     pub companion_account: Option<ContentHash>,
 }
@@ -187,6 +188,7 @@ pub struct VerifiedFile {
 
 impl Session {
     pub async fn open(
+        app: &AppHandle,
         app_dir: PathBuf,
         endpoint: String,
         paired_account: Option<ContentHash>,
@@ -208,7 +210,12 @@ impl Session {
             return Err("The selected NAS account changed after pairing.".into());
         }
         let database_id = profile.id;
-        let (transport, pinned) = connect_transport(config, profile).await?;
+        let (transport, pinned) = connect_transport(app, config, profile).await?;
+        // Android user data may be reached through /data/user/0. The engine requires a symlink-free root.
+        #[cfg(target_os = "android")]
+        let app_dir = app_dir.canonicalize().map_err(|_| LOCAL_STORE_ERROR)?;
+        #[cfg(target_os = "android")]
+        let data_dir = app_dir.clone();
         let (store, records) =
             tokio::task::spawn_blocking(move || open_stores(&app_dir, database_id))
                 .await
@@ -226,11 +233,23 @@ impl Session {
             engine_config,
         );
         engine.start().await.map_err(engine_error)?;
+        #[cfg(target_os = "android")]
+        let records = {
+            let root = data_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::imports::cleanup_after_open(&root, database_id, &records)?;
+                Ok::<_, &'static str>(records)
+            })
+            .await
+            .map_err(|_| LOCAL_STORE_ERROR)??
+        };
         Ok(Self {
             transport,
             engine,
             records: Arc::new(Mutex::new(records)),
             active_run: Mutex::default(),
+            #[cfg(target_os = "android")]
+            app_dir: data_dir,
             connection: Connection { host, pinned },
             companion_account,
         })
@@ -294,6 +313,8 @@ impl Session {
 
     pub async fn status(&self) -> AppResult<Status> {
         let snapshot = self.engine.status().await.map_err(engine_error)?;
+        #[cfg(target_os = "android")]
+        self.sweep_imports().await?;
         let mut counts: Vec<_> = snapshot
             .counts_by_state
             .iter()
@@ -369,7 +390,25 @@ impl Session {
             .active_run
             .lock()
             .map_err(|_| "The backup run state is unavailable.")? = None;
-        result.map(|_| token.is_cancelled()).map_err(engine_error)
+        #[cfg(target_os = "android")]
+        let cleanup = self.sweep_imports().await;
+        result.map_err(engine_error)?;
+        #[cfg(target_os = "android")]
+        cleanup?;
+        Ok(token.is_cancelled())
+    }
+
+    #[cfg(target_os = "android")]
+    async fn sweep_imports(&self) -> AppResult<()> {
+        let root = self.app_dir.join(crate::imports::DIRECTORY);
+        let records = Arc::clone(&self.records);
+        tokio::task::spawn_blocking(move || {
+            let records = records.lock().map_err(|_| LOCAL_STORE_ERROR)?;
+            crate::imports::sweep(&root, &records)
+        })
+        .await
+        .map_err(|_| LOCAL_STORE_ERROR)?
+        .map_err(str::to_owned)
     }
 
     pub fn pause(&self) -> AppResult<()> {
@@ -383,9 +422,12 @@ impl Session {
         Ok(())
     }
 
-    pub async fn restore(&self, id: Uuid, destination: PathBuf) -> AppResult<String> {
-        let summary = self
-            .engine
+    async fn restore_item(
+        &self,
+        id: Uuid,
+        destination: PathBuf,
+    ) -> AppResult<opennas_backup::RestoreSummary> {
+        self.engine
             .restore(
                 RestoreRequest {
                     selection: RestoreSelection::Items(vec![id]),
@@ -394,7 +436,12 @@ impl Session {
                 CancellationToken::new(),
             )
             .await
-            .map_err(engine_error)?;
+            .map_err(engine_error)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn restore(&self, id: Uuid, destination: PathBuf) -> AppResult<String> {
+        let summary = self.restore_item(id, destination).await?;
         let mut message = if summary.restored == 1 {
             "Restored a verified copy."
         } else {
@@ -405,6 +452,34 @@ impl Session {
             message.push_str(&format!(" {} → {}", rename.original, rename.restored));
         }
         Ok(message)
+    }
+
+    #[cfg(target_os = "android")]
+    pub async fn restore(&self, id: Uuid, destination: PathBuf) -> AppResult<PathBuf> {
+        let records = Arc::clone(&self.records);
+        let remote = tokio::task::spawn_blocking(move || {
+            let store = records.lock().map_err(|_| LOCAL_STORE_ERROR)?;
+            store
+                .get(id)
+                .map_err(|_| LOCAL_STORE_ERROR)?
+                .filter(|record| record.state == BackupState::Verified)
+                .and_then(|record| record.remote_path)
+                .ok_or("Choose a verified file to restore.")
+        })
+        .await
+        .map_err(|_| LOCAL_STORE_ERROR)??;
+        let summary = self.restore_item(id, destination.clone()).await?;
+        // Each Android restore uses a new private directory, so there is no name conflict.
+        if summary.restored != 1 || !summary.renamed.is_empty() {
+            return Err("OpenNAS could not prepare the verified file for export.".into());
+        }
+        Ok(destination.join(
+            remote
+                .segments()
+                .iter()
+                .map(|part| part.as_str())
+                .collect::<PathBuf>(),
+        ))
     }
 }
 

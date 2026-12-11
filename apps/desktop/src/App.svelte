@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import privacyPolicy from '../../../PRIVACY.md?raw';
   import AddNas from './AddNas.svelte';
+  import androidLogo from '../src-tauri/gen/android/app/src/main/res/mipmap-xhdpi/ic_launcher.png';
   import { api, type Connection, type Entry, type Listing, type Status, type VerifiedFile } from './api';
 
   const library = [
@@ -24,6 +26,8 @@
   const videos = /\.(mp4|m4v|mov|mkv|webm|avi)$/i;
   const audio = /\.(mp3|m4a|wav|flac|ogg|aac)$/i;
   const previewable = /\.(jpe?g|png)$/i;
+  const android = /\bAndroid\b/.test(navigator.userAgent);
+  const privacyParagraphs = privacyPolicy.trim().split(/\r?\n\r?\n/).slice(1);
 
   let current = $state<View>('add');
   let endpoint = $state('');
@@ -34,6 +38,7 @@
   let error = $state('');
   let busy = $state(false);
   let pairingBusy = $state(false);
+  let reconnecting = $state(false);
   let running = $state(false);
   let stopping = $state(false);
   let loading = $state(false);
@@ -137,8 +142,12 @@
     }
   }
 
+  function canNavigate(view: View) {
+    return !pairingBusy || (android && reconnecting && view === 'control');
+  }
+
   function navigate(view: View) {
-    if (pairingBusy) return;
+    if (!canNavigate(view)) return;
     search = '';
     error = '';
     if (current !== view) clearSelection();
@@ -213,14 +222,16 @@
 
   onMount(() => {
     void perform(async () => {
+      reconnecting = true;
       pairingBusy = true;
       let connection;
       try {
         connection = await api.reconnect();
       } finally {
         pairingBusy = false;
+        reconnecting = false;
       }
-      if (connection) await showConnection(connection, true);
+      if (connection) await showConnection(connection, current === 'add');
     });
   });
 
@@ -265,13 +276,17 @@
 {#snippet navigation(group: typeof library | typeof management)}
   <ul>
     {#each group as item (item.id)}
-      <li><button type="button" aria-current={!query && (current === item.id || (current === 'add' && item.id === 'control')) ? 'page' : undefined} disabled={pairingBusy || (!host && item.id !== 'control')} onclick={() => navigate(item.id)}>{item.label}</button></li>
+      <li><button type="button" aria-current={!query && (current === item.id || (current === 'add' && item.id === 'control')) ? 'page' : undefined} disabled={!canNavigate(item.id) || (!host && item.id !== 'control')} onclick={() => navigate(item.id)}>{item.label}</button></li>
     {/each}
   </ul>
 {/snippet}
 
 <header class="top">
-  <div class="brand"><span aria-hidden="true" class="brand-mark"></span>OpenNAS</div>
+  <div class="brand">
+    {#if android}<img class="brand-mark" src={androidLogo} width="29" height="29" alt="">
+    {:else}<span aria-hidden="true" class="brand-mark"></span>{/if}
+    OpenNAS
+  </div>
   <label class="search"><span aria-hidden="true">⌕</span><input type="search" aria-label="Search the open folder and workspace" placeholder="Search this folder and workspace" bind:value={search} disabled={!host || current === 'add' || current === 'manual'}></label>
   <button class="button" disabled={!host || pairingBusy} onclick={() => navigate('notifications')}>Notifications{status?.pausedReason ? ' · 1' : ''}</button>
 </header>
@@ -298,7 +313,7 @@
     {#if notice}<p class="message good" role="status">{notice}</p>{/if}
 
     {#if current === 'add'}
-      <AddNas bind:busy={pairingBusy} connect={openConnection} open={() => navigate('files')} manual={() => navigate('manual')} />
+      <AddNas bind:busy={pairingBusy} connect={openConnection} open={() => navigate('files')} manual={android ? undefined : () => navigate('manual')} />
     {:else if current === 'manual'}
         <form class="connect panel" onsubmit={(event) => { event.preventDefault(); void connect(); }}>
           <label>WebDAV collection URL<input type="url" placeholder="https://nas.example/dav/" autocomplete="off" bind:value={endpoint} required></label>
@@ -399,6 +414,16 @@
             {/if}
             <div class="actions"><button class="button" disabled={busy} onclick={() => navigate('add')}>Add NAS</button></div>
           </div>
+          {#if android}
+            <details class="panel privacy-policy">
+              <summary>Privacy policy</summary>
+              <div>
+                {#each privacyParagraphs as paragraph}
+                  <p>{paragraph}</p>
+                {/each}
+              </div>
+            </details>
+          {/if}
         {:else if current === 'storage'}
           <div class="panel"><h2>Storage and health</h2><p>This connection does not expose NAS volume capacity, drive health, temperature, or resource usage.</p></div>
         {:else if current === 'apps'}

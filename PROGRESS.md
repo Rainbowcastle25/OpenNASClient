@@ -378,3 +378,124 @@ Sol wrote most of P4-4: the fixture script, the HTTPS admin harness, the pairing
 - `npm run check` and the embedded Linux debug build passed. In a private Xvfb display and Secret Service session with a loopback companion, the desktop passed first launch, native clipboard and confirmation, automatic reconnect after restart, backup and verification, byte-for-byte restore, and denial on relaunch after revocation.
 - Sol High approved in round 3. Two rounds verified the five findings after the initial review.
 - Windows runtime and real UGREEN NAS validation (Gate D) remain open.
+
+## 2026-12-10 AND-2 Android Tauri shell (Sol)
+
+The Android host uses private document imports, verified import cleanup, and verified single-file restore through the Android save picker. The two AND-1 credential and clipboard placeholders remain. Pairing sends `Android device` with the v1 `linux` platform value because the current companion contract has no Android value.
+
+| Command | Result |
+| --- | --- |
+| `npm ci` and `npm run check` | 47 packages installed, 0 npm audit vulnerabilities, and 0 Svelte errors or warnings. |
+| `npm run tauri android init -- --ci` | Android project generated successfully. |
+| `cargo fmt --all --check` and `git diff --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
+| `cargo test --locked -p opennas-desktop` | 18 passed, 0 failed, 0 ignored, including filename sanitization and verified import cleanup. |
+| `cargo test --locked` | 182 unit tests and 1 doctest passed, 0 failed, 0 ignored after moving `TMPDIR` to `target/android-tmp`. The first completed attempt hit `/tmp` quota errors and stopped in the backup crate with 2 passed and 59 failed. |
+| `cargo clippy -p opennas-desktop --target x86_64-linux-android --locked -- -D warnings` | Passed with NDK 30's x86_64 API 24 clang and `llvm-ar`. |
+| `cargo deny check` | Advisories, bans, licenses and sources all ok. Duplicate-version warnings remained. |
+| `npm run tauri android build -- --debug --apk --target x86_64` | Built one APK after moving `TMPDIR` and Java temporary files out of `/tmp`. The original packaging attempt failed on the tmpfs quota. The first emulator launch exposed a 16-bit window icon incompatibility, fixed by using the generated 8-bit Android icon in Tauri's Android config. |
+| `aapt2 dump permissions` and `aapt2 dump xmltree` on the APK | `org.opennas.client`, API 24 minimum, API 37 target and compile, and `INTERNET` only. Cleartext and Android backups disabled. Cloud backup and device transfer both exclude all nine domains. |
+| `harness check` | Exit 0, `UNWIRED` since this repo has no `tools/playtest/`. |
+| `adb install`, `adb shell am start -W`, UI Automator and `adb exec-out screencap -p` | API 35 x86_64 emulator installed and cold-launched the final APK. First run, Settings → Add NAS, and Paste link displayed the expected credential store and clipboard placeholder responses. The Paste link target measured 44 × 45 dp and the WebView fit between the system bars. Screenshots are in `target/android-smoke/first-run.png` and `target/android-smoke/add-nas.png`. |
+| Android WebView DevTools via `adb forward` | The 360 × 800 screen had no horizontal overflow. The page origin was `https://tauri.localhost`. The channel request reached `https://ipc.localhost` and returned the expected `data not found` for an unused ID. The WebView was denied `fs.exists` and `dialog.message`. |
+
+Pairing, document import, backup and restore export still need an end-to-end emulator check once the AND-1 plugin is connected.
+
+Android 17 direct LAN access at target SDK 37 requires the local-network runtime permission. AND-2 specifies an INTERNET-only manifest, so the release integration needs a permission decision before Android 17 direct LAN pairing can work. [Android local network permissions](https://developer.android.com/privacy-and-security/local-network-permission)
+
+## 2026-12-10 AND-3 Android review fixes (Sol)
+
+The Rust-only Android bridge streams picked documents, handles a missing Keystore alias, and reads at most 8192 characters of plain clipboard text. Session startup reclaims unused private copies and checks references across NAS accounts before deleting imports. The Android host removed its direct filesystem plugin dependency and registration. The dialog crate still depends on it for its file path type.
+
+Failed exports preserve the picker destination because Android returns the same URI result for a newly created document and a replacement. A failed export may leave an empty or partial document. [Android DocumentsUI save result](https://android.googlesource.com/platform/packages/apps/DocumentsUI/+/refs/heads/main/src/com/android/documentsui/picker/ActionHandler.java)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` and `git diff --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed with 0 warnings. |
+| `cargo test --locked -p opennas-desktop -p tauri-plugin-opennas-android` | Desktop 21 passed, Android plugin 2 passed, 0 failed, 0 ignored. Covers restore staging cleanup and import retention across accounts and states. The first run had 20 passed and 1 failed because the fixture lacked the failed record's required error message. A retry and Clippy caught an incorrect import for the message type. Both commands passed after fixing the import. |
+| `cargo test --locked` | 183 unit tests and 1 compile-fail doctest passed, 0 failed, 0 ignored. |
+| `cargo deny check` | Advisories, bans, licenses and sources all OK. 32 duplicate-version, 5 unused license allowance or exception, and 3 yanked-package warnings. |
+| `npm run check` | 0 errors and 0 warnings. |
+| `npm run tauri android build -- --debug --apk --target x86_64` | Exit 0. Built one `app-universal-debug.apk` in an isolated source copy using NDK 30, JDK 21, and a temporary directory under `~/.cache/tmp`. Gradle reported legacy DSL and Java 8 target warnings. |
+| `apksigner verify --verbose`, `aapt2 dump badging`, `aapt2 dump xmltree`, and `unzip -Z1` | Verified one APK v2 signer, package `org.opennas.client`, x86_64 native library, and min/target/compile SDKs 30/36/37. Backup and cleartext traffic are disabled. The merged manifest requests `INTERNET` and declares an AndroidX-generated app-local signature permission. The first `apksigner` invocation hit the unset Java mise shim and passed after the JDK was added to `PATH`. |
+
+The orchestrator owns the emulator smoke for picker transfers, Keystore recovery, and clipboard handling.
+
+## 2026-12-10 Android end-to-end emulator runs (Opus)
+
+Environment: API 35 x86_64 emulator, debug APK, the locally built companion (`scripts/companion-test-env.sh up`, 127.0.0.1:18443 via `adb reverse`), synthetic admin password. UI driven with `adb input` and WebView DevTools. Test files were random bytes.
+
+**Run 1 (after AND-1 integration, 5f0af0f):** native clipboard read, pinned `/pair/v1/info`, native confirm dialog, claim, Keystore save, connect. Backup of a 300,000-byte file through the system picker reached Verified. The NAS copy and the original had the same SHA-256 (`29070a29…76eb`), and the import copy was removed. `opennas_secrets.xml` held only IV:ciphertext entries (no URL, username or `system` marker). The first restore failed with `Permanent`. Logcat showed an SELinux `link` denial, so a885e81 publishes with `RENAME_NOREPLACE` on Android. After that, a reinstall reconnected from the Keystore, and restore and export wrote a copy with the same SHA-256. `restored/` and `imports/` were empty afterwards.
+
+**Run 2 (after AND-3, 0b4aedc, fresh data):** pairing with the text-only clipboard read worked once a stuck System UI ANR dialog (emulator) released window focus. A 200,000-byte file was imported through the native document stream, backed up and verified, with NAS SHA-256 `1452edb6…a0ce` equal to the original. Restore then save into Downloads, next to a longer 400,000-byte file of the same name: DocumentsUI created `smoke2.bin (1)` (200,000 bytes, same SHA-256), and the existing file was untouched. The replace-in-place path (`"wt"` truncation) wasn't reachable through this DocumentsUI flow, so it's covered by review only. `restored/` and `imports/` were empty.
+
+Not verified: a physical Android device, a real NAS, Android 11–14, ARM builds at runtime.
+
+## 2026-12-10 AND-4 Android release smoke (Sol)
+
+Build environment: Rust 1.100.0 via mise, Temurin 21, NDK 30.0.16248370, and `CARGO_BUILD_JOBS=8`. The app and the local Android plugin target JVM 17. Tauri 2.13.0 exports consumer keep rules for annotated plugin classes, constructors, commands and invoke arguments. OpenNAS uses keyed JSON arguments in its Android bridge, so the plugin has no `@InvokeArg` types.
+
+| Command | Result |
+| --- | --- |
+| `npm ci` and `npm run check` | Installed 47 packages. npm reported 0 vulnerabilities, and Svelte reported 0 errors and 0 warnings. |
+| `cargo fmt --all --check` | Exit 0. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Exit 0. |
+| `cargo test --locked` | 183 unit tests and 1 compile-fail doctest passed, 0 failed, 0 ignored. |
+| `cargo test --locked -p opennas-desktop -p tauri-plugin-opennas-android` | 21 desktop tests and 2 Android plugin tests passed, 0 failed, 0 ignored. |
+| `cargo deny check` | Advisories, bans, licenses and sources all OK. 32 duplicate-version, 5 unused license allowance or exception, and 3 yanked-package warnings. |
+| `npm run tauri android build -- --apk --target x86_64` | Exit 0. Produced `app-universal-release-unsigned.apk`. Gradle ran `minifyUniversalReleaseWithR8`. Its merged configuration, seeds and mapping preserved the Android bridge class, the activity constructor and all six command names. |
+| `npm run tauri android build -- --debug --apk --target x86_64` | Exit 0. Produced `app-universal-debug.apk`. Both builds reported legacy Gradle DSL and upstream Java 8 deprecation warnings. |
+| `javap -verbose` on the release `MainActivity.class` and `OpennasAndroidPlugin.class` | Both reported class-file major version 61 (Java 17). |
+| `keytool`, `zipalign -f -P 16 4`, `apksigner sign`, `zipalign -c -P 16 4` and `apksigner verify --verbose` | The unsigned release failed signature verification as expected. A throwaway test key under ignored `target/android-release-smoke/` signed the aligned APK. Verification passed with one v3 signer for release and one v2 signer for debug. |
+| `aapt2 dump badging` and `aapt2 dump xmltree` | The release APK is `org.opennas.client` 0.1.0, versionCode 1000, x86_64, with min/target/compile SDKs 30/36/37. |
+| `harness check` | Exit 0, `UNWIRED`. The repository has no `tools/playtest/`. |
+| `scripts/companion-test-env.sh up` and `adb reverse tcp:18443 tcp:18443` | The first start exited 125 because Docker was still removing the previous fixture container. The retry reached healthy on `127.0.0.1:18443`, and ADB installed the reverse mapping. |
+| `adb install`, `adb shell am start -W`, and UI Automator | The signed release installed on the x86_64 API 35 emulator. Native Paste link fetched the pinned companion identity, the native confirmation approved the claim, and OpenNAS reconnected after `am force-stop` and a cold start using the saved Keystore-backed profile. |
+| `adb push`, native open/save pickers, `docker exec … sha256sum`, `adb shell sha256sum`, `adb pull` and `cmp` | OpenNAS imported the 300,000-byte `release-smoke.bin`, then the queue reached `1 file verified`. Restore saved `release-smoke-restored.bin` to Downloads and displayed `Saved a verified copy.` All copies had the same digest, and `cmp` exited 0. |
+| `adb logcat` | Across both OpenNAS process IDs, there were 0 reflection, missing-method, R8 or fatal matches. The emulator had a System UI ANR before app installation, and UI Automator hit a bad file descriptor during startup. Android denied one clipboard read during a focus change. The first temporary clipboard helper hit a `NoSuchMethodError` for `Files.readString` and succeeded after switching to `Files.readAllBytes`. |
+| `adb exec-out screencap -p`, `magick` and `magick identify` | Captured four 1080×1920 release screenshots and rendered the 512×512 RGBA icon from the 432×432 adaptive foreground on its white launcher background. Each PNG is under 1 MB. |
+| `adb shell wm size reset`, `adb emu kill`, `adb devices -l`, and `scripts/companion-test-env.sh down` | Reset the display to its native 1080×2400 size and stopped the emulator and companion. The final ADB and Docker checks showed neither fixture running. |
+| `git diff --check` and Play asset link, format and size validation | Exit 0. All five document links target the expected PNGs. |
+
+The host fixture, emulator original, NAS copy and exported Android file shared SHA-256 `2656cf4217d01f095d56792e29b3292b5aabbbb2cab885478421131829408910`. The export went to a new filename, and the original still matched its pre-backup digest after export. [Play assets](docs/release/google-play.md#store-listing)
+
+## 2026-12-11 Release-build end-to-end with review round 2 fixes (Opus)
+
+Round 2 (Sol High re-review of AND-3) found 3 High and 1 Medium. 1eb0a01 fixes them: Keystore entries record their alias and a missing alias never wipes secrets, imports read the descriptor directly with offset, length and pipe EOF checks, and exports are read back and compared byte for byte before reporting success. AND-4 (b1b4e84) and AND-5 (79529ba) merged after review.
+
+Release APK (R8, signed with the Play upload key), x86_64 API 35 emulator, fresh install, companion at 127.0.0.1:18443 via `adb reverse`, UI driven by UI Automator with the AND-4 clipboard helper:
+
+| Step | Result |
+| --- | --- |
+| Paste link, native confirm, claim, Keystore save | Paired. Footer showed the verified count. |
+| Back up a 250,000-byte random file through the picker | Verified. NAS SHA-256 `d0ecce41…c8fe` equals the original. |
+| Restore and export through the save picker | "Saved a verified copy". `rel-smoke.bin (1)` has the same SHA-256. |
+| Force-stop and cold start | Reconnected from the Keystore (new alias-tagged entries). |
+| `logcat` for `ClassNotFound`/`NoSuchMethod`/`FATAL` in opennas/tauri | None. |
+
+Emulator system ANR dialogs appeared under host memory pressure and were dismissed with "Wait". Not verified: physical devices, ARM at runtime, Android 11–14, a real NAS.
+
+## 2026-12-11 Android release preparation
+
+- Updated Android launcher art and the workspace header with the owner's supplied shield. The Play feature graphic uses the same shield and wordmark. The icon is a 512×512 RGBA PNG and the feature graphic is a 1024×500 RGB PNG.
+- Added the offline Android privacy policy to Settings. The app bundles the public policy from `PRIVACY.md`. Settings can open while the startup reconnection is pending and stays selected after a successful reconnect.
+- The release review found that a bounded file descriptor could be read from its inherited cursor, a nonzero pipe offset could fail, and export readback could miss a late provider error. Import and verification now share a bounded reader that handles absolute offsets, stream prefixes and physical EOF for pipes. The privacy follow-up covers files retained for retry.
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all --check` and `git diff --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
+| `cargo test --locked` | 183 unit tests and one doctest passed, 0 failed, 0 ignored. |
+| `cargo deny check` | Advisories, bans, licenses and sources passed. Existing warnings for duplicate and yanked dependencies remain. |
+| `npm --prefix apps/desktop run check` and `npm --prefix apps/desktop run build` | Passed with 0 Svelte errors or warnings. |
+| `harness check` | Exit 0, `UNWIRED`. |
+| `./gradlew --max-workers=2 :tauri-plugin-opennas-android:connectedDebugAndroidTest` | 3 passed, 0 failures, 0 skipped on the API 37 x86_64 emulator with 16,384-byte pages. Initial attempts encountered emulator boot, a missing test runner, and an uncached runner dependency in offline mode. |
+| Headless Chromium, Android user agent, controlled reconnect response | The built UI opened Settings and the offline policy while reconnect was pending. Add NAS remained disabled during reconnect. Settings and the expanded policy stayed visible after the connection succeeded. The supplied logo loaded in the Android header. |
+| `npm run tauri android build -- --aab`, `bundletool validate`, `jarsigner -verify`, ELF header check and `zipalign -c -P 16 -v 4` | Signed bundle built and validated. Package `org.opennas.client` 0.1.0, versionCode 1000, min SDK 30, target SDK 36. Four ABIs are included. Both 64-bit libraries and the x86_64 split APK pass 16 KB alignment checks. Bundle SHA-256 `9675a61f3852b07b0da5be3ff655fd2a4c3a3661eff0bab34fb6ddf7c0d22396`. |
+| `bundletool build-apks`, `adb install-multiple`, UI Automator and the local companion fixture | Release splits installed on the API 37 x86_64 emulator with 16,384-byte pages. The privacy text opened in airplane mode. Paste-link pairing, picker import, backup verification, and export to a fresh filename passed. The original, NAS copy and exported copy shared SHA-256 `d2c80aa254fa6d7936694ad885737f149c7a2f1cd500102930c2582c986c7836`. The app reconnected after force-stop, and a subsequent refresh returned `WebDAV authentication required` after revocation. |
+| `adb exec-out screencap -p` and ImageMagick dimension/format validation | Refreshed four 1080×1920 Play screenshots from the final bundle and validated the icon and feature graphic. |
+
+Sol High approved after three rounds. The Android descriptor tests cover all three transfer findings. The offline policy and its description of retained import copies were checked after the final frontend changes.
+
+Play Console upload, physical ARM64 validation, and reusable app access for Google Play review remain pending.

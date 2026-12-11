@@ -1,0 +1,10 @@
+{
+  "app": {
+    "security": {
+      "capabilities": ["android"]
+    }
+  },
+  "bundle": {
+    "icon": ["gen/android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png"]
+  }
+}

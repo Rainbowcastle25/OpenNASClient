@@ -1,11 +1,17 @@
 use opennas_core::{ContentHash, Credentials, Secret, ServerConfig, StreamingHasher, TrustConfig};
 use url::Url;
 
-pub const KEYRING_ERROR: &str = "NAS credentials are unavailable in the system credential store.";
+use crate::secrets::{self, KEYRING_ERROR};
+
+#[cfg(not(target_os = "android"))]
 pub const BAD_PIN: &str = "The certificate fingerprint must contain 64 hexadecimal characters.";
 const BAD_ENDPOINT: &str =
     "Enter an HTTPS WebDAV collection URL without credentials, query, or fragment.";
 const COMPANION_PIN: &str = "companion:";
+const PROFILE_SERVICE: &str = "OpenNAS";
+const SELECTION_SERVICE: &str = "OpenNAS selected profile";
+const STARTUP_SERVICE: &str = "OpenNAS startup";
+const STARTUP_ACCOUNT: &str = "companion";
 
 type ProfileResult<T> = Result<T, &'static str>;
 
@@ -65,21 +71,11 @@ pub struct Profile {
 }
 
 impl Profile {
-    fn entry(id: ContentHash) -> ProfileResult<keyring::Entry> {
-        keyring::Entry::new("OpenNAS", &id.to_string()).map_err(|_| KEYRING_ERROR)
-    }
-
-    fn selection(base: &Url) -> ProfileResult<keyring::Entry> {
-        let collection = hash(&[base.as_str()]);
-        keyring::Entry::new("OpenNAS selected profile", &collection.to_string())
-            .map_err(|_| KEYRING_ERROR)
-    }
-
     pub fn load(base: &Url) -> ProfileResult<Self> {
-        let selected = Self::selection(base)?
-            .get_password()
-            .map_err(|_| KEYRING_ERROR)?;
-        let id = selected.parse().map_err(|_| KEYRING_ERROR)?;
+        let collection = hash(&[base.as_str()]);
+        let selected =
+            secrets::get(SELECTION_SERVICE, &collection.to_string())?.ok_or(KEYRING_ERROR)?;
+        let id = selected.expose().parse().map_err(|_| KEYRING_ERROR)?;
         let profile = Self::load_id(id)?;
         if account_id(base, &profile.credentials.username) != id {
             return Err(KEYRING_ERROR);
@@ -88,7 +84,7 @@ impl Profile {
     }
 
     fn load_id(id: ContentHash) -> ProfileResult<Self> {
-        let stored = Secret::new(Self::entry(id)?.get_password().map_err(|_| KEYRING_ERROR)?);
+        let stored = secrets::get(PROFILE_SERVICE, &id.to_string())?.ok_or(KEYRING_ERROR)?;
         Self::decode(id, stored.expose())
     }
 
@@ -133,9 +129,7 @@ impl Profile {
     }
 
     fn save(&self) -> ProfileResult<()> {
-        Self::entry(self.id)?
-            .set_password(self.encode().expose())
-            .map_err(|_| KEYRING_ERROR)
+        secrets::set(PROFILE_SERVICE, &self.id.to_string(), &self.encode())
     }
 
     fn for_account(base: &Url, credentials: Credentials, trust: TrustPolicy) -> Self {
@@ -165,21 +159,15 @@ pub struct RememberedCompanion {
 }
 
 impl RememberedCompanion {
-    fn entry() -> ProfileResult<keyring::Entry> {
-        keyring::Entry::new("OpenNAS startup", "companion").map_err(|_| KEYRING_ERROR)
-    }
-
     pub fn load() -> ProfileResult<Option<Self>> {
-        Self::read(&Self::entry()?)
+        Self::decode(secrets::get(STARTUP_SERVICE, STARTUP_ACCOUNT)?)
     }
 
-    fn read(entry: &keyring::Entry) -> ProfileResult<Option<Self>> {
-        let value = match entry.get_password() {
-            Ok(value) => value,
-            Err(keyring::Error::NoEntry) => return Ok(None),
-            Err(_) => return Err(KEYRING_ERROR),
+    fn decode(value: Option<Secret<String>>) -> ProfileResult<Option<Self>> {
+        let Some(value) = value else {
+            return Ok(None);
         };
-        let (account, endpoint) = value.split_once('\n').ok_or(KEYRING_ERROR)?;
+        let (account, endpoint) = value.expose().split_once('\n').ok_or(KEYRING_ERROR)?;
         Ok(Some(Self {
             endpoint: server_config(endpoint)?.base_url.to_string(),
             account: account.parse().map_err(|_| KEYRING_ERROR)?,
@@ -188,16 +176,15 @@ impl RememberedCompanion {
 
     pub fn save(endpoint: &str, account: ContentHash) -> ProfileResult<()> {
         let endpoint = server_config(endpoint)?.base_url;
-        Self::entry()?
-            .set_password(&format!("{account}\n{endpoint}"))
-            .map_err(|_| KEYRING_ERROR)
+        secrets::set(
+            STARTUP_SERVICE,
+            STARTUP_ACCOUNT,
+            &Secret::new(format!("{account}\n{endpoint}")),
+        )
     }
 
     pub fn clear() -> ProfileResult<()> {
-        match Self::entry()?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(_) => Err(KEYRING_ERROR),
-        }
+        secrets::delete(STARTUP_SERVICE, STARTUP_ACCOUNT)
     }
 }
 
@@ -209,12 +196,16 @@ pub fn save_and_select(
     let profile = Profile::for_account(base, credentials, trust);
     profile.save()?;
     // Select the opaque account ID only after its credentials have been saved.
-    Profile::selection(base)?
-        .set_password(&profile.id.to_string())
-        .map_err(|_| KEYRING_ERROR)?;
+    let collection = hash(&[base.as_str()]);
+    secrets::set(
+        SELECTION_SERVICE,
+        &collection.to_string(),
+        &Secret::new(profile.id.to_string()),
+    )?;
     Ok(profile.id)
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn save_credentials(endpoint: &str, pin: Option<&str>) -> ProfileResult<()> {
     let config = server_config(endpoint)?;
     let trust = match pin {
@@ -248,24 +239,26 @@ pub fn save_credentials(endpoint: &str, pin: Option<&str>) -> ProfileResult<()> 
 mod tests {
     use super::*;
 
+    #[cfg(not(target_os = "android"))]
     #[test]
     fn startup_uses_only_the_saved_https_endpoint_and_account() {
         let entry =
             keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
-        assert!(RememberedCompanion::read(&entry).unwrap().is_none());
+        let read = || RememberedCompanion::decode(secrets::read(&entry)?);
+        assert!(read().unwrap().is_none());
 
         let id = ContentHash::from_bytes([11; 32]);
         entry
             .set_password(&format!("{id}\nhttps://NAS.test:443/dav"))
             .unwrap();
-        let remembered = RememberedCompanion::read(&entry).unwrap().unwrap();
+        let remembered = read().unwrap().unwrap();
         assert_eq!(remembered.endpoint, "https://nas.test/dav/");
         assert_eq!(remembered.account, id);
 
         entry
             .set_password(&format!("{id}\nhttps://nas.test/dav/?token=untrusted"))
             .unwrap();
-        assert!(RememberedCompanion::read(&entry).is_err());
+        assert!(read().is_err());
     }
 
     #[test]

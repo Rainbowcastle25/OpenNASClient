@@ -617,6 +617,90 @@ Read ADR-0011, the threat model rows T16–T22, and ADR-0003/0010 first. Order: 
 
 ---
 
+## Phase 5: Android via Tauri (ADR-0012)
+
+Shared environment for both tasks (this machine):
+`export ANDROID_HOME=$HOME/Android/Sdk NDK_HOME=$HOME/Android/Sdk/ndk/30.0.16248370 JAVA_HOME=$(mise where java@temurin-21.0.13+9.0.LTS)`.
+Rust Android targets are installed for toolchain 1.100.0. Run cargo via `mise x rust@1.100.0 -- ...`. Emulator AVDs exist (`$ANDROID_HOME/emulator/emulator -list-avds`); an x86_64 API 35 Play image is installed. KVM is available.
+
+## AND-1: `opennas-android` Tauri plugin: Keystore secret store + clipboard (status: done bfdb2d2; integrated 5f0af0f)
+
+- **Scope:** new crate `apps/desktop/plugins/opennas-android` (crate name `tauri-plugin-opennas-android`), added to workspace `members` (not `default-members`). Standard Tauri 2 mobile plugin layout: `build.rs` with `tauri_plugin::Builder::new(&[]).android_path("android")`, `android/` Kotlin library module, `src/lib.rs`, `src/mobile.rs`, `src/desktop.rs` (desktop impl returns `Error::Unsupported`).
+- **No webview surface:** `COMMANDS = &[]`, no permissions/capabilities, nothing in `invoke_handler`. Kotlin methods are `@Command` only so Rust can call them through `PluginHandle::run_mobile_plugin`; document that the app grants no permission for them, so the webview can't call them.
+- **Rust API** (exact):
+  ```rust
+  pub fn init<R: Runtime>() -> TauriPlugin<R>;
+  pub trait OpennasAndroidExt<R: Runtime> { fn opennas_android(&self) -> &OpennasAndroid<R>; } // for any Manager<R>
+  impl<R: Runtime> OpennasAndroid<R> {
+      pub fn secret_get(&self, key: &str) -> Result<Option<Secret<String>>, Error>;
+      pub fn secret_set(&self, key: &str, value: &Secret<String>) -> Result<(), Error>;
+      pub fn secret_delete(&self, key: &str) -> Result<(), Error>; // absent key is Ok
+      pub fn clipboard_text(&self) -> Result<Option<Secret<String>>, Error>;
+  }
+  pub enum Error { Unsupported, Unavailable } // thiserror; never carries secret text or raw Kotlin messages
+  ```
+  `Secret` is `opennas_core::Secret`. Keys are validated in Rust (1–200 chars, `[A-Za-z0-9 ._:-]`), reject others with `Unavailable`.
+- **Kotlin secret store:** Android Keystore AES-256-GCM key alias `opennas.secrets.v1`, `setRandomizedEncryptionRequired(true)`, try `setIsStrongBoxBacked(true)` and fall back without it. Encrypt per value with a fresh IV from the cipher; store `base64(iv)`+`base64(ciphertext)` in a `SharedPreferences` file `opennas_secrets` (MODE_PRIVATE), key = SHA-256 hex of the logical key, using the logical key as GCM AAD. Use `commit()`, not `apply()`. If the Keystore key is lost/invalidated, decryption fails: return `Unavailable` (don't wipe silently). Never log values. minSdk 24.
+- **Kotlin clipboard:** read the primary clip's first item via `coerceToText` on the main thread; return null when empty.
+- **Tests:** Rust unit tests for key validation and error mapping (no secret text in `Display`/`Debug`). Kotlin JVM unit test isn't required; AND-2's emulator smoke exercises it.
+- **Verification:** `cargo fmt --all --check`; `cargo clippy -p tauri-plugin-opennas-android --all-targets --locked -- -D warnings`; `cargo test -p tauri-plugin-opennas-android --locked`; `cargo build -p tauri-plugin-opennas-android --target aarch64-linux-android` (with NDK env/linker as Tauri expects, or via a cargo config only if needed; report what you used). `cargo deny check`.
+- **Out of scope:** integrating into the app (Opus does it after AND-2), biometrics, the desktop crate, gen/android.
+
+## AND-2: Android build of the Tauri app (status: done 60d2c47; restore fix a885e81; review findings in AND-3)
+
+- **Scope:** `apps/desktop/**` except `apps/desktop/plugins/`. Do not touch other crates.
+- `npm run tauri android init` (commit `src-tauri/gen/android`; keep build outputs, `local.properties` and keystores ignored). App id `org.opennas.client`, minSdk 24, target/compile SDK the newest installed (37). Manifest: `allowBackup="false"`, `fullBackupContent="false"`, `dataExtractionRules` excluding everything, `usesCleartextTraffic="false"`, only the `INTERNET` permission.
+- **Make the crate compile for Android** with `cfg(target_os = "android")` paths; desktop behaviour unchanged (keep all desktop tests passing):
+  - Secrets: introduce a small `secrets` module (`get/set/delete(service, account)` returning `Option<Secret<String>>`) used by `profile.rs`. Desktop: existing `keyring` code. Android: a placeholder that returns `KEYRING_ERROR` with a single `// AND-1 integration point` comment (Opus wires the plugin). Keep the mock-keyring tests working.
+  - Clipboard (`pairing.rs`): Android placeholder likewise (`// AND-1 integration point`).
+  - Dialogs: on Android replace `rfd` confirms (pairing confirm, certificate change) with `tauri-plugin-dialog` message dialogs (`blocking`/async ok-cancel). `rfd`, `rpassword`, `--save-credentials` CLI are desktop-only.
+  - `hostname` fallback on Android: device name from `Build.MODEL` isn't reachable without Kotlin; use `"Android device"`.
+  - File pick → **import copies** per ADR-0012 §4: `tauri-plugin-dialog` `pick_files` → for each `FilePath`, open with `tauri-plugin-fs` (content URI) and stream to `app_local_data_dir/imports/<uuid>/<sanitized name>` (reject empty/`.`/`..`/separators, cap 255 bytes), then `enqueue_file`. Bounded buffers, no `read_to_end`. Remove the import copy once the item is verified (`BackupState::Verified`); do it in the host after `run`/status (a simple sweep of imports whose item is verified is fine). Unit-test the name sanitizer and the sweep logic on Linux.
+  - Restore: restore into `app_local_data_dir/restored/` (create), then ask the user with the dialog plugin's save dialog and stream the restored file to the chosen URI. Directory restore isn't needed on Android.
+  - Register Android-only plugins only on Android (`#[cfg]` in the builder); capability file for the dialog/fs plugins scoped to Android and minimal. The webview must not gain fs access: call the fs/dialog plugin APIs from Rust, and don't grant `fs:*` or `dialog:*` permissions to the webview unless the Rust API requires it (document what you found).
+  - CSP: keep it; on Android Tauri serves from `http(s)://tauri.localhost` — check the IPC URL works with `useHttpsScheme` and adjust CSP minimally if needed.
+- **Mobile UI:** make `App.svelte`/`AddNas.svelte`/CSS usable at 360×800: single-column layout below 700px, ≥44px tap targets, safe-area insets. No new features, no redesign.
+- **Build + emulator smoke:** `npm run tauri android build -- --debug --apk --target x86_64` (or `android dev`), install on an emulator with `adb`, launch, and take screenshots (`adb exec-out screencap -p`) of first run and the Add NAS screen into `target/android-smoke/` (not committed). Report what works; secrets/clipboard will show the placeholder error until AND-1 is integrated.
+- **Verification:** `npm ci && npm run check`; `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `cargo test --locked -p opennas-desktop`; `cargo clippy -p opennas-desktop --target x86_64-linux-android --locked -- -D warnings` (or the equivalent from `tauri android build`); the APK build; `cargo deny check`. New deps need a justification line in the commit.
+- **Out of scope:** signing/AAB/release config (Opus), the plugin crate, Play listing, background backup.
+
+## AND-3: Android review fixes (Sol High review of 96e7298..5f0af0f) (status: done 214bc20 + 0b4aedc; Opus emulator E2E)
+
+Each fix needs a regression test where the platform allows it (Rust unit tests on Linux; Kotlin logic kept small and covered by the emulator smoke). Scope: `apps/desktop/plugins/opennas-android/**` and `apps/desktop/src-tauri/src/**`. Don't touch other crates.
+
+1. **(High) Import must read the document, not its raw descriptor.** `tauri-plugin-fs` detaches the fd from `AssetFileDescriptor`, losing offset/length and the reliable-pipe error channel. Add a Rust-only plugin method `import_document(uri: &str, destination: &Path) -> Result<u64, Error>`: Kotlin opens `contentResolver.openAssetFileDescriptor(uri, "r")`, reads through `createInputStream()` (honours the declared start offset), stops at the declared length when it isn't `UNKNOWN_LENGTH`, fails if fewer bytes than the declared length arrive, writes with `FileOutputStream` + `fd.sync()` to `destination` (create-new; refuse if it exists), and closes the descriptor inside `use {}` so a reliable-pipe error surfaces as a failure. On any failure delete the partial destination. Kotlin must reject a destination whose canonical path isn't under `context.dataDir` canonical path. Returns bytes copied. Switch `android_files.rs` import to it and drop `tauri-plugin-fs` reads for import.
+2. **(High) Export must truncate and must not report success on failure.** Add `export_document(source: &Path, uri: &str) -> Result<(), Error>`: open with mode `"wt"` (truncate), stream, `flush`, and for file-backed descriptors `fd.sync()`; on failure try `DocumentsContract.deleteDocument` only if the URI was created by this save (it was: the save picker creates or the user chose replace — on replace failure, leave it but report the error). Source path must be under `dataDir`. Rust reports success only after this returns Ok. If `tauri-plugin-fs` is then unused on Android, remove the dependency and its capability.
+3. **(Medium) Keystore alias loss must not block re-pairing.** In `SecretStore.set`, if the alias is missing, the existing ciphertext is undecryptable: clear the preferences file (commit) and generate a new key, then write. `get` with a missing alias returns null (not an error) after clearing. Document this in ADR-0012? No: describe it in the plugin's lib.rs doc comment; Opus updates the ADR.
+4. **(Medium) Clipboard read must not open provider streams.** Use `ClipData.Item.getText()` only (no `coerceToText`); return null for URI/intent items and for text longer than 8192 chars.
+5. **(Medium) Reclaim orphaned private copies.** On session open (after the engine starts), (a) remove `restored/` staging directories entirely (no restore runs at that point), and (b) remove `imports/<uuid>/` directories that no item record references in a non-terminal or verified state (keep anything referenced by a Queued/Transferring/Uploaded/Verifying/Interrupted/Failed item; Verified is already swept). Unit-test both sweeps on Linux with a real `Store` in a tempdir.
+
+**Verification:** `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `cargo test --locked -p opennas-desktop -p tauri-plugin-opennas-android`; `cargo test --locked`; `cargo deny check`; `npm run check`; the debug APK build (`npm run tauri android build -- --debug --apk --target x86_64`). Opus runs the emulator smoke afterwards.
+
+## AND-4: Release build with R8, verified on the emulator; Play screenshots and icon (status: done b1b4e84; Opus reviewed, re-verified with round-2 fixes)
+
+Goal: a release (R8-optimized) build that provably works, so the signed AAB can go to Play Internal testing. Scope: `apps/desktop/src-tauri/gen/android/**`, `apps/desktop/plugins/opennas-android/android/**`, `apps/desktop/src-tauri/tauri.conf.json` (Android fields only), `docs/release/**`, `.gitignore` files. Don't touch Rust crates unless a release-only bug forces it (then report why).
+
+1. **Keep rules.** The release build type enables R8 (`optimization { enable = true }`) and has never run. Check whether `proguard-tauri.pro` / `proguard-wry.pro` keep the `opennas-android` plugin class, its `@Command` methods and any `@InvokeArg` argument classes that Tauri reaches by reflection. If not, add a `consumer-rules.pro` to the plugin's Android module (`consumerProguardFiles`) with the narrowest rules that work. Don't disable R8 to make it pass.
+2. **Release APK on the emulator.** Build `npm run tauri android build -- --apk --target x86_64` (release). The upload key is NOT for this: sign the unsigned release APK for local testing with a throwaway keystore you create under `target/android-release-smoke/` (`keytool` + `apksigner`; never commit it). Then repeat the AND-3 emulator end-to-end against the local companion (see PROGRESS.md "Android end-to-end emulator runs" for the exact flow: `scripts/companion-test-env.sh up`, `adb reverse`, paste-link pairing, native confirm, Keystore save, pick a random-bytes file, backup to Verified, compare SHA-256 with the NAS copy, restore + export). Check logcat for `ClassNotFoundException`/`NoSuchMethodException`/R8 issues. Synthetic credentials only; never a real NAS.
+3. **Gradle warnings.** Raise Java/Kotlin JVM target from 1.8 to 17 if the build accepts it with no other change; otherwise leave it and say why.
+4. **Ignore `apps/desktop/src-tauri/gen/android/.kotlin/`** (Kotlin compiler session data).
+5. **Play assets** into `docs/release/play/`: 4 phone screenshots (1080×1920 or the emulator's native portrait size, PNG, synthetic data only: Add NAS screen, paired workspace with a folder, file inspector with a verified file, restore/export) taken from the release build with `adb exec-out screencap -p`, and a 512×512 32-bit PNG app icon rendered from the existing launcher artwork (same design as `apps/desktop/src-tauri/icons/icon.png`; upscale from the highest-resolution source available, e.g. the 432 px adaptive foreground over its background colour, not a blurry 128 px upscale). Keep each PNG under 1 MB. Update the Graphics line in `docs/release/google-play.md` to point at them.
+6. **Docs:** add the release smoke to `PROGRESS.md` with real command results; note in `docs/release/google-play.md` any keep-rule or build caveat.
+
+**Verification:** `npm run check`; `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; the debug APK build still passes; the release APK build; `apksigner verify`; `aapt2 dump badging` (package, versionCode, SDKs); the emulator E2E above with SHA-256 match. **Out of scope:** signing with the upload key and building the AAB (Opus), CI (AND-5), targetSdk 37 (TD-6), the pairing platform value (TD-7).
+
+## AND-5: Android CI build job (status: done 79529ba; Opus reviewed; hosted run on the PR)
+
+Scope: `.github/workflows/android.yml` (new) only, plus a line in `docs/development/` describing it. The repo is public, so GitHub-hosted `ubuntu-24.04` is free (fleet rule).
+
+- Triggers like `rust.yml`: `push` to `main`, `pull_request` and `workflow_dispatch`, path-filtered to `apps/desktop/**`, `crates/**`, `Cargo.*`, `rust-toolchain.toml` and the workflow file. `permissions: contents: read`; `concurrency` group with `cancel-in-progress: true`; `timeout-minutes`.
+- Pin every action by full commit SHA with a version comment, reusing the SHAs already in `rust.yml` where the action is the same (checkout, rust-cache, setup-node). Add `actions/setup-java` (Temurin 21, Gradle cache) pinned the same way.
+- Steps: toolchain from `rust-toolchain.toml`; `rustup target add x86_64-linux-android aarch64-linux-android`; install the NDK version the repo uses locally (30.0.16248370) with the runner's `sdkmanager` if it isn't preinstalled, and export `NDK_HOME`; `npm ci` in `apps/desktop`; `cargo clippy -p opennas-desktop -p tauri-plugin-opennas-android --target aarch64-linux-android --locked -- -D warnings` (with the NDK linker env Tauri/cargo needs; report what you used); `npm run tauri android build -- --debug --apk --target x86_64`. No signing secrets, no artifact upload, no release builds.
+- Validate locally with `actionlint` if available (else report it isn't) and by running the same build commands on this machine. Don't push (Opus pushes and watches the hosted run).
+- **Out of scope:** making it a required check, release/AAB jobs, emulator tests in CI.
+
+---
+
 ## Upcoming (specs written by Opus after Gate A review)
 - **P1-1** `opennas-core`: `RemotePath`, `ContentHash` + `StreamingHasher`, `Secret<T>`, `ErrorKind`, `Clock`/`Rng`, config validation (https-only).
 - **P1-2** `opennas-storage`: schema v1, migrations, compare-and-set transitions, recovery query.

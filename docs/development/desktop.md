@@ -15,6 +15,30 @@ npm run tauri -- build --no-bundle
 
 The binary is at `target/release/opennas-desktop` from the repo root, with an `.exe` extension on Windows. Use `npm run tauri -- build --debug --no-bundle` for an embedded debug build at `target/debug/opennas-desktop`.
 
+## Android debug build
+
+The same workspace builds as `org.opennas.client` with minSdk 30, target SDK 36, and compile SDK 37. Set `ANDROID_HOME`, `NDK_HOME`, and `JAVA_HOME` to the Android SDK, NDK, and JDK 21. Install SDK Platform 37 for the app and 36 for Tauri's Android libraries. The x86_64 emulator build needs Rust's `x86_64-linux-android` target.
+
+```sh
+cd apps/desktop
+npm ci
+npm run tauri android build -- --debug --apk --target x86_64
+```
+
+The Gradle project is checked in under `src-tauri/gen/android`. Its APK output and local SDK and signing files are ignored. Use the installed SDK's `adb` to install the debug APK and launch `org.opennas.client/.MainActivity`.
+
+The Android GitHub Actions workflow uses Temurin 21 and NDK `30.0.16248370` on Ubuntu 24.04 to lint the Rust host and plugin for arm64 and build an x86_64 debug APK.
+
+To test the native document reader, start an Android emulator and run `./gradlew :tauri-plugin-opennas-android:connectedDebugAndroidTest` from `src-tauri/gen/android`. Set `ANDROID_SERIAL` if multiple devices are connected. The tests exercise descriptor offsets, bounded pipes, and readback errors on Android.
+
+Android uses the system picker for imports and exports. The Rust host asks the native plugin to stream the selected document into app-private storage before queuing it. It removes copies once the engine marks them verified. When a session opens, the host removes stale restore staging and discards unused import directories after checking the records for every NAS account.
+
+Restore verifies and stages a file in app-private storage before opening Android's save dialog. The native plugin truncates, writes, and closes the selected destination, then reads it back and compares its bytes with the verified source before reporting success. If export fails, the app reports the error and leaves the selected document in place because the picker returns the same result for creation and replacement. The Android capability has an empty permission list. The webview and IPC use the existing HTTPS scheme and CSP.
+
+Android uses its Keystore for credentials and reads plain clipboard text for pairing. The desktop credential-saving command is unavailable on Android. The pairing request uses the name `Android device` and the existing `linux` platform value for compatibility with the v1 companion contract.
+
+The shell declares only `INTERNET`. Implement the Android 17 local-network permission flow before raising the target SDK to 37. [Android local network permissions](https://developer.android.com/privacy-and-security/local-network-permission)
+
 ## Link a NAS running the OpenNAS companion
 
 1. Copy a pairing link from the companion admin page. In **Add NAS**, choose **Paste link** or press Ctrl+V in the pairing field. From the workspace, find **Add NAS** under **Settings → Connection**.
