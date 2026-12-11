@@ -27,6 +27,8 @@ npm run tauri android build -- --debug --apk --target x86_64
 
 The Gradle project is checked in under `src-tauri/gen/android`. Its APK output and local SDK and signing files are ignored. Use the installed SDK's `adb` to install the debug APK and launch `org.opennas.client/.MainActivity`.
 
+The Android GitHub Actions workflow uses Temurin 21 and NDK `30.0.16248370` on Ubuntu 24.04 to lint the Rust host and plugin for arm64 and build an x86_64 debug APK.
+
 Android uses the system picker for imports and exports. The Rust host asks the native plugin to stream the selected document into app-private storage before queuing it. It removes copies once the engine marks them verified. When a session opens, the host removes stale restore staging and discards unused import directories after checking the records for every NAS account.
 
 Restore verifies and stages a file in app-private storage before opening Android's save dialog. The native plugin truncates the selected destination and reports success after writing, flushing and closing it. If export fails, the app reports the error and leaves the selected document in place because the picker returns the same result for creation and replacement. The Android capability has an empty permission list. The webview and IPC use the existing HTTPS scheme and CSP.
