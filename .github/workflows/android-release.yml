@@ -1,0 +1,158 @@
+# Builds a signed Android App Bundle for Google Play and, when a Play
+# service-account key is set, releases it to the internal testing track only.
+# Everything secret lives in the `android-release` environment:
+#   OPENNAS_UPLOAD_KEYSTORE_BASE64    the Play upload keystore, base64-encoded
+#   OPENNAS_UPLOAD_KEYSTORE_PASSWORD  its password (also the key password)
+#   PLAY_SERVICE_ACCOUNT_JSON         the Play service-account key (optional)
+# Without the keystore the job skips the build. Without the Play key it builds
+# and keeps the bundle as an artifact. See docs/release/google-play.md.
+name: Android release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: android-release
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check for the upload keystore
+        id: secrets
+        env:
+          OPENNAS_UPLOAD_KEYSTORE_BASE64: ${{ secrets.OPENNAS_UPLOAD_KEYSTORE_BASE64 }}
+          OPENNAS_UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.OPENNAS_UPLOAD_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$OPENNAS_UPLOAD_KEYSTORE_BASE64" ] && [ -n "$OPENNAS_UPLOAD_KEYSTORE_PASSWORD" ]; then
+            echo "keystore=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::The android-release environment has no upload keystore, so no bundle was built."
+          fi
+
+      # No caches: a signing job should only run code from this commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.secrets.outputs.keystore == 'true'
+        with:
+          persist-credentials: false
+      - if: steps.secrets.outputs.keystore == 'true'
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        if: steps.secrets.outputs.keystore == 'true'
+        with:
+          node-version: '24'
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: steps.secrets.outputs.keystore == 'true'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Select Android NDK
+        if: steps.secrets.outputs.keystore == 'true'
+        env:
+          NDK_VERSION: '30.0.16248370'
+        run: |
+          ndk_home="$ANDROID_HOME/ndk/$NDK_VERSION"
+          if [[ ! -f "$ndk_home/source.properties" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"
+          fi
+          echo "NDK_HOME=$ndk_home" >> "$GITHUB_ENV"
+
+      - name: Read the package name
+        id: app
+        if: steps.secrets.outputs.keystore == 'true'
+        run: |
+          # The app ID is permanent after the first Play upload. Read it from
+          # the build instead of hard-coding it here, and refuse to go on if
+          # the Tauri config and the Android project disagree.
+          identifier=$(jq -er .identifier apps/desktop/src-tauri/tauri.conf.json)
+          gradle_id=$(sed -n 's/^ *applicationId = "\([^"]*\)".*/\1/p' apps/desktop/src-tauri/gen/android/app/build.gradle.kts)
+          [ "$identifier" = "$gradle_id" ] || { echo "::error::tauri.conf.json identifier ($identifier) and Android applicationId ($gradle_id) differ"; exit 1; }
+          version=$(jq -er .version apps/desktop/src-tauri/tauri.conf.json)
+          # Play needs a higher versionCode for every upload. 0.1.0 was 1000,
+          # and run numbers only grow, so CI builds start above it.
+          version_code=$((1000 + GITHUB_RUN_NUMBER))
+          {
+            echo "package=$identifier"
+            echo "version-code=$version_code"
+            echo "release-name=$version ($version_code)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Decode upload keystore
+        if: steps.secrets.outputs.keystore == 'true'
+        env:
+          OPENNAS_UPLOAD_KEYSTORE_BASE64: ${{ secrets.OPENNAS_UPLOAD_KEYSTORE_BASE64 }}
+        run: |
+          # RUNNER_TEMP is outside the checkout and is wiped after the job.
+          keystore="$RUNNER_TEMP/upload-keystore.jks"
+          (umask 077; printf '%s' "$OPENNAS_UPLOAD_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$keystore")
+          echo "OPENNAS_UPLOAD_KEYSTORE=$keystore" >> "$GITHUB_ENV"
+
+      - run: npm ci
+        if: steps.secrets.outputs.keystore == 'true'
+        working-directory: apps/desktop
+      - name: Build signed bundle
+        if: steps.secrets.outputs.keystore == 'true'
+        working-directory: apps/desktop
+        env:
+          OPENNAS_UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.OPENNAS_UPLOAD_KEYSTORE_PASSWORD }}
+          VERSION_CODE: ${{ steps.app.outputs.version-code }}
+        run: |
+          config=$(jq -nc --argjson code "$VERSION_CODE" '{bundle: {android: {versionCode: $code}}}')
+          npm run tauri android build -- --aab --config "$config"
+
+      - name: Verify signature
+        if: steps.secrets.outputs.keystore == 'true'
+        env:
+          OPENNAS_UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.OPENNAS_UPLOAD_KEYSTORE_PASSWORD }}
+          LC_ALL: C.UTF-8
+        run: |
+          aab=apps/desktop/src-tauri/gen/android/app/build/outputs/bundle/universalRelease/app-universal-release.aab
+          verification=$(jarsigner -verify "$aab")
+          grep -Fxq 'jar verified.' <<< "$verification" || { echo "::error::bundle is not signed"; exit 1; }
+          fingerprint() { awk '$1 == "SHA256:" && !found { print $2; found = 1 }'; }
+          want=$(keytool -list -v -keystore "$OPENNAS_UPLOAD_KEYSTORE" -storepass:env OPENNAS_UPLOAD_KEYSTORE_PASSWORD -alias upload | fingerprint)
+          got=$(keytool -printcert -jarfile "$aab" | fingerprint)
+          [ -n "$want" ] && [ "$want" = "$got" ] || { echo "::error::bundle signer does not match the upload key"; exit 1; }
+          echo "Signed with upload key SHA-256 $got"
+
+      - name: Remove keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/upload-keystore.jks"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.secrets.outputs.keystore == 'true'
+        with:
+          name: opennas-android-${{ steps.app.outputs.version-code }}-aab
+          path: apps/desktop/src-tauri/gen/android/app/build/outputs/bundle/universalRelease/app-universal-release.aab
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Release to Play internal testing
+        if: steps.secrets.outputs.keystore == 'true'
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          PLAY_RELEASE_NAME: ${{ steps.app.outputs.release-name }}
+          PACKAGE: ${{ steps.app.outputs.package }}
+        run: |
+          if [ -z "$PLAY_SERVICE_ACCOUNT_JSON" ]; then
+            echo "::notice::PLAY_SERVICE_ACCOUNT_JSON is not set in the android-release environment, so the bundle was not sent to Google Play."
+            exit 0
+          fi
+          key="$RUNNER_TEMP/play-service-account.json"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s' "$PLAY_SERVICE_ACCOUNT_JSON" > "$key")
+          PLAY_SERVICE_ACCOUNT_JSON_FILE="$key" scripts/play-upload.sh "$PACKAGE" \
+            apps/desktop/src-tauri/gen/android/app/build/outputs/bundle/universalRelease/app-universal-release.aab

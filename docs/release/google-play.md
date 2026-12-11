@@ -71,3 +71,13 @@ For development without a physical device, `scripts/companion-test-env.sh up` st
 - Before uploading, run `bundletool validate --bundle=<aab>` and `jarsigner -verify <aab>`. Check the signer fingerprint against the Play Console upload certificate and confirm `bundletool dump config --bundle=<aab>` reports `PAGE_ALIGNMENT_16K`. Check the native ARM64 and x86-64 libraries for 16 KB load segment alignment. [Android 16 KB validation](https://developer.android.com/guide/practices/page-sizes)
 - R8 stays enabled for release builds. The `tauri-android` library's consumer rules preserve the `@TauriPlugin` class, its constructor, and the `@Command` methods used by the Rust-only Android bridge. The bridge reads JSON by key and defines no `@InvokeArg` classes. After updating Tauri, check `app/build/outputs/mapping/universalRelease/mapping.txt` for the plugin and rerun the emulator smoke.
 - The app and OpenNAS plugin compile to JVM 17. Gradle still reports deprecation warnings from Tauri's legacy Android Gradle Plugin integration and dependencies that target Java 8.
+
+## Automatic uploads from GitHub Actions
+
+`.github/workflows/android-release.yml` builds the signed bundle on a `v*` tag or a manual run, and releases it to **Internal testing** only. `scripts/play-upload.sh` calls the Play Developer API and can't target any other track; promote tested builds in Play Console.
+
+- It reads three secrets from the `android-release` environment: `OPENNAS_UPLOAD_KEYSTORE_BASE64` (`base64 -w0 upload-keystore.jks`), `OPENNAS_UPLOAD_KEYSTORE_PASSWORD`, and `PLAY_SERVICE_ACCOUNT_JSON` (the service-account key). Without the keystore the job skips the build. Without the Play key it builds and keeps the bundle as a one-day artifact.
+- Give the environment a required reviewer and limit it to `main` and `v*` tags, so nothing signs or uploads without the owner's approval.
+- The package name comes from `identifier` in `tauri.conf.json`, and the job stops if the Android project's `applicationId` disagrees.
+- CI sets `versionCode` to 1000 plus the workflow run number, so each run is higher than the 0.1.0 bundle (1000). Once CI uploads, stop uploading local builds or their versionCodes will collide.
+- The first release must still be uploaded by hand in Play Console. Google requires that before the API can release to a new app.
