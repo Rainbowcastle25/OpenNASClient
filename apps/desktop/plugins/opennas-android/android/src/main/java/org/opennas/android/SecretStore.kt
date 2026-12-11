@@ -18,12 +18,15 @@ internal class SecretStore(context: Context) {
     private val preferences by lazy { context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE) }
 
     fun get(key: String): String? {
+        val secretKey = existingKey() ?: run {
+            clearPreferences()
+            return null
+        }
         val associatedData = key.toByteArray(Charsets.UTF_8)
         val entry = preferences.getString(preferenceKey(associatedData), null) ?: return null
         val (encodedIv, encodedCiphertext) = entry.split(':', limit = 2)
         val iv = Base64.decode(encodedIv, Base64.NO_WRAP)
         val encrypted = Base64.decode(encodedCiphertext, Base64.NO_WRAP)
-        val secretKey = checkNotNull(existingKey())
         val cipher = Cipher.getInstance(CIPHER)
         cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
         cipher.updateAAD(associatedData)
@@ -38,9 +41,7 @@ internal class SecretStore(context: Context) {
     fun set(key: String, value: String) {
         val associatedData = key.toByteArray(Charsets.UTF_8)
         val secretKey = existingKey() ?: run {
-            // Existing ciphertext with a missing alias must remain available for
-            // explicit removal, and must never be replaced with a new key silently.
-            check(preferences.all.isEmpty())
+            clearPreferences()
             generateKey()
         }
         val cipher = Cipher.getInstance(CIPHER)
@@ -60,6 +61,10 @@ internal class SecretStore(context: Context) {
     fun delete(key: String) {
         val name = preferenceKey(key.toByteArray(Charsets.UTF_8))
         check(preferences.edit().remove(name).commit())
+    }
+
+    private fun clearPreferences() {
+        check(preferences.edit().clear().commit())
     }
 
     private fun preferenceKey(associatedData: ByteArray): String =

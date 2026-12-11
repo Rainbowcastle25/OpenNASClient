@@ -1,4 +1,4 @@
-use std::marker::PhantomData;
+use std::{marker::PhantomData, path::Path};
 
 use opennas_core::Secret;
 use tauri::{Runtime, plugin::PluginApi};
@@ -26,6 +26,14 @@ impl<R: Runtime> OpennasAndroid<R> {
     }
 
     pub fn clipboard_text(&self) -> Result<Option<Secret<String>>, Error> {
+        Err(Error::Unsupported)
+    }
+
+    pub fn import_document(&self, _uri: &str, _destination: &Path) -> Result<u64, Error> {
+        Err(Error::Unsupported)
+    }
+
+    pub fn export_document(&self, _source: &Path, _uri: &str) -> Result<(), Error> {
         Err(Error::Unsupported)
     }
 }

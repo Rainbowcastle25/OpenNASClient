@@ -1,9 +1,13 @@
-//! Android credential storage and clipboard access for the Rust host.
+//! Android credential storage, clipboard access, and document I/O for the Rust host.
 //!
 //! The plugin registers zero IPC commands and defines no permissions. The app
 //! grants the WebView no capability for the Kotlin methods, so Tauri's ACL
 //! rejects WebView calls before native dispatch. Rust calls them through
 //! `PluginHandle::run_mobile_plugin`.
+//!
+//! If the Android Keystore alias is missing, the store clears the orphaned
+//! ciphertext. Reads return no credential, and the next write creates a new key
+//! so the user can pair again. Other decryption failures remain errors.
 
 #[cfg(not(target_os = "android"))]
 mod desktop;

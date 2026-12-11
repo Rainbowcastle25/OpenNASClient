@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use opennas_core::Secret;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tauri::{
@@ -42,6 +44,24 @@ struct SecretRead {
     value: Option<Secret<String>>,
 }
 
+#[derive(Serialize)]
+struct DocumentTransfer<'a> {
+    uri: &'a str,
+    path: &'a str,
+}
+
+impl<'a> DocumentTransfer<'a> {
+    fn new(uri: &'a str, path: &'a Path) -> Result<Self, Error> {
+        let path = path.to_str().ok_or(Error::Unavailable)?;
+        Ok(Self { uri, path })
+    }
+}
+
+#[derive(Deserialize)]
+struct ImportResult {
+    bytes: u64,
+}
+
 fn deserialize_secret<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Secret<String>>, D::Error> {
@@ -75,6 +95,22 @@ impl<R: Runtime> OpennasAndroid<R> {
         self.0
             .run_mobile_plugin::<SecretRead>("clipboardText", ())
             .map(|response| response.value)
+            .map_err(Error::unavailable)
+    }
+
+    pub fn import_document(&self, uri: &str, destination: &Path) -> Result<u64, Error> {
+        self.0
+            .run_mobile_plugin::<ImportResult>(
+                "importDocument",
+                DocumentTransfer::new(uri, destination)?,
+            )
+            .map(|result| result.bytes)
+            .map_err(Error::unavailable)
+    }
+
+    pub fn export_document(&self, source: &Path, uri: &str) -> Result<(), Error> {
+        self.0
+            .run_mobile_plugin("exportDocument", DocumentTransfer::new(uri, source)?)
             .map_err(Error::unavailable)
     }
 }
