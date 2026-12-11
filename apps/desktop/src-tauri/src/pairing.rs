@@ -19,7 +19,6 @@ use crate::profile::{self, TrustPolicy};
 
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const INVALID_LINK: &str = "Paste a valid OpenNAS pairing link from your NAS.";
-#[cfg(not(target_os = "android"))]
 const CLIPBOARD_ERROR: &str = "Copy the pairing link from your NAS and paste it here.";
 const SAVE_ERROR: &str =
     "Could not save the device credentials. Revoke this device on the NAS and try again.";
@@ -85,9 +84,16 @@ async fn clipboard_link(_app: &AppHandle) -> Result<Secret<String>, PairingIssue
 }
 
 #[cfg(target_os = "android")]
-async fn clipboard_link(_app: &AppHandle) -> Result<Secret<String>, PairingIssue> {
-    // AND-1 integration point
-    Err("Pairing link clipboard access is unavailable on Android.".into())
+async fn clipboard_link(app: &AppHandle) -> Result<Secret<String>, PairingIssue> {
+    use tauri_plugin_opennas_android::OpennasAndroidExt;
+    // The native read waits for the Android UI thread, so keep it off the
+    // async runtime's worker.
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || app.opennas_android().clipboard_text())
+        .await
+        .map_err(|_| CLIPBOARD_ERROR)?
+        .map_err(|_| CLIPBOARD_ERROR)?
+        .ok_or_else(|| CLIPBOARD_ERROR.into())
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]

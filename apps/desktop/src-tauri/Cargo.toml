@@ -37,6 +37,7 @@ rfd = "0.17"
 rpassword = "7.5"
 
 [target.'cfg(target_os = "android")'.dependencies]
+tauri-plugin-opennas-android = { path = "../plugins/opennas-android" }
 tauri-plugin-dialog = { version = "2.8.4", default-features = false }
 tauri-plugin-fs = "2.7.1"
 tempfile = "3"

@@ -40,22 +40,54 @@ mod native {
 
 #[cfg(target_os = "android")]
 mod native {
+    use std::sync::OnceLock;
+
+    use tauri::{AppHandle, Wry};
+    use tauri_plugin_opennas_android::OpennasAndroidExt;
+
     use super::*;
 
-    // AND-1 integration point
-    pub fn get(_service: &str, _account: &str) -> Result<Option<Secret<String>>> {
-        Err(KEYRING_ERROR)
+    static APP: OnceLock<AppHandle<Wry>> = OnceLock::new();
+
+    /// Called once from the Tauri setup hook, before any command can run.
+    pub fn install(app: AppHandle<Wry>) {
+        let _ = APP.set(app);
     }
 
-    pub fn set(_service: &str, _account: &str, _value: &Secret<String>) -> Result<()> {
-        Err(KEYRING_ERROR)
+    fn app() -> Result<&'static AppHandle<Wry>> {
+        APP.get().ok_or(KEYRING_ERROR)
     }
 
-    pub fn delete(_service: &str, _account: &str) -> Result<()> {
-        Err(KEYRING_ERROR)
+    fn key(service: &str, account: &str) -> String {
+        format!("{service}:{account}")
+    }
+
+    // The Keystore bridge blocks until Kotlin answers on its own executor.
+    // Callers run on Tauri's async runtime, never on the Android UI thread.
+    pub fn get(service: &str, account: &str) -> Result<Option<Secret<String>>> {
+        app()?
+            .opennas_android()
+            .secret_get(&key(service, account))
+            .map_err(|_| KEYRING_ERROR)
+    }
+
+    pub fn set(service: &str, account: &str, value: &Secret<String>) -> Result<()> {
+        app()?
+            .opennas_android()
+            .secret_set(&key(service, account), value)
+            .map_err(|_| KEYRING_ERROR)
+    }
+
+    pub fn delete(service: &str, account: &str) -> Result<()> {
+        app()?
+            .opennas_android()
+            .secret_delete(&key(service, account))
+            .map_err(|_| KEYRING_ERROR)
     }
 }
 
+#[cfg(target_os = "android")]
+pub use native::install;
 pub use native::{delete, get, set};
 
 #[cfg(all(test, not(target_os = "android")))]

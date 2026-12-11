@@ -344,7 +344,12 @@ pub fn run() {
     #[cfg(target_os = "android")]
     let builder = builder
         .plugin(tauri_plugin_fs::init())
-        .plugin(tauri_plugin_dialog::init());
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opennas_android::init())
+        .setup(|app| {
+            secrets::install(app.handle().clone());
+            Ok(())
+        });
     if builder
         .manage(Workspace::default())
         .invoke_handler(tauri::generate_handler![

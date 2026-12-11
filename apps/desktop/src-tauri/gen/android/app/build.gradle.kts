@@ -19,8 +19,11 @@ android {
     namespace = "org.opennas.client"
     defaultConfig {
         applicationId = "org.opennas.client"
-        minSdk = 24
-        targetSdk = 37
+        // 30: renameat2 (no-clobber restore publish) is in the app seccomp allowlist.
+        minSdk = 30
+        // 36 meets Play's 2026 target requirement. 37 (Android 17) gates LAN
+        // access behind ACCESS_LOCAL_NETWORK; see tech-debt TD-6.
+        targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
