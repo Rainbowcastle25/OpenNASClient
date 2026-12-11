@@ -664,7 +664,7 @@ Rust Android targets are installed for toolchain 1.100.0. Run cargo via `mise x 
 - **Verification:** `npm ci && npm run check`; `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `cargo test --locked -p opennas-desktop`; `cargo clippy -p opennas-desktop --target x86_64-linux-android --locked -- -D warnings` (or the equivalent from `tauri android build`); the APK build; `cargo deny check`. New deps need a justification line in the commit.
 - **Out of scope:** signing/AAB/release config (Opus), the plugin crate, Play listing, background backup.
 
-## AND-3: Android review fixes (Sol High review of 96e7298..5f0af0f) (status: todo)
+## AND-3: Android review fixes (Sol High review of 96e7298..5f0af0f) (status: done 214bc20 + 0b4aedc; Opus emulator E2E)
 
 Each fix needs a regression test where the platform allows it (Rust unit tests on Linux; Kotlin logic kept small and covered by the emulator smoke). Scope: `apps/desktop/plugins/opennas-android/**` and `apps/desktop/src-tauri/src/**`. Don't touch other crates.
 

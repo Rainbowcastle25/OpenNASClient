@@ -421,3 +421,13 @@ Failed exports preserve the picker destination because Android returns the same 
 | `apksigner verify --verbose`, `aapt2 dump badging`, `aapt2 dump xmltree`, and `unzip -Z1` | Verified one APK v2 signer, package `org.opennas.client`, x86_64 native library, and min/target/compile SDKs 30/36/37. Backup and cleartext traffic are disabled. The merged manifest requests `INTERNET` and declares an AndroidX-generated app-local signature permission. The first `apksigner` invocation hit the unset Java mise shim and passed after the JDK was added to `PATH`. |
 
 The orchestrator owns the emulator smoke for picker transfers, Keystore recovery, and clipboard handling.
+
+## 2026-12-10 Android end-to-end emulator runs (Opus)
+
+Environment: API 35 x86_64 emulator, debug APK, the locally built companion (`scripts/companion-test-env.sh up`, 127.0.0.1:18443 via `adb reverse`), synthetic admin password. UI driven with `adb input` and WebView DevTools. Test files were random bytes.
+
+**Run 1 (after AND-1 integration, 5f0af0f):** native clipboard read, pinned `/pair/v1/info`, native confirm dialog, claim, Keystore save, connect. Backup of a 300,000-byte file through the system picker reached Verified. The NAS copy and the original had the same SHA-256 (`29070a29…76eb`), and the import copy was removed. `opennas_secrets.xml` held only IV:ciphertext entries (no URL, username or `system` marker). The first restore failed with `Permanent`. Logcat showed an SELinux `link` denial, so a885e81 publishes with `RENAME_NOREPLACE` on Android. After that, a reinstall reconnected from the Keystore, and restore and export wrote a copy with the same SHA-256. `restored/` and `imports/` were empty afterwards.
+
+**Run 2 (after AND-3, 0b4aedc, fresh data):** pairing with the text-only clipboard read worked once a stuck System UI ANR dialog (emulator) released window focus. A 200,000-byte file was imported through the native document stream, backed up and verified, with NAS SHA-256 `1452edb6…a0ce` equal to the original. Restore then save into Downloads, next to a longer 400,000-byte file of the same name: DocumentsUI created `smoke2.bin (1)` (200,000 bytes, same SHA-256), and the existing file was untouched. The replace-in-place path (`"wt"` truncation) wasn't reachable through this DocumentsUI flow, so it's covered by review only. `restored/` and `imports/` were empty.
+
+Not verified: a physical Android device, a real NAS, Android 11–14, ARM builds at runtime.
