@@ -17,7 +17,7 @@ The binary is at `target/release/opennas-desktop` from the repo root, with an `.
 
 ## Android debug build
 
-The same workspace builds as `org.opennas.client` with minSdk 24 and compile and target SDK 37. Set `ANDROID_HOME`, `NDK_HOME`, and `JAVA_HOME` to the Android SDK, NDK, and JDK 21. Install SDK Platform 37 for the app and 36 for Tauri's Android libraries. The x86_64 emulator build needs Rust's `x86_64-linux-android` target.
+The same workspace builds as `org.opennas.client` with minSdk 30, target SDK 36, and compile SDK 37. Set `ANDROID_HOME`, `NDK_HOME`, and `JAVA_HOME` to the Android SDK, NDK, and JDK 21. Install SDK Platform 37 for the app and 36 for Tauri's Android libraries. The x86_64 emulator build needs Rust's `x86_64-linux-android` target.
 
 ```sh
 cd apps/desktop
@@ -27,9 +27,11 @@ npm run tauri android build -- --debug --apk --target x86_64
 
 The Gradle project is checked in under `src-tauri/gen/android`. Its APK output and local SDK and signing files are ignored. Use the installed SDK's `adb` to install the debug APK and launch `org.opennas.client/.MainActivity`.
 
-Android uses the system picker for imports and exports. Rust copies picked documents into app-private storage before queuing them and sweeps the copies once the engine marks them verified. Restore first verifies and stages a file in app-private storage, then opens Android's save dialog to export it. The Android capability has an empty permission list because the Rust file and dialog APIs work without webview permissions. The webview and IPC use the existing HTTPS scheme and CSP.
+Android uses the system picker for imports and exports. The Rust host asks the native plugin to stream the selected document into app-private storage before queuing it. It removes copies once the engine marks them verified. When a session opens, the host removes stale restore staging and discards unused import directories after checking the records for every NAS account.
 
-The AND-2 shell has placeholders for Keystore and clipboard access until AND-1 is wired in. The desktop credential-saving command is unavailable on Android. The pairing request uses the name `Android device` and the existing `linux` platform value for compatibility with the v1 companion contract.
+Restore verifies and stages a file in app-private storage before opening Android's save dialog. The native plugin truncates the selected destination and reports success after writing, flushing and closing it. If export fails, the app reports the error and leaves the selected document in place because the picker returns the same result for creation and replacement. The Android capability has an empty permission list. The webview and IPC use the existing HTTPS scheme and CSP.
+
+Android uses its Keystore for credentials and reads plain clipboard text for pairing. The desktop credential-saving command is unavailable on Android. The pairing request uses the name `Android device` and the existing `linux` platform value for compatibility with the v1 companion contract.
 
 The shell declares only `INTERNET`. Android 17 requires a separate runtime permission for direct LAN connections from apps targeting API 37. That permission needs to be addressed before testing direct LAN pairing on Android 17. [Android local network permissions](https://developer.android.com/privacy-and-security/local-network-permission)
 

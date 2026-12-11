@@ -402,3 +402,22 @@ The Android host uses private document imports, verified import cleanup, and ver
 Pairing, document import, backup and restore export still need an end-to-end emulator check once the AND-1 plugin is connected.
 
 Android 17 direct LAN access at target SDK 37 requires the local-network runtime permission. AND-2 specifies an INTERNET-only manifest, so the release integration needs a permission decision before Android 17 direct LAN pairing can work. [Android local network permissions](https://developer.android.com/privacy-and-security/local-network-permission)
+
+## 2026-12-10 AND-3 Android review fixes (Sol)
+
+The Rust-only Android bridge streams picked documents, handles a missing Keystore alias, and reads at most 8192 characters of plain clipboard text. Session startup reclaims unused private copies and checks references across NAS accounts before deleting imports. The Android host removed its direct filesystem plugin dependency and registration. The dialog crate still depends on it for its file path type.
+
+Failed exports preserve the picker destination because Android returns the same URI result for a newly created document and a replacement. A failed export may leave an empty or partial document. [Android DocumentsUI save result](https://android.googlesource.com/platform/packages/apps/DocumentsUI/+/refs/heads/main/src/com/android/documentsui/picker/ActionHandler.java)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` and `git diff --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed with 0 warnings. |
+| `cargo test --locked -p opennas-desktop -p tauri-plugin-opennas-android` | Desktop 21 passed, Android plugin 2 passed, 0 failed, 0 ignored. Covers restore staging cleanup and import retention across accounts and states. The first run had 20 passed and 1 failed because the fixture lacked the failed record's required error message. A retry and Clippy caught an incorrect import for the message type. Both commands passed after fixing the import. |
+| `cargo test --locked` | 183 unit tests and 1 compile-fail doctest passed, 0 failed, 0 ignored. |
+| `cargo deny check` | Advisories, bans, licenses and sources all OK. 32 duplicate-version, 5 unused license allowance or exception, and 3 yanked-package warnings. |
+| `npm run check` | 0 errors and 0 warnings. |
+| `npm run tauri android build -- --debug --apk --target x86_64` | Exit 0. Built one `app-universal-debug.apk` in an isolated source copy using NDK 30, JDK 21, and a temporary directory under `~/.cache/tmp`. Gradle reported legacy DSL and Java 8 target warnings. |
+| `apksigner verify --verbose`, `aapt2 dump badging`, `aapt2 dump xmltree`, and `unzip -Z1` | Verified one APK v2 signer, package `org.opennas.client`, x86_64 native library, and min/target/compile SDKs 30/36/37. Backup and cleartext traffic are disabled. The merged manifest requests `INTERNET` and declares an AndroidX-generated app-local signature permission. The first `apksigner` invocation hit the unset Java mise shim and passed after the JDK was added to `PATH`. |
+
+The orchestrator owns the emulator smoke for picker transfers, Keystore recovery, and clipboard handling.

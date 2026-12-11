@@ -1,12 +1,11 @@
 use std::{
-    fs::{self, File, OpenOptions},
-    io,
+    fs,
     path::{Path, PathBuf},
 };
 
 use tauri::{AppHandle, Manager};
-use tauri_plugin_dialog::DialogExt;
-use tauri_plugin_fs::{FilePath, FsExt};
+use tauri_plugin_dialog::{DialogExt, FilePath};
+use tauri_plugin_opennas_android::OpennasAndroidExt;
 use tokio::sync::oneshot;
 use url::Url;
 use uuid::Uuid;
@@ -28,24 +27,16 @@ fn import_copy(app: &AppHandle, root: &Path, picked: FilePath) -> Result<PathBuf
     let uri = document_uri(picked)?;
     let name = app.path().file_name(uri.as_str()).ok_or(IMPORT_ERROR)?;
     let name = imports::sanitize_name(&name)?;
-    let mut input = app
-        .fs()
-        .open(uri, tauri_plugin_fs::OpenOptions::new())
-        .map_err(|_| IMPORT_ERROR)?;
     fs::create_dir_all(root).map_err(|_| IMPORT_ERROR)?;
     let directory = root.join(Uuid::new_v4().to_string());
     fs::create_dir(&directory).map_err(|_| IMPORT_ERROR)?;
     let copy = directory.join(name.as_str());
-    let result = (|| {
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&copy)?;
-        io::copy(&mut input, &mut output)?;
-        output.sync_all()
-    })();
-    if result.is_err() {
-        discard_import(&copy);
+    if app
+        .opennas_android()
+        .import_document(uri.as_str(), &copy)
+        .is_err()
+    {
+        let _ = fs::remove_dir(&directory);
         return Err(IMPORT_ERROR);
     }
     Ok(copy)
@@ -94,7 +85,7 @@ pub async fn restore_file(
     session: &Session,
     id: Uuid,
 ) -> Result<Option<String>, String> {
-    let root = session.app_dir.join("restored");
+    let root = session.app_dir.join(imports::RESTORE_DIRECTORY);
     let stage = tokio::task::spawn_blocking(move || {
         fs::create_dir_all(&root)?;
         tempfile::tempdir_in(root)
@@ -125,13 +116,9 @@ pub async fn restore_file(
     let app = app.clone();
     tokio::task::spawn_blocking(move || {
         let _stage = stage;
-        let mut input = File::open(copy).map_err(|_| EXPORT_ERROR)?;
-        // ACTION_CREATE_DOCUMENT allocates a new document in the selected provider.
-        let mut options = tauri_plugin_fs::OpenOptions::new();
-        options.read(false).write(true);
-        let mut output = app.fs().open(uri, options).map_err(|_| EXPORT_ERROR)?;
-        io::copy(&mut input, &mut output).map_err(|_| EXPORT_ERROR)?;
-        Ok::<_, &'static str>(())
+        app.opennas_android()
+            .export_document(&copy, uri.as_str())
+            .map_err(|_| EXPORT_ERROR)
     })
     .await
     .map_err(|_| EXPORT_ERROR)??;

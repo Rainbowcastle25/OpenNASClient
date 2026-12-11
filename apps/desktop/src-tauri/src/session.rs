@@ -233,6 +233,16 @@ impl Session {
             engine_config,
         );
         engine.start().await.map_err(engine_error)?;
+        #[cfg(target_os = "android")]
+        let records = {
+            let root = data_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::imports::cleanup_after_open(&root, database_id, &records)?;
+                Ok::<_, &'static str>(records)
+            })
+            .await
+            .map_err(|_| LOCAL_STORE_ERROR)??
+        };
         Ok(Self {
             transport,
             engine,
