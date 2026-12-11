@@ -27,6 +27,20 @@ android {
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
+    // Play upload key. The keystore and its password stay outside the repo:
+    // see docs/release/google-play.md. Without them, release builds are unsigned.
+    val uploadKeystore = System.getenv("OPENNAS_UPLOAD_KEYSTORE")
+    val uploadPassword = System.getenv("OPENNAS_UPLOAD_KEYSTORE_PASSWORD")
+    if (uploadKeystore != null && uploadPassword != null) {
+        signingConfigs {
+            create("upload") {
+                storeFile = file(uploadKeystore)
+                storePassword = uploadPassword
+                keyAlias = "upload"
+                keyPassword = uploadPassword
+            }
+        }
+    }
     buildTypes {
         getByName("debug") {
             isDebuggable = true
@@ -40,6 +54,7 @@ android {
             }
         }
         getByName("release") {
+            signingConfigs.findByName("upload")?.let { signingConfig = it }
             optimization {
                enable = true
             }

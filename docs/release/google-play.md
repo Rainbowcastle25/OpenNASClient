@@ -47,5 +47,11 @@
 ## Signing
 - Use **Play App Signing** (Google holds the app signing key). We sign uploads with an **upload key**.
 - The upload keystore lives outside the repo at `~/.local/share/opennas/android/upload-keystore.jks`; its password is in the local Secret Service (`secret-tool lookup service opennas-android-upload`). Never commit either. If the upload key is lost, request an upload key reset in Play Console.
-- Build: `npm run tauri android build -- --aab` in `apps/desktop`, signed via `gen/android/keystore.properties` (gitignored) that points at the keystore.
+- Build in `apps/desktop` (the password goes through the environment only, never a file in the repo):
+  ```bash
+  export OPENNAS_UPLOAD_KEYSTORE=$HOME/.local/share/opennas/android/upload-keystore.jks
+  export OPENNAS_UPLOAD_KEYSTORE_PASSWORD="$(secret-tool lookup service opennas-android-upload)"
+  npm run tauri android build -- --aab
+  ```
+  Output: `src-tauri/gen/android/app/build/outputs/bundle/universalRelease/app-universal-release.aab`.
 - `versionCode` must increase on every upload. It comes from `version` in `tauri.conf.json` (or `bundle.android.versionCode`).
