@@ -676,6 +676,29 @@ Each fix needs a regression test where the platform allows it (Rust unit tests o
 
 **Verification:** `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `cargo test --locked -p opennas-desktop -p tauri-plugin-opennas-android`; `cargo test --locked`; `cargo deny check`; `npm run check`; the debug APK build (`npm run tauri android build -- --debug --apk --target x86_64`). Opus runs the emulator smoke afterwards.
 
+## AND-4: Release build with R8, verified on the emulator; Play screenshots and icon (status: open)
+
+Goal: a release (R8-optimized) build that provably works, so the signed AAB can go to Play Internal testing. Scope: `apps/desktop/src-tauri/gen/android/**`, `apps/desktop/plugins/opennas-android/android/**`, `apps/desktop/src-tauri/tauri.conf.json` (Android fields only), `docs/release/**`, `.gitignore` files. Don't touch Rust crates unless a release-only bug forces it (then report why).
+
+1. **Keep rules.** The release build type enables R8 (`optimization { enable = true }`) and has never run. Check whether `proguard-tauri.pro` / `proguard-wry.pro` keep the `opennas-android` plugin class, its `@Command` methods and any `@InvokeArg` argument classes that Tauri reaches by reflection. If not, add a `consumer-rules.pro` to the plugin's Android module (`consumerProguardFiles`) with the narrowest rules that work. Don't disable R8 to make it pass.
+2. **Release APK on the emulator.** Build `npm run tauri android build -- --apk --target x86_64` (release). The upload key is NOT for this: sign the unsigned release APK for local testing with a throwaway keystore you create under `target/android-release-smoke/` (`keytool` + `apksigner`; never commit it). Then repeat the AND-3 emulator end-to-end against the local companion (see PROGRESS.md "Android end-to-end emulator runs" for the exact flow: `scripts/companion-test-env.sh up`, `adb reverse`, paste-link pairing, native confirm, Keystore save, pick a random-bytes file, backup to Verified, compare SHA-256 with the NAS copy, restore + export). Check logcat for `ClassNotFoundException`/`NoSuchMethodException`/R8 issues. Synthetic credentials only; never a real NAS.
+3. **Gradle warnings.** Raise Java/Kotlin JVM target from 1.8 to 17 if the build accepts it with no other change; otherwise leave it and say why.
+4. **Ignore `apps/desktop/src-tauri/gen/android/.kotlin/`** (Kotlin compiler session data).
+5. **Play assets** into `docs/release/play/`: 4 phone screenshots (1080×1920 or the emulator's native portrait size, PNG, synthetic data only: Add NAS screen, paired workspace with a folder, file inspector with a verified file, restore/export) taken from the release build with `adb exec-out screencap -p`, and a 512×512 32-bit PNG app icon rendered from the existing launcher artwork (same design as `apps/desktop/src-tauri/icons/icon.png`; upscale from the highest-resolution source available, e.g. the 432 px adaptive foreground over its background colour, not a blurry 128 px upscale). Keep each PNG under 1 MB. Update the Graphics line in `docs/release/google-play.md` to point at them.
+6. **Docs:** add the release smoke to `PROGRESS.md` with real command results; note in `docs/release/google-play.md` any keep-rule or build caveat.
+
+**Verification:** `npm run check`; `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; the debug APK build still passes; the release APK build; `apksigner verify`; `aapt2 dump badging` (package, versionCode, SDKs); the emulator E2E above with SHA-256 match. **Out of scope:** signing with the upload key and building the AAB (Opus), CI (AND-5), targetSdk 37 (TD-6), the pairing platform value (TD-7).
+
+## AND-5: Android CI build job (status: open)
+
+Scope: `.github/workflows/android.yml` (new) only, plus a line in `docs/development/` describing it. The repo is public, so GitHub-hosted `ubuntu-24.04` is free (fleet rule).
+
+- Triggers like `rust.yml`: `push` to `main`, `pull_request` and `workflow_dispatch`, path-filtered to `apps/desktop/**`, `crates/**`, `Cargo.*`, `rust-toolchain.toml` and the workflow file. `permissions: contents: read`; `concurrency` group with `cancel-in-progress: true`; `timeout-minutes`.
+- Pin every action by full commit SHA with a version comment, reusing the SHAs already in `rust.yml` where the action is the same (checkout, rust-cache, setup-node). Add `actions/setup-java` (Temurin 21, Gradle cache) pinned the same way.
+- Steps: toolchain from `rust-toolchain.toml`; `rustup target add x86_64-linux-android aarch64-linux-android`; install the NDK version the repo uses locally (30.0.16248370) with the runner's `sdkmanager` if it isn't preinstalled, and export `NDK_HOME`; `npm ci` in `apps/desktop`; `cargo clippy -p opennas-desktop -p tauri-plugin-opennas-android --target aarch64-linux-android --locked -- -D warnings` (with the NDK linker env Tauri/cargo needs; report what you used); `npm run tauri android build -- --debug --apk --target x86_64`. No signing secrets, no artifact upload, no release builds.
+- Validate locally with `actionlint` if available (else report it isn't) and by running the same build commands on this machine. Don't push (Opus pushes and watches the hosted run).
+- **Out of scope:** making it a required check, release/AAB jobs, emulator tests in CI.
+
 ---
 
 ## Upcoming (specs written by Opus after Gate A review)
