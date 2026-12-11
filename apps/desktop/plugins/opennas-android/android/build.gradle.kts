@@ -11,6 +11,7 @@ android {
 
     defaultConfig {
         minSdk = 24
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     compileOptions {
@@ -27,4 +28,5 @@ kotlin {
 
 dependencies {
     implementation(project(":tauri-android"))
+    androidTestImplementation("androidx.test:runner:1.7.0")
 }

@@ -5,11 +5,13 @@ import android.content.Context
 import android.content.res.AssetFileDescriptor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 
 internal class DocumentFiles(private val context: Context) {
     fun importDocument(uri: String, path: String): Long {
@@ -18,42 +20,13 @@ internal class DocumentFiles(private val context: Context) {
         check(destination.createNewFile())
         try {
             val resolver = context.contentResolver
-            return checkNotNull(resolver.openAssetFileDescriptor(document, "r")).use { descriptor ->
-                val start = descriptor.startOffset
-                val length = descriptor.declaredLength
-                // Read the descriptor directly instead of createInputStream(), which
-                // narrows lengths to Int on Android 11-14. AutoCloseInputStream reports
-                // a reliable pipe's error status when it reads EOF.
-                ParcelFileDescriptor.AutoCloseInputStream(descriptor.parcelFileDescriptor).use { input ->
-                    if (start > 0) input.channel.position(start)
-                    FileOutputStream(destination).use { output ->
-                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                        var copied = 0L
-                        if (length == AssetFileDescriptor.UNKNOWN_LENGTH) {
-                            while (true) {
-                                val count = input.read(buffer)
-                                if (count < 0) break
-                                output.write(buffer, 0, count)
-                                copied += count
-                            }
-                        } else {
-                            require(length >= 0)
-                            while (copied < length) {
-                                val count = input.read(buffer, 0, minOf(length - copied, buffer.size.toLong()).toInt())
-                                if (count < 0) throw EOFException()
-                                output.write(buffer, 0, count)
-                                copied += count
-                            }
-                            // A slice of a seekable file ends at its declared length. A pipe
-                            // must also reach EOF, so a late provider error is observed.
-                            if (start == 0L && !isSeekable(input)) check(input.read() < 0)
-                        }
-                        output.fd.sync()
-                        val parcel = descriptor.parcelFileDescriptor
-                        if (parcel.canDetectErrors()) parcel.checkError()
-                        copied
-                    }
+            return FileOutputStream(destination).use { output ->
+                val descriptor = checkNotNull(resolver.openAssetFileDescriptor(document, "r"))
+                val copied = readAsset(descriptor) { bytes, count ->
+                    output.write(bytes, 0, count)
                 }
+                output.fd.sync()
+                copied
             }
         } catch (error: Exception) {
             destination.delete()
@@ -77,38 +50,11 @@ internal class DocumentFiles(private val context: Context) {
         }
         // A provider can accept the whole stream and still fail to persist it after
         // EOF. Only report success when the saved document reads back identically.
-        check(sameContent(source, document))
-    }
-
-    private fun sameContent(source: File, document: Uri): Boolean =
         source.inputStream().use { expected ->
-            checkNotNull(context.contentResolver.openInputStream(document)).use { actual ->
-                val a = ByteArray(DEFAULT_BUFFER_SIZE)
-                val b = ByteArray(DEFAULT_BUFFER_SIZE)
-                while (true) {
-                    val count = readFully(expected, a)
-                    if (readFully(actual, b, count) != count) return false
-                    for (i in 0 until count) if (a[i] != b[i]) return false
-                    if (count < a.size) return actual.read() < 0
-                }
-                @Suppress("UNREACHABLE_CODE")
-                false
-            }
+            val descriptor = checkNotNull(context.contentResolver.openAssetFileDescriptor(document, "r"))
+            verifyAsset(descriptor, expected)
         }
-
-    // InputStream.readNBytes needs API 33; minSdk is 30.
-    private fun readFully(input: java.io.InputStream, buffer: ByteArray, limit: Int = buffer.size): Int {
-        var total = 0
-        while (total < limit) {
-            val count = input.read(buffer, total, limit - total)
-            if (count < 0) break
-            total += count
-        }
-        return total
     }
-
-    private fun isSeekable(input: ParcelFileDescriptor.AutoCloseInputStream): Boolean =
-        OsConstants.S_ISREG(Os.fstat(input.fd).st_mode)
 
     private fun privateFile(path: String): File {
         val file = File(path)
@@ -119,5 +65,70 @@ internal class DocumentFiles(private val context: Context) {
 
     private fun contentUri(value: String): Uri = Uri.parse(value).also {
         require(it.scheme == ContentResolver.SCHEME_CONTENT && !it.authority.isNullOrEmpty())
+    }
+}
+
+internal fun verifyAsset(descriptor: AssetFileDescriptor, expected: InputStream) {
+    val expectedBytes = ByteArray(DEFAULT_BUFFER_SIZE)
+    readAsset(descriptor) { actual, count ->
+        readExactly(expected, expectedBytes, count)
+        for (i in 0 until count) check(actual[i] == expectedBytes[i])
+    }
+    check(expected.read() < 0)
+}
+
+internal fun readAsset(descriptor: AssetFileDescriptor, consume: (ByteArray, Int) -> Unit): Long {
+    val parcel = descriptor.parcelFileDescriptor
+    // The framework's bounded stream narrows lengths on Android 11–14 and can
+    // return synthetic EOF before a reliable pipe reports its terminal status.
+    return ParcelFileDescriptor.AutoCloseInputStream(parcel).use { input ->
+        val length = descriptor.declaredLength
+        val start = descriptor.startOffset
+        require(start >= 0 && (length >= 0 || length == AssetFileDescriptor.UNKNOWN_LENGTH))
+        val bounded = length != AssetFileDescriptor.UNKNOWN_LENGTH
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        val streamSlice = bounded && !seekToAssetStart(input, start)
+        if (streamSlice) {
+            var remaining = start
+            while (remaining > 0) {
+                val count = minOf(remaining, buffer.size.toLong()).toInt()
+                readExactly(input, buffer, count)
+                remaining -= count
+            }
+        }
+
+        var read = 0L
+        while (!bounded || read < length) {
+            val limit = if (bounded) minOf(length - read, buffer.size.toLong()).toInt() else buffer.size
+            val count = input.read(buffer, 0, limit)
+            if (count < 0) {
+                if (bounded) throw EOFException()
+                break
+            }
+            consume(buffer, count)
+            read += count
+        }
+        if (streamSlice) check(input.read() < 0)
+        if (parcel.canDetectErrors()) parcel.checkError()
+        read
+    }
+}
+
+private fun seekToAssetStart(input: ParcelFileDescriptor.AutoCloseInputStream, start: Long): Boolean =
+    try {
+        Os.lseek(input.fd, start, OsConstants.SEEK_SET)
+        true
+    } catch (error: ErrnoException) {
+        if (error.errno != OsConstants.ESPIPE) throw error
+        false
+    }
+
+// InputStream.readNBytes needs API 33, while the app supports API 30.
+private fun readExactly(input: InputStream, buffer: ByteArray, count: Int) {
+    var total = 0
+    while (total < count) {
+        val read = input.read(buffer, total, count - total)
+        if (read < 0) throw EOFException()
+        total += read
     }
 }

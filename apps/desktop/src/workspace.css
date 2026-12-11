@@ -80,6 +80,9 @@ dd { margin-top: 3px; font-weight: 650; font-size: .85rem; }
 .panel { width: 100%; padding: 16px; background: white; border: 1px solid var(--line); border-radius: 8px; }
 .panel p { margin: 6px 0; }
 .panel .actions { margin-top: 12px; }
+.privacy-policy { padding: 0; }
+.privacy-policy summary { min-height: 44px; padding: 14px 16px; font-weight: 650; cursor: pointer; }
+.privacy-policy > div { padding: 0 16px 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; overflow-wrap: anywhere; }
 .record { padding: 9px 0; margin-top: 6px; border-top: 1px solid var(--line); }
 .record .button { flex: none; }

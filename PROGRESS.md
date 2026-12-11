@@ -475,3 +475,27 @@ Release APK (R8, signed with the Play upload key), x86_64 API 35 emulator, fresh
 | `logcat` for `ClassNotFound`/`NoSuchMethod`/`FATAL` in opennas/tauri | None. |
 
 Emulator system ANR dialogs appeared under host memory pressure and were dismissed with "Wait". Not verified: physical devices, ARM at runtime, Android 11–14, a real NAS.
+
+## 2026-12-11 Android release preparation
+
+- Updated Android launcher art and the workspace header with the owner's supplied shield. The Play feature graphic uses the same shield and wordmark. The icon is a 512×512 RGBA PNG and the feature graphic is a 1024×500 RGB PNG.
+- Added the offline Android privacy policy to Settings. The app bundles the public policy from `PRIVACY.md`. Settings can open while the startup reconnection is pending and stays selected after a successful reconnect.
+- The release review found that a bounded file descriptor could be read from its inherited cursor, a nonzero pipe offset could fail, and export readback could miss a late provider error. Import and verification now share a bounded reader that handles absolute offsets, stream prefixes and physical EOF for pipes. The privacy follow-up covers files retained for retry.
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all --check` and `git diff --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
+| `cargo test --locked` | 183 unit tests and one doctest passed, 0 failed, 0 ignored. |
+| `cargo deny check` | Advisories, bans, licenses and sources passed. Existing warnings for duplicate and yanked dependencies remain. |
+| `npm --prefix apps/desktop run check` and `npm --prefix apps/desktop run build` | Passed with 0 Svelte errors or warnings. |
+| `harness check` | Exit 0, `UNWIRED`. |
+| `./gradlew --max-workers=2 :tauri-plugin-opennas-android:connectedDebugAndroidTest` | 3 passed, 0 failures, 0 skipped on the API 37 x86_64 emulator with 16,384-byte pages. Initial attempts encountered emulator boot, a missing test runner, and an uncached runner dependency in offline mode. |
+| Headless Chromium, Android user agent, controlled reconnect response | The built UI opened Settings and the offline policy while reconnect was pending. Add NAS remained disabled during reconnect. Settings and the expanded policy stayed visible after the connection succeeded. The supplied logo loaded in the Android header. |
+| `npm run tauri android build -- --aab`, `bundletool validate`, `jarsigner -verify`, ELF header check and `zipalign -c -P 16 -v 4` | Signed bundle built and validated. Package `org.opennas.client` 0.1.0, versionCode 1000, min SDK 30, target SDK 36. Four ABIs are included. Both 64-bit libraries and the x86_64 split APK pass 16 KB alignment checks. Bundle SHA-256 `9675a61f3852b07b0da5be3ff655fd2a4c3a3661eff0bab34fb6ddf7c0d22396`. |
+| `bundletool build-apks`, `adb install-multiple`, UI Automator and the local companion fixture | Release splits installed on the API 37 x86_64 emulator with 16,384-byte pages. The privacy text opened in airplane mode. Paste-link pairing, picker import, backup verification, and export to a fresh filename passed. The original, NAS copy and exported copy shared SHA-256 `d2c80aa254fa6d7936694ad885737f149c7a2f1cd500102930c2582c986c7836`. The app reconnected after force-stop, and a subsequent refresh returned `WebDAV authentication required` after revocation. |
+| `adb exec-out screencap -p` and ImageMagick dimension/format validation | Refreshed four 1080×1920 Play screenshots from the final bundle and validated the icon and feature graphic. |
+
+Sol High approved after three rounds. The Android descriptor tests cover all three transfer findings. The offline policy and its description of retained import copies were checked after the final frontend changes.
+
+Play Console upload, physical ARM64 validation, and reusable app access for Google Play review remain pending.

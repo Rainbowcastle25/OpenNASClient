@@ -1,28 +1,13 @@
 # OpenNAS privacy policy
 
-Effective 2026-12-10. This policy covers the OpenNAS client apps (Android, Linux, Windows, iOS/iPadOS) and the `opennas-companion` NAS container.
+Effective December 11, 2026. This policy covers OpenNAS for Android and its connection to the OpenNAS companion on your NAS.
 
-## Summary
-OpenNAS collects no data. There are no accounts with us, no analytics, no advertising, no crash reporting and no servers run by the developer. Your files go only to the NAS you link, over HTTPS.
+The OpenNAS developer does not collect or share your data. The app has no developer account, ads, analytics, or crash reporting. It connects to the NAS you choose using HTTPS with certificate validation.
 
-## What the app handles, and where it goes
-- **Files you choose to back up or restore.** The app reads only the files you pick in the system file picker. It uploads them to the NAS you linked and nowhere else. To check a backup, it downloads the uploaded copy from your NAS and compares SHA-256 hashes.
-- **NAS address and device login.** When you link a NAS, the app stores the NAS address, its certificate fingerprint and a device login in your device's secure credential store (Android Keystore, Apple Keychain, or the Windows/Linux credential store). They never leave your device except when the app signs in to your NAS.
-- **Backup records.** A local database on your device records which files were backed up and their hashes, so the app can resume and verify backups.
-- **Clipboard.** When you tap **Paste link** to link a NAS, the app reads the clipboard once to get the pairing link. It doesn't read the clipboard at any other time.
-- **Device name.** During linking, the app sends a device name to your NAS so you can recognize the device in the companion's device list.
+The app makes private copies of the files you select in the Android file picker and sends them to your linked NAS. It reads each backup back from the NAS and verifies its SHA-256 hash. The app removes its import copies after verification. Pending or failed backups may keep their copies on the device for retry. A restored copy goes to the save location you choose in Android. Backup records and hashes stay in a local database.
 
-## Sharing
-OpenNAS doesn't share any data with the developer or third parties. Data is sent only to the NAS address you provide, which you own and control.
+During pairing, the app reads the pairing link from the clipboard. It sends a device label and device login to the paired NAS. The app keeps the NAS address, certificate fingerprint, and login in encrypted storage backed by Android Keystore.
 
-## Storage, backups and deletion
-App data stays on your device. On Android, it's excluded from cloud backup and device transfer. Uninstalling the app removes its local data and stored credentials. Files on your NAS stay there until you delete them, and you can revoke a device from the companion's admin page at any time.
+Android cloud backup and device transfer exclude OpenNAS app data. Uninstalling removes the app's local records, credentials, and private file copies. Backups stay on your NAS until you delete them. You can revoke the device from the companion's admin page at any time.
 
-## Security
-All connections use HTTPS with certificate validation or a certificate pin you confirmed. Plain HTTP isn't supported.
-
-## Children
-OpenNAS isn't directed at children and doesn't knowingly collect data from anyone.
-
-## Changes and contact
-Changes to this policy are published in this file in the project repository, <https://github.com/Rainbowcastle25/OpenNASClient>. For questions, open an issue in that repository.
+OpenNAS is not directed at children. For privacy questions, contact the developer through the OpenNAS Client issue tracker at https://github.com/Rainbowcastle25/OpenNASClient/issues.
