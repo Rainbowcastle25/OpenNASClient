@@ -19,26 +19,37 @@ internal class DocumentFiles(private val context: Context) {
         try {
             val resolver = context.contentResolver
             return checkNotNull(resolver.openAssetFileDescriptor(document, "r")).use { descriptor ->
-                descriptor.createInputStream().use { input ->
+                val start = descriptor.startOffset
+                val length = descriptor.declaredLength
+                // Read the descriptor directly instead of createInputStream(), which
+                // narrows lengths to Int on Android 11-14. AutoCloseInputStream reports
+                // a reliable pipe's error status when it reads EOF.
+                ParcelFileDescriptor.AutoCloseInputStream(descriptor.parcelFileDescriptor).use { input ->
+                    if (start > 0) input.channel.position(start)
                     FileOutputStream(destination).use { output ->
-                        val length = descriptor.declaredLength
-                        val copied = if (length == AssetFileDescriptor.UNKNOWN_LENGTH) {
-                            input.copyTo(output)
+                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                        var copied = 0L
+                        if (length == AssetFileDescriptor.UNKNOWN_LENGTH) {
+                            while (true) {
+                                val count = input.read(buffer)
+                                if (count < 0) break
+                                output.write(buffer, 0, count)
+                                copied += count
+                            }
                         } else {
                             require(length >= 0)
-                            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                            var remaining = length
-                            while (remaining > 0) {
-                                val count = input.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+                            while (copied < length) {
+                                val count = input.read(buffer, 0, minOf(length - copied, buffer.size.toLong()).toInt())
                                 if (count < 0) throw EOFException()
                                 output.write(buffer, 0, count)
-                                remaining -= count
+                                copied += count
                             }
-                            length
+                            // A slice of a seekable file ends at its declared length. A pipe
+                            // must also reach EOF, so a late provider error is observed.
+                            if (start == 0L && !isSeekable(input)) check(input.read() < 0)
                         }
                         output.fd.sync()
                         val parcel = descriptor.parcelFileDescriptor
-                        // A bounded stream can finish without reading EOF, where Android checks pipe errors.
                         if (parcel.canDetectErrors()) parcel.checkError()
                         copied
                     }
@@ -64,7 +75,40 @@ internal class DocumentFiles(private val context: Context) {
                 if (parcel.canDetectErrors()) parcel.checkError()
             }
         }
+        // A provider can accept the whole stream and still fail to persist it after
+        // EOF. Only report success when the saved document reads back identically.
+        check(sameContent(source, document))
     }
+
+    private fun sameContent(source: File, document: Uri): Boolean =
+        source.inputStream().use { expected ->
+            checkNotNull(context.contentResolver.openInputStream(document)).use { actual ->
+                val a = ByteArray(DEFAULT_BUFFER_SIZE)
+                val b = ByteArray(DEFAULT_BUFFER_SIZE)
+                while (true) {
+                    val count = readFully(expected, a)
+                    if (readFully(actual, b, count) != count) return false
+                    for (i in 0 until count) if (a[i] != b[i]) return false
+                    if (count < a.size) return actual.read() < 0
+                }
+                @Suppress("UNREACHABLE_CODE")
+                false
+            }
+        }
+
+    // InputStream.readNBytes needs API 33; minSdk is 30.
+    private fun readFully(input: java.io.InputStream, buffer: ByteArray, limit: Int = buffer.size): Int {
+        var total = 0
+        while (total < limit) {
+            val count = input.read(buffer, total, limit - total)
+            if (count < 0) break
+            total += count
+        }
+        return total
+    }
+
+    private fun isSeekable(input: ParcelFileDescriptor.AutoCloseInputStream): Boolean =
+        OsConstants.S_ISREG(Os.fstat(input.fd).st_mode)
 
     private fun privateFile(path: String): File {
         val file = File(path)
