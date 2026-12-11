@@ -12,9 +12,10 @@
 | Phase 4 | NAS companion container (pairing + own WebDAV, ADR-0011) and desktop paste-link pairing | Built (P4-1 to P4-4), Sol High approved review fixes |
 | **Gate P** | Pairing end-to-end suite 100% green in hosted CI (no ignored tests); existing suites still green | **Passed 2026-12-10** on PR #7 (13/13 local and hosted). Review fixes added a regression, with 14/14 passing twice locally. Hosted CI for the fixes is pending. |
 | Gate D | Physical iPhone/iPad + real UGREEN NAS validation, with both plain UGOS WebDAV and the companion (after the user gets an Apple Developer account) | Post-finals |
+| Phase 5 | Android build of the Tauri app (ADR-0012): Keystore secrets, paste-link pairing, picker import/export, Play internal testing | In progress (2026-12-10) |
 
 ## Next phases (after Gate P)
 iPhone QR pairing (with a system-trust answer for background uploads), an in-app manual-connect form replacing `--save-credentials`, GHCR publishing with signatures, a UGOS App Center listing, and a signed desktop auto-updater.
 
 ## Deferred (don't scaffold)
-Android, macOS app packaging, SMB/SFTP, a custom file API (the companion serves standard WebDAV only), AI search/faces/doc indexing, transcoding, multi-user admin, end-to-end encryption at rest.
+Native Android (Kotlin) app and Android background photo backup, macOS app packaging, SMB/SFTP, a custom file API (the companion serves standard WebDAV only), AI search/faces/doc indexing, transcoding, multi-user admin, end-to-end encryption at rest.

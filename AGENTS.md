@@ -3,7 +3,7 @@
 Read this first. These rules apply to every agent working in this repo: Opus orchestrator, GPT Sol workers and reviewers.
 
 ## Objective
-Build a privacy-first, open-source NAS client that does verifiable photo, video and file backup to a user-owned NAS over WebDAV/HTTPS. Initial targets are Linux and Windows (Tauri 2), iOS/iPadOS (SwiftUI), and the `opennas-companion` NAS container (pairing + Apache WebDAV, ADR-0011). Android, macOS packaging, SMB/SFTP, a custom file API and AI features are **deferred**. Do not scaffold them.
+Build a privacy-first, open-source NAS client that does verifiable photo, video and file backup to a user-owned NAS over WebDAV/HTTPS. Initial targets are Linux and Windows (Tauri 2), iOS/iPadOS (SwiftUI), Android (the Tauri app, ADR-0012), and the `opennas-companion` NAS container (pairing + Apache WebDAV, ADR-0011). Native Android (Kotlin) and background photo backup on Android, macOS packaging, SMB/SFTP, a custom file API and AI features are **deferred**. Do not scaffold them.
 
 ## Required reading
 - `docs/architecture/overview.md`: layers, crate responsibilities, executors
