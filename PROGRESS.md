@@ -459,3 +459,19 @@ Build environment: Rust 1.100.0 via mise, Temurin 21, NDK 30.0.16248370, and `CA
 | `git diff --check` and Play asset link, format and size validation | Exit 0. All five document links target the expected PNGs. |
 
 The host fixture, emulator original, NAS copy and exported Android file shared SHA-256 `2656cf4217d01f095d56792e29b3292b5aabbbb2cab885478421131829408910`. The export went to a new filename, and the original still matched its pre-backup digest after export. [Play assets](docs/release/google-play.md#store-listing)
+
+## 2026-12-11 Release-build end-to-end with review round 2 fixes (Opus)
+
+Round 2 (Sol High re-review of AND-3) found 3 High and 1 Medium. 1eb0a01 fixes them: Keystore entries record their alias and a missing alias never wipes secrets, imports read the descriptor directly with offset, length and pipe EOF checks, and exports are read back and compared byte for byte before reporting success. AND-4 (b1b4e84) and AND-5 (79529ba) merged after review.
+
+Release APK (R8, signed with the Play upload key), x86_64 API 35 emulator, fresh install, companion at 127.0.0.1:18443 via `adb reverse`, UI driven by UI Automator with the AND-4 clipboard helper:
+
+| Step | Result |
+| --- | --- |
+| Paste link, native confirm, claim, Keystore save | Paired. Footer showed the verified count. |
+| Back up a 250,000-byte random file through the picker | Verified. NAS SHA-256 `d0ecce41…c8fe` equals the original. |
+| Restore and export through the save picker | "Saved a verified copy". `rel-smoke.bin (1)` has the same SHA-256. |
+| Force-stop and cold start | Reconnected from the Keystore (new alias-tagged entries). |
+| `logcat` for `ClassNotFound`/`NoSuchMethod`/`FATAL` in opennas/tauri | None. |
+
+Emulator system ANR dialogs appeared under host memory pressure and were dismissed with "Wait". Not verified: physical devices, ARM at runtime, Android 11–14, a real NAS.

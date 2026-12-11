@@ -676,7 +676,7 @@ Each fix needs a regression test where the platform allows it (Rust unit tests o
 
 **Verification:** `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `cargo test --locked -p opennas-desktop -p tauri-plugin-opennas-android`; `cargo test --locked`; `cargo deny check`; `npm run check`; the debug APK build (`npm run tauri android build -- --debug --apk --target x86_64`). Opus runs the emulator smoke afterwards.
 
-## AND-4: Release build with R8, verified on the emulator; Play screenshots and icon (status: open)
+## AND-4: Release build with R8, verified on the emulator; Play screenshots and icon (status: done b1b4e84; Opus reviewed, re-verified with round-2 fixes)
 
 Goal: a release (R8-optimized) build that provably works, so the signed AAB can go to Play Internal testing. Scope: `apps/desktop/src-tauri/gen/android/**`, `apps/desktop/plugins/opennas-android/android/**`, `apps/desktop/src-tauri/tauri.conf.json` (Android fields only), `docs/release/**`, `.gitignore` files. Don't touch Rust crates unless a release-only bug forces it (then report why).
 
@@ -689,7 +689,7 @@ Goal: a release (R8-optimized) build that provably works, so the signed AAB can 
 
 **Verification:** `npm run check`; `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; the debug APK build still passes; the release APK build; `apksigner verify`; `aapt2 dump badging` (package, versionCode, SDKs); the emulator E2E above with SHA-256 match. **Out of scope:** signing with the upload key and building the AAB (Opus), CI (AND-5), targetSdk 37 (TD-6), the pairing platform value (TD-7).
 
-## AND-5: Android CI build job (status: open)
+## AND-5: Android CI build job (status: done 79529ba; Opus reviewed; hosted run on the PR)
 
 Scope: `.github/workflows/android.yml` (new) only, plus a line in `docs/development/` describing it. The repo is public, so GitHub-hosted `ubuntu-24.04` is free (fleet rule).
 
