@@ -378,3 +378,27 @@ Sol wrote most of P4-4: the fixture script, the HTTPS admin harness, the pairing
 - `npm run check` and the embedded Linux debug build passed. In a private Xvfb display and Secret Service session with a loopback companion, the desktop passed first launch, native clipboard and confirmation, automatic reconnect after restart, backup and verification, byte-for-byte restore, and denial on relaunch after revocation.
 - Sol High approved in round 3. Two rounds verified the five findings after the initial review.
 - Windows runtime and real UGREEN NAS validation (Gate D) remain open.
+
+## 2026-12-10 AND-2 Android Tauri shell (Sol)
+
+The Android host uses private document imports, verified import cleanup, and verified single-file restore through the Android save picker. The two AND-1 credential and clipboard placeholders remain. Pairing sends `Android device` with the v1 `linux` platform value because the current companion contract has no Android value.
+
+| Command | Result |
+| --- | --- |
+| `npm ci` and `npm run check` | 47 packages installed, 0 npm audit vulnerabilities, and 0 Svelte errors or warnings. |
+| `npm run tauri android init -- --ci` | Android project generated successfully. |
+| `cargo fmt --all --check` and `git diff --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
+| `cargo test --locked -p opennas-desktop` | 18 passed, 0 failed, 0 ignored, including filename sanitization and verified import cleanup. |
+| `cargo test --locked` | 182 unit tests and 1 doctest passed, 0 failed, 0 ignored after moving `TMPDIR` to `target/android-tmp`. The first completed attempt hit `/tmp` quota errors and stopped in the backup crate with 2 passed and 59 failed. |
+| `cargo clippy -p opennas-desktop --target x86_64-linux-android --locked -- -D warnings` | Passed with NDK 30's x86_64 API 24 clang and `llvm-ar`. |
+| `cargo deny check` | Advisories, bans, licenses and sources all ok. Duplicate-version warnings remained. |
+| `npm run tauri android build -- --debug --apk --target x86_64` | Built one APK after moving `TMPDIR` and Java temporary files out of `/tmp`. The original packaging attempt failed on the tmpfs quota. The first emulator launch exposed a 16-bit window icon incompatibility, fixed by using the generated 8-bit Android icon in Tauri's Android config. |
+| `aapt2 dump permissions` and `aapt2 dump xmltree` on the APK | `org.opennas.client`, API 24 minimum, API 37 target and compile, and `INTERNET` only. Cleartext and Android backups disabled. Cloud backup and device transfer both exclude all nine domains. |
+| `harness check` | Exit 0, `UNWIRED` since this repo has no `tools/playtest/`. |
+| `adb install`, `adb shell am start -W`, UI Automator and `adb exec-out screencap -p` | API 35 x86_64 emulator installed and cold-launched the final APK. First run, Settings → Add NAS, and Paste link displayed the expected credential store and clipboard placeholder responses. The Paste link target measured 44 × 45 dp and the WebView fit between the system bars. Screenshots are in `target/android-smoke/first-run.png` and `target/android-smoke/add-nas.png`. |
+| Android WebView DevTools via `adb forward` | The 360 × 800 screen had no horizontal overflow. The page origin was `https://tauri.localhost`. The channel request reached `https://ipc.localhost` and returned the expected `data not found` for an unused ID. The WebView was denied `fs.exists` and `dialog.message`. |
+
+Pairing, document import, backup and restore export still need an end-to-end emulator check once the AND-1 plugin is connected.
+
+Android 17 direct LAN access at target SDK 37 requires the local-network runtime permission. AND-2 specifies an INTERNET-only manifest, so the release integration needs a permission decision before Android 17 direct LAN pairing can work. [Android local network permissions](https://developer.android.com/privacy-and-security/local-network-permission)

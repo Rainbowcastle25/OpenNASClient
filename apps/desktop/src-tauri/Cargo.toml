@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+name = "opennas_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
 [lints]
 workspace = true
 
@@ -14,21 +18,28 @@ tauri-build = { version = "2.7", features = [] }
 
 [dependencies]
 futures-util.workspace = true
-hostname = "0.4"
 imagesize = { version = "0.14", default-features = false, features = ["jpeg", "png"] }
 opennas-backup = { path = "../../../crates/backup" }
 opennas-core = { path = "../../../crates/core" }
 opennas-protocol = { path = "../../../crates/protocol" }
 opennas-storage = { path = "../../../crates/storage" }
 rand.workspace = true
-rfd = "0.17"
-rpassword = "7.5"
 serde.workspace = true
 tauri = { version = "2.12", features = [] }
 time.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 url.workspace = true
 uuid.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+hostname = "0.4"
+rfd = "0.17"
+rpassword = "7.5"
+
+[target.'cfg(target_os = "android")'.dependencies]
+tauri-plugin-dialog = { version = "2.8.4", default-features = false }
+tauri-plugin-fs = "2.7.1"
+tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"

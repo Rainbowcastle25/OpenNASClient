@@ -15,6 +15,24 @@ npm run tauri -- build --no-bundle
 
 The binary is at `target/release/opennas-desktop` from the repo root, with an `.exe` extension on Windows. Use `npm run tauri -- build --debug --no-bundle` for an embedded debug build at `target/debug/opennas-desktop`.
 
+## Android debug build
+
+The same workspace builds as `org.opennas.client` with minSdk 24 and compile and target SDK 37. Set `ANDROID_HOME`, `NDK_HOME`, and `JAVA_HOME` to the Android SDK, NDK, and JDK 21. Install SDK Platform 37 for the app and 36 for Tauri's Android libraries. The x86_64 emulator build needs Rust's `x86_64-linux-android` target.
+
+```sh
+cd apps/desktop
+npm ci
+npm run tauri android build -- --debug --apk --target x86_64
+```
+
+The Gradle project is checked in under `src-tauri/gen/android`. Its APK output and local SDK and signing files are ignored. Use the installed SDK's `adb` to install the debug APK and launch `org.opennas.client/.MainActivity`.
+
+Android uses the system picker for imports and exports. Rust copies picked documents into app-private storage before queuing them and sweeps the copies once the engine marks them verified. Restore first verifies and stages a file in app-private storage, then opens Android's save dialog to export it. The Android capability has an empty permission list because the Rust file and dialog APIs work without webview permissions. The webview and IPC use the existing HTTPS scheme and CSP.
+
+The AND-2 shell has placeholders for Keystore and clipboard access until AND-1 is wired in. The desktop credential-saving command is unavailable on Android. The pairing request uses the name `Android device` and the existing `linux` platform value for compatibility with the v1 companion contract.
+
+The shell declares only `INTERNET`. Android 17 requires a separate runtime permission for direct LAN connections from apps targeting API 37. That permission needs to be addressed before testing direct LAN pairing on Android 17. [Android local network permissions](https://developer.android.com/privacy-and-security/local-network-permission)
+
 ## Link a NAS running the OpenNAS companion
 
 1. Copy a pairing link from the companion admin page. In **Add NAS**, choose **Paste link** or press Ctrl+V in the pairing field. From the workspace, find **Add NAS** under **Settings → Connection**.

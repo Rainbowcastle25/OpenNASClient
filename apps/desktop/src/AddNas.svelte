@@ -6,7 +6,7 @@
     busy: boolean;
     connect: (endpoint: string) => Promise<void>;
     open: () => void;
-    manual: () => void;
+    manual?: () => void;
   } = $props();
 
   const icons = {
@@ -156,7 +156,7 @@
         {@render icon('paste')}
       </button>
     </div>
-    {#if !progress}
+    {#if !progress && manual}
       <div class="row pair-row pair-other">
         {@render icon('server')}
         <span class="pair-grow">Other WebDAV</span>
