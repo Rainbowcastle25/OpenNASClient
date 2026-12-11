@@ -29,7 +29,7 @@
 - **Category:** Tools. Tags: Backup, File management.
 - **Contact email:** required by Play; use the developer account's contact email.
 - **Privacy policy URL:** <https://github.com/Rainbowcastle25/OpenNASClient/blob/main/PRIVACY.md> (valid once PRIVACY.md is on `main`).
-- **Graphics:** app icon 512×512 PNG, feature graphic 1024×500, at least 2 phone screenshots (from the emulator smoke).
+- **Graphics:** The 512×512 icon and four 1080×1920 phone screenshots are ready. The 1024×500 feature graphic is still pending. [App icon](play/app-icon.png) · [Add NAS](play/01-add-nas.png) · [Paired workspace](play/02-paired-workspace.png) · [File inspector](play/03-file-inspector.png) · [Restore and export](play/04-restore-export.png)
 
 ## App content answers
 - **Privacy policy:** URL above.
@@ -55,3 +55,5 @@
   ```
   Output: `src-tauri/gen/android/app/build/outputs/bundle/universalRelease/app-universal-release.aab`.
 - `versionCode` must increase on every upload. It comes from `version` in `tauri.conf.json` (or `bundle.android.versionCode`).
+- R8 stays enabled for release builds. The `tauri-android` library's consumer rules preserve the `@TauriPlugin` class, its constructor, and the `@Command` methods used by the Rust-only Android bridge. The bridge reads JSON by key and defines no `@InvokeArg` classes. After updating Tauri, check `app/build/outputs/mapping/universalRelease/mapping.txt` for the plugin and rerun the emulator smoke.
+- The app and OpenNAS plugin compile to JVM 17. Gradle still reports deprecation warnings from Tauri's legacy Android Gradle Plugin integration and dependencies that target Java 8.
