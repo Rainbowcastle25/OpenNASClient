@@ -40,6 +40,12 @@ def check_manifest(manifest, version_code, version_name):
             raise ValueError(f"Expected {flag} to be disabled")
 
 
+def check_packaging(settings):
+    native = settings.get("optimizations", {}).get("uncompressNativeLibraries", {})
+    if not native.get("enabled") or native.get("alignment") != "PAGE_ALIGNMENT_16K":
+        raise ValueError("Expected 16 KB native library packaging")
+
+
 def check_alignment(name, headers):
     loads = [
         line.split() for line in headers.splitlines() if line.lstrip().startswith("LOAD ")
@@ -84,9 +90,7 @@ def main():
     bundletool("validate")
     check_manifest(ET.fromstring(bundletool("dump", "manifest")), args.version_code, version)
     settings = json.loads(bundletool("dump", "config"))
-    native = settings["optimizations"]["uncompressNativeLibraries"]
-    if not native.get("enabled") or native.get("alignment") != "PAGE_ALIGNMENT_16K":
-        raise ValueError("Expected 16 KB native library packaging")
+    check_packaging(settings)
     check_libraries(args.bundle)
     with args.bundle.open("rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()

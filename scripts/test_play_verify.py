@@ -37,6 +37,16 @@ class PlayChecks(unittest.TestCase):
                     play.check_manifest(self.manifest, 1001, "0.1.0")
                 self.manifest.find("application").set(play.ANDROID + flag, "false")
 
+    def test_missing_or_incompatible_packaging(self):
+        native = {"enabled": True, "alignment": "PAGE_ALIGNMENT_16K"}
+        config = {"optimizations": {"uncompressNativeLibraries": native}}
+        play.check_packaging(config)
+        native["alignment"] = "PAGE_ALIGNMENT_4K"
+        for settings in ({}, {"optimizations": {}}, config):
+            with self.subTest(settings=settings):
+                with self.assertRaisesRegex(ValueError, "16 KB native library packaging"):
+                    play.check_packaging(settings)
+
     def test_every_load_segment(self):
         good = "  LOAD  0x000000 0x000000 0x000000 0x1234 0x1234 R E 0x4000"
         play.check_alignment("sample.so", good)
