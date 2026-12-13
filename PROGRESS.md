@@ -499,3 +499,12 @@ Emulator system ANR dialogs appeared under host memory pressure and were dismiss
 Sol High approved after three rounds. The Android descriptor tests cover all three transfer findings. The offline policy and its description of retained import copies were checked after the final frontend changes.
 
 Play Console upload, physical ARM64 validation, and reusable app access for Google Play review remain pending.
+
+## 2026-12-12 Play internal release checks (PR #9)
+
+The PR job checks the policy source, URL and bundle validation logic without signing access. The release job checks the published policy before signing and validates the built AAB before distribution. No Play or signing credentials were used for these checks.
+
+- `python3 -B scripts/test_play_verify.py` passed 6 tests. `actionlint` 1.7.12, `bash -n scripts/play-upload.sh` and the three PR policy checks passed. PR #8's public policy matched the checkout byte for byte. The file is still absent on main.
+- `python3 scripts/play_verify.py` with bundletool 1.18.3 passed on the existing signed 0.1.0 AAB, versionCode 1000, four ABIs and 16 KB alignment. It rejected the same AAB when asked for 1001. `jarsigner -verify` reported `jar verified.` with self-signed certificate, timestamp and archive warnings. `sha256sum -c SHA256SUMS` matched the December 11 digest. The local handoff folder under ignored `target/play-internal-0.1.0-1000/` includes the AAB, six graphics and listing text.
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo deny check` and `cargo test --locked` passed (183 unit tests and 1 doctest, 0 failed or ignored). `npm ci`, `npm run check` and `npm run build` passed in apps/desktop. `harness check` exited 0, UNWIRED.
+- No release workflow was run. Play upload and physical ARM64 testing remain pending.

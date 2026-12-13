@@ -1,7 +1,14 @@
 # Google Play release (Android, ADR-0012)
 
+## First internal release
+
+1. Confirm the owner's permanent package choice, `org.opennas.client`. Merge #7, #8 and #9 in order, checking that each next PR targets `main` and passes checks before merging. #8 includes the root policy used by the app. Open the public policy link below without signing in.
+2. Create the app with the settings below. Complete any account verification and mandatory Play Console declarations. Set the contact email and privacy URL. Use the listing and graphics below when prompted.
+3. Choose **Testing → Internal testing**, set the tester list and create the first release. Enroll in Play App Signing. Upload the verified 0.1.0 AAB (versionCode 1000, SHA-256 `9675a61f3852b07b0da5be3ff655fd2a4c3a3661eff0bab34fb6ddf7c0d22396`) manually. Confirm the package, upload certificate and version before rolling it out. If rebuilding in Actions, configure only the two upload secrets first and use that run's version code and digest instead.
+4. Share the opt-in link and run the phone smoke test below. For subsequent automated uploads, finish the environment setup below and add the service account only after the first rollout.
+
 ## Track plan
-1. Upload the signed AAB to **Internal testing** and add your testers by email (up to 100). Give them the opt-in link and confirm installation from Google Play on an ARM64 phone.
+1. **Internal testing** supports up to 100 testers. Start with the steps above.
 2. Personal developer accounts created after November 13, 2023 need a **Closed testing** track with at least 12 testers opted in continuously for 14 days before applying for production access. [Google Play testing requirements](https://support.google.com/googleplay/android-developer/answer/14151465)
 3. Before submitting to **Production**, complete the listing, check the public privacy-policy URL, confirm reviewer access, and run the phone smoke test below. Promote the tested bundle from an existing track when possible.
 
@@ -74,10 +81,12 @@ For development without a physical device, `scripts/companion-test-env.sh up` st
 
 ## Automatic uploads from GitHub Actions
 
-`.github/workflows/android-release.yml` builds the signed bundle on a `v*` tag or a manual run, and releases it to **Internal testing** only. `scripts/play-upload.sh` calls the Play Developer API and can't target any other track; promote tested builds in Play Console.
+`.github/workflows/android-release.yml` builds the signed bundle on a `v*` tag or a manual run from `main` or a `v*` tag, and releases it to **Internal testing** only. `scripts/play-upload.sh` calls the Play Developer API and can't target any other track; promote tested builds in Play Console.
 
 - It reads three secrets from the `android-release` environment: `OPENNAS_UPLOAD_KEYSTORE_BASE64` (`base64 -w0 upload-keystore.jks`), `OPENNAS_UPLOAD_KEYSTORE_PASSWORD`, and `PLAY_SERVICE_ACCOUNT_JSON` (the service-account key). Without the keystore the job skips the build. Without the Play key it builds and keeps the bundle as a one-day artifact.
 - Give the environment a required reviewer and limit it to `main` and `v*` tags, so nothing signs or uploads without the owner's approval.
 - The package name comes from `identifier` in `tauri.conf.json`, and the job stops if the Android project's `applicationId` disagrees.
 - CI sets `versionCode` to 1000 plus the workflow run number, so each run is higher than the 0.1.0 bundle (1000). Once CI uploads, stop uploading local builds or their versionCodes will collide.
-- The first release must still be uploaded by hand in Play Console. Google requires that before the API can release to a new app.
+- The workflow compares the public policy on `main` against the checkout before signing. It verifies the upload signer, validates the AAB with SHA-256-pinned bundletool 1.18.3, checks the built manifest against the intended package, version and SDKs, and checks all four ABIs and 16 KB alignment. A failure blocks both artifact publication and upload. The job summary includes the bundle digest.
+- For subsequent uploads, enable the Google Play Android Developer API in the service account's Cloud project. Invite its email in Play Console with app-scoped testing release access only. Add its JSON key to the protected environment. Approve only runs from trusted commits. Start a fresh run for each new upload because rerunning an old job reuses its version code.
+- PRs run separate checks without signing or Play access. Run them locally with `python3 -B scripts/test_play_verify.py`. To repeat the bundle checks from the repository root on Linux with Python 3.11+, Java 21 and binutils, run `python3 scripts/play_verify.py path/to/app.aab --bundletool path/to/bundletool-all-1.18.3.jar --version-code 1000` with the intended version code. Signature verification remains a separate step.
