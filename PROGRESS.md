@@ -277,3 +277,18 @@ An automated Linux WebKit smoke with isolated Secret Service and the loopback Do
 - **iOS (P3-3/P3-3F):** SwiftUI app plus the PhotoKit background-upload extension, Keychain, the URLSession fallback, and Rust-fenced handoffs (ADR-0005 Amendment 1). A Sol High review found 8 confirmed issues, all fixed. **Hosted macOS CI: the XCFramework builds, the app and extension compile, and 18/18 Swift tests pass on the iPhone simulator** (PR #2 at 34e13d2). Merged into `p3-file-workspace`.
 - **Gate C (end-to-end desktop + simulator):** partial. The desktop end-to-end run against the Docker WebDAV server was done manually on Linux (connect, browse, upload, verify, restore). The iOS app is tested at the unit and logic level on the simulator. A simulator end-to-end run against WebDAV isn't automated yet (the next task). Windows desktop runtime is unverified.
 - **Gate D (device + real UGREEN NAS):** pending the owner's Apple Developer account. See the `APPLE_SETUP.md` checklist.
+
+## 2026-12-18 — Agent workflow documentation
+
+Use the owner's current model policy and keep project architecture, review,
+phase sign-off, push, merge and release permissions explicit. No runtime change.
+
+- `cargo fmt --all --check` passed with Rust 1.100.0 through mise.
+- The initial Clippy run needed the desktop bundle. In `apps/desktop`,
+  `npm ci --no-audit --no-fund`, `npm run check` (zero errors or warnings)
+  and `npm run build` passed. Then
+  `cargo clippy --workspace --all-targets --locked -- -D warnings` passed.
+- `cargo test --locked` passed 141 unit tests and one doctest.
+  `cargo test --locked -p opennas-desktop` passed eight tests.
+- `cargo deny check` passed advisories, bans, licenses and sources with
+  cargo-deny 0.22.3. No protocol, backup or integration fixture changes.
