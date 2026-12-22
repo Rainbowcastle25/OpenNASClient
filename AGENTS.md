@@ -68,11 +68,11 @@ If `cargo` complains about no toolchain (mise shims), run it via `mise x rust@1.
 
 - One lead owns the task, verification and delivery. Implement directly by default. For independent work, agree on interfaces and file ownership in `TASKS.md` first. Use at most two workers and one writer per crate.
 - A handoff points to the task ID, scope, invariants, checks and exclusions. Workers report changed files, results, deviations and blockers. They never push or start delegates. Changes to rules, ADRs or the threat model require an explicit task. Codex workers must avoid shell commands containing `rm`.
-- Review the completed batch under the owner's policy. For code, get independent review of state transitions, races, data loss, auth, paths, recovery and complexity where relevant. Fix confirmed defects with regression tests. Keep Opus architecture review and phase gate sign-off.
+- Review the completed batch under the owner's policy. For code, get independent review of state transitions, races, data loss, auth, paths, recovery and complexity where relevant. Fix confirmed defects with regression tests. GPT 6.3 Astra does the architecture review and phase gate sign-off.
 - Record task completion in `TASKS.md` and verification and gate status in `PROGRESS.md`. If blocked, preserve unfinished work and identify the next safe step.
 
 ## Modifying architecture
-Write or supersede an ADR first, and get Opus review before implementing. Changes to the state machine need an updated `backup-state-machine.md` and an updated exhaustive transition test in the same commit.
+Write or supersede an ADR first, and get GPT 6.3 Astra review before implementing. Changes to the state machine need an updated `backup-state-machine.md` and an updated exhaustive transition test in the same commit.
 
 ## Git and remote
 Work on feature branches. Opus may push feature branches and open PRs for hosted CI. Other leads need explicit owner permission to publish. Workers never push. **Merging to `main` and publishing releases each require the owner's explicit OK.**
