@@ -15,6 +15,10 @@ name = "gate_p_pairing"
 required-features = ["companion-tests"]
 
 [[test]]
+name = "gate_p_phone"
+required-features = ["companion-tests"]
+
+[[test]]
 name = "gate_p_expiry"
 required-features = ["companion-tests"]
 
