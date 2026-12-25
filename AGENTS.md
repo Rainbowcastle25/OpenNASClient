@@ -8,7 +8,7 @@ Read before changing the engine: [overview](docs/architecture/overview.md), [bac
 
 ## Merging and releases
 
-Work on a feature branch and open a PR. **Merging to `main` and publishing a release each need the owner's explicit OK.** Workers never push.
+Work on a feature branch and open a PR. **Merging to `main` and publishing a public release each need the owner's explicit OK.** Builds for TestFlight and Google Play internal testing don't: upload them when the work is ready to try. Workers never push.
 
 Never bypass a phase gate. Gate B, the full integration suite passing with nothing skipped, comes before production UI. The reviewer signs off gates.
 
