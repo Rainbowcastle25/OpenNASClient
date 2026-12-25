@@ -701,7 +701,7 @@ Scope: `.github/workflows/android.yml` (new) only, plus a line in `docs/developm
 
 ---
 
-## REL-1: Reach NAS files from phones, and signed test builds (status: review, PR #13)
+## REL-1: Reach NAS files from phones, and signed test builds (status: done, PR #13 awaits the owner's merge)
 
 Design: [ADR-0013](docs/decisions/0013-mobile-file-access-and-ios-beta.md).
 
