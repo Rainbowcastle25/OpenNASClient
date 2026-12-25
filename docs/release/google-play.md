@@ -2,7 +2,7 @@
 
 ## First internal release
 
-1. Confirm the owner's permanent package choice, `org.opennas.client`. Merge #7, #8, #9 and #13 in order, checking that each next PR targets `main` and passes checks before merging. #8 includes the root policy used by the app. Open the public policy link below without signing in.
+1. Confirm the owner's permanent package choice, `org.opennas.client`. Merge #9, then #13 (#7 and #8 are merged), checking that each next PR targets `main` and passes checks before merging. #8 includes the root policy used by the app. Open the public policy link below without signing in.
 2. Create the app with the settings below. Complete any account verification and mandatory Play Console declarations. Set the contact email and privacy URL. Use the listing and graphics below when prompted.
 3. Choose **Testing → Internal testing**, set the tester list and create the first release. Enroll in Play App Signing. Upload the verified 0.2.0 AAB (versionCode 2000, digest in `PROGRESS.md`) manually. Don't use the earlier 0.1.0 bundle, which can't open or save NAS files. Confirm the package, upload certificate and version before rolling it out. If rebuilding in Actions, configure only the two upload secrets first and use that run's version code and digest instead.
 4. Share the opt-in link and run the phone smoke test below. For subsequent automated uploads, finish the environment setup below and add the service account only after the first rollout.
