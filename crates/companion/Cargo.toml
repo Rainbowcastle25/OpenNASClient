@@ -37,6 +37,7 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 
 [dev-dependencies]
+x509-cert.workspace = true
 opennas-core = { path = "../core", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 

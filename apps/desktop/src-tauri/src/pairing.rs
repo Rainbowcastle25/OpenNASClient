@@ -346,6 +346,11 @@ mod tests {
                 "The NAS certificate does not match this link. Copy a new link from your NAS.",
             ),
             (
+                CertificateNotValidYet,
+                "message",
+                "This device's clock is behind the NAS. Check the date and time on both, then try again.",
+            ),
+            (
                 LinkRejected,
                 "expired",
                 "This link expired or was already used. Create a new link on the NAS.",

@@ -62,6 +62,13 @@ impl TransportError {
         )
     }
 
+    pub(crate) fn certificate_not_valid_yet() -> Self {
+        Self::new(
+            ErrorKind::Permanent,
+            "The NAS certificate is not valid yet by this device's clock. Check the date and time on this device and on the NAS.",
+        )
+    }
+
     pub(crate) fn invalid_href() -> Self {
         Self::new(ErrorKind::InvalidInput, "Invalid WebDAV resource href")
     }
@@ -106,6 +113,14 @@ impl TransportError {
                         Self::new(ErrorKind::Permanent, "WebDAV server certificate changed");
                     error.certificate_change = Some(Box::new(change.clone()));
                     return error;
+                }
+                if matches!(
+                    tls,
+                    TlsError::InvalidCertificate(
+                        CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. }
+                    )
+                ) {
+                    return Self::certificate_not_valid_yet();
                 }
                 return Self::new(ErrorKind::Permanent, "WebDAV TLS validation failed");
             }

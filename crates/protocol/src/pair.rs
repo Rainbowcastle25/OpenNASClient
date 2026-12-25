@@ -27,6 +27,8 @@ pub struct PairedAccount {
 pub enum PairError {
     #[error("the NAS certificate does not match the pairing link")]
     CertificateMismatch,
+    #[error("the NAS certificate is not valid yet by this device's clock")]
+    CertificateNotValidYet,
     #[error("could not reach the NAS companion")]
     Unreachable,
     #[error("the pairing link is invalid, expired or already used")]
@@ -49,9 +51,10 @@ impl PairError {
             Self::Unreachable | Self::RateLimited | Self::Server => ErrorKind::Transient,
             Self::LinkRejected => ErrorKind::AuthRequired,
             Self::DeviceLimit => ErrorKind::Conflict,
-            Self::CertificateMismatch | Self::WrongCompanion | Self::Protocol => {
-                ErrorKind::Permanent
-            }
+            Self::CertificateMismatch
+            | Self::CertificateNotValidYet
+            | Self::WrongCompanion
+            | Self::Protocol => ErrorKind::Permanent,
         }
     }
 
@@ -60,6 +63,9 @@ impl PairError {
         match self {
             Self::CertificateMismatch => {
                 "The NAS certificate does not match this link. Copy a new link from your NAS."
+            }
+            Self::CertificateNotValidYet => {
+                "This device's clock is behind the NAS. Check the date and time on both, then try again."
             }
             Self::LinkRejected => {
                 "This link expired or was already used. Create a new link on the NAS."
@@ -81,6 +87,8 @@ impl PairError {
         let error = TransportError::request(error);
         if error.certificate_change.is_some() {
             Self::CertificateMismatch
+        } else if error == TransportError::certificate_not_valid_yet() {
+            Self::CertificateNotValidYet
         } else if error.kind == ErrorKind::Transient {
             Self::Unreachable
         } else {
