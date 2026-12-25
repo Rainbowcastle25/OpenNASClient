@@ -205,6 +205,9 @@ impl Sessions {
     }
 }
 
+/// Slows down failed claims. It never holds back a valid link: guessing a 128-bit
+/// token within its five minutes is hopeless at any speed, while refusing every
+/// claim let anyone on the network stop the owner from linking a device.
 #[derive(Debug, Default)]
 pub(crate) struct ClaimLimit {
     failures: VecDeque<OffsetDateTime>,
@@ -229,17 +232,98 @@ impl ClaimLimit {
     }
 }
 
+/// Who a sign-in attempt counts against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    /// A browser that never signed in here, by its address.
+    Stranger(IpAddr),
+    /// A browser that did, by the hash of the cookie it got then.
+    Browser(ContentHash),
+}
+
+/// Wrong passwords in the last 15 minutes: five per address and 20 in total for
+/// strangers, and five for each known browser. Strangers can use up only their
+/// own share, so nobody on the network can lock the owner's browser out. That
+/// matters most behind Docker NAT, where every stranger has the same address.
 #[derive(Debug, Default)]
-pub(crate) struct LoginLimit(VecDeque<(IpAddr, OffsetDateTime)>);
+pub(crate) struct LoginLimit(VecDeque<(Attempt, OffsetDateTime)>);
 
 impl LoginLimit {
-    pub(crate) fn blocked(&mut self, ip: IpAddr, now: OffsetDateTime) -> bool {
+    /// Charges an attempt before its password is checked, so parallel attempts
+    /// can't exceed the limit. Returns false if there is none left.
+    pub(crate) fn begin(&mut self, attempt: Attempt, now: OffsetDateTime) -> bool {
         self.0.retain(|(_, failure)| now < *failure + LOGIN_WINDOW);
-        self.0.len() >= 20 || self.0.iter().filter(|(addr, _)| *addr == ip).count() >= 5
+        let count = |matches: &dyn Fn(&Attempt) -> bool| {
+            self.0.iter().filter(|(other, _)| matches(other)).count()
+        };
+        let allowed = count(&|other| *other == attempt) < 5
+            && (matches!(attempt, Attempt::Browser(_))
+                || count(&|other| matches!(other, Attempt::Stranger(_))) < 20);
+        if allowed {
+            self.0.push_back((attempt, now));
+        }
+        allowed
     }
 
-    pub(crate) fn failed(&mut self, ip: IpAddr, now: OffsetDateTime) {
-        self.0.push_back((ip, now));
+    /// Takes back the charge of an attempt whose password was right.
+    pub(crate) fn succeeded(&mut self, attempt: Attempt) {
+        if let Some(index) = self.0.iter().rposition(|(other, _)| *other == attempt) {
+            self.0.remove(index);
+        }
+    }
+}
+
+/// Browsers that have signed in before. The cookie only gives a browser its own
+/// share of sign-in attempts. It never replaces the password.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct KnownBrowsers(Vec<KnownBrowser>);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KnownBrowser {
+    token: ContentHash,
+    #[serde(with = "time::serde::timestamp")]
+    last_sign_in: OffsetDateTime,
+}
+
+impl KnownBrowsers {
+    pub(crate) const MAX_AGE: Duration = Duration::days(400);
+    const LIMIT: usize = 20;
+
+    /// The hash of a cookie this companion issued.
+    pub(crate) fn recognize(
+        &self,
+        cookie: Option<&Secret<String>>,
+        now: OffsetDateTime,
+    ) -> Option<ContentHash> {
+        let token = digest(cookie?.expose().as_bytes());
+        self.0
+            .iter()
+            .any(|known| known.token == token && now < known.last_sign_in + Self::MAX_AGE)
+            .then_some(token)
+    }
+
+    /// Remembers a browser that just signed in and returns its cookie.
+    pub(crate) fn remember(
+        &mut self,
+        cookie: Option<Secret<String>>,
+        now: OffsetDateTime,
+        rng: &mut impl CryptoRng,
+    ) -> Secret<String> {
+        let cookie = match self.recognize(cookie.as_ref(), now) {
+            Some(token) => {
+                self.0.retain(|known| known.token != token);
+                cookie
+            }
+            None => None,
+        };
+        let cookie = cookie.unwrap_or_else(|| cookie_token(rng));
+        self.0.push(KnownBrowser {
+            token: digest(cookie.expose().as_bytes()),
+            last_sign_in: now,
+        });
+        let excess = self.0.len().saturating_sub(Self::LIMIT);
+        self.0.drain(..excess);
+        cookie
     }
 }
 
@@ -328,20 +412,93 @@ mod tests {
     }
 
     #[test]
-    fn login_limits_by_canonical_ip_and_globally() {
+    fn strangers_are_limited_by_address_and_together() {
         let now = OffsetDateTime::UNIX_EPOCH;
         let mut limit = LoginLimit::default();
         for host in 1..=4 {
-            let ip = IpAddr::from([10, 0, 0, host]);
+            let stranger = Attempt::Stranger(IpAddr::from([10, 0, 0, host]));
             for _ in 0..5 {
-                assert!(!limit.blocked(ip, now));
-                limit.failed(ip, now);
+                assert!(limit.begin(stranger, now));
             }
-            assert!(limit.blocked(ip, now));
+            assert!(!limit.begin(stranger, now));
         }
-        let other = IpAddr::from([10, 0, 0, 5]);
-        assert!(limit.blocked(other, now));
-        assert!(!limit.blocked(other, now + LOGIN_WINDOW));
+        let other = Attempt::Stranger(IpAddr::from([10, 0, 0, 5]));
+        assert!(!limit.begin(other, now));
+        assert!(limit.begin(other, now + LOGIN_WINDOW));
+    }
+
+    #[test]
+    fn known_browsers_and_strangers_cannot_use_up_each_others_attempts() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut limit = LoginLimit::default();
+        let browser = |index| Attempt::Browser(ContentHash::from_bytes([index; 32]));
+        let stranger = |host| Attempt::Stranger(IpAddr::from([10, 0, 0, host]));
+        for index in 0..8 {
+            for _ in 0..5 {
+                assert!(limit.begin(browser(index), now));
+            }
+            assert!(!limit.begin(browser(index), now));
+        }
+        // 40 failures from known browsers leave the strangers' 20 as they were.
+        for host in 1..=4 {
+            for _ in 0..5 {
+                assert!(limit.begin(stranger(host), now));
+            }
+        }
+        assert!(!limit.begin(stranger(5), now));
+        assert!(limit.begin(browser(9), now));
+    }
+
+    #[test]
+    fn a_right_password_gives_back_only_its_own_attempt() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut limit = LoginLimit::default();
+        let stranger = Attempt::Stranger(IpAddr::from([10, 0, 0, 1]));
+        for _ in 0..4 {
+            assert!(limit.begin(stranger, now));
+        }
+        for _ in 0..10 {
+            assert!(limit.begin(stranger, now));
+            limit.succeeded(stranger);
+        }
+        assert!(limit.begin(stranger, now));
+        assert!(!limit.begin(stranger, now));
+    }
+
+    #[test]
+    fn known_browsers_keep_their_cookie_until_it_expires_or_is_displaced() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut rng = StdRng::seed_from_u64(5);
+        let mut known = KnownBrowsers::default();
+        let first = known.remember(None, now, &mut rng);
+        assert!(known.recognize(Some(&first), now).is_some());
+        assert!(
+            known
+                .recognize(Some(&cookie_token(&mut rng)), now)
+                .is_none()
+        );
+        assert!(known.recognize(None, now).is_none());
+        assert!(!format!("{known:?}").contains(first.expose()));
+
+        let later = now + KnownBrowsers::MAX_AGE - Duration::seconds(1);
+        let same = known.remember(Some(first.clone()), later, &mut rng);
+        assert!(same_secret(&same, &first));
+        assert!(
+            known
+                .recognize(Some(&first), now + KnownBrowsers::MAX_AGE)
+                .is_some()
+        );
+        let expired = later + KnownBrowsers::MAX_AGE;
+        assert!(known.recognize(Some(&first), expired).is_none());
+        // An expired or made-up cookie is replaced, never accepted.
+        let new = known.remember(Some(first.clone()), expired, &mut rng);
+        assert!(!same_secret(&new, &first));
+
+        for _ in 0..KnownBrowsers::LIMIT {
+            known.remember(None, expired, &mut rng);
+        }
+        assert!(known.recognize(Some(&new), expired).is_none());
+        assert_eq!(known.0.len(), KnownBrowsers::LIMIT);
     }
 
     #[test]

@@ -20,6 +20,8 @@ The companion serves its admin page, pairing API, and Apache WebDAV share over H
 
 The admin and pairing routes accept private, link-local and loopback source addresses. Docker NAT can hide the original source address, so enforce the LAN boundary at the NAS. The Compose example uses a read-only root filesystem, a writable `/tmp` for Apache process files, and an unprivileged user. Keep the data and state mounts separate.
 
+After five wrong passwords, or 20 from the whole network, sign-in is refused for 15 minutes. A browser that has signed in before has its own five attempts, so someone else's guesses can't lock it out. If you are locked out in a new browser, use one that has signed in before, wait, or restart the container.
+
 Back up `state` privately. It holds the instance ID, TLS leaf and key, admin password hash and device credential hashes. The companion regenerates Apache’s password file from the persisted hashes at startup. Stop the companion before restoring state. Pairing links and admin sessions expire on restart.
 
 The generated ECDSA P-256 certificate is valid for 825 days. To replace it, stop the container, move the old `tls` directory to a protected location, and start the container to create a new leaf. Trust the new certificate in the admin browser and re-pair devices to confirm the new fingerprint. If a device still had files waiting, the app asks whether this is the same NAS before it uploads them there. Answer yes if you just replaced the certificate. After revoking and re-pairing without a new certificate, waiting files move over without a question. The image is built locally. To update, build the image again from the updated checkout and recreate the container with the same mounts.
