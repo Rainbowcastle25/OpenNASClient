@@ -2,10 +2,47 @@ use std::{collections::HashMap, fs, path::Path};
 
 use opennas_backup::{BackupError, CancellationToken, RestoreRequest, RestoreSelection};
 use opennas_core::{ErrorKind, RemotePath};
-use opennas_integration_tests::{Fixture, hash, hash_file, run, seed};
-use opennas_protocol::Transport;
+use opennas_integration_tests::{Fixture, docker_webdav, hash, hash_file, run, seed};
+use opennas_protocol::{MAX_LISTED_ENTRIES, Transport};
 
 use crate::fault_proxy::{Action, FaultProxy, Rule};
+
+#[tokio::test]
+async fn folders_with_tens_of_thousands_of_files_are_listed_from_apache() {
+    let fixture = Fixture::new("big-folder");
+    let transport = fixture
+        .env
+        .transport(fixture.env.base.clone(), &fixture.label, false);
+    // (files, complete) on either side of the 50,000 entries an app asks for.
+    for (files, complete) in [(12_000, true), (50_000, false)] {
+        let name = format!("{}-{files}", fixture.label);
+        let script = format!(
+            "mkdir -p /srv/dav/test/{name}/Album && cd /srv/dav/test/{name} && seq -f 'IMG_%05g.JPG' {files} | xargs touch"
+        );
+        let output = docker_webdav(&["sh", "-ec", &script]).unwrap();
+        assert!(output.status.success());
+        let listed = transport
+            .list(&RemotePath::parse(&name).unwrap(), MAX_LISTED_ENTRIES)
+            .await
+            .unwrap();
+        assert_eq!(listed.entries.len(), (files + 1).min(MAX_LISTED_ENTRIES));
+        assert_eq!(listed.truncated, !complete);
+        let folders: Vec<_> = listed
+            .entries
+            .iter()
+            .filter(|entry| entry.is_dir)
+            .map(|entry| entry.path.to_string())
+            .collect();
+        assert_eq!(folders, [format!("{name}/Album")]);
+        let cleanup = format!("rm -r /srv/dav/test/{name}");
+        assert!(
+            docker_webdav(&["sh", "-ec", &cleanup])
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+}
 
 #[tokio::test]
 async fn r3_4_restores_a_listed_nfd_directory_directly() {
