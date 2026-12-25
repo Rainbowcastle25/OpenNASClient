@@ -2,6 +2,7 @@ use std::{collections::HashMap, fmt};
 
 use opennas_backup::{
     BackupError, RestoreOutcome, RestoreSummary, RunSummary, StatusSnapshot, TransferPlan,
+    Unfinished,
 };
 use opennas_core::{ErrorKind, ServerConfig, TrustConfig, state::BackupState};
 
@@ -151,10 +152,12 @@ pub struct FfiStatus {
     pub counts_by_state: HashMap<String, u64>,
     pub backed_up: u64,
     pub paused_reason: Option<FfiErrorKind>,
+    /// Items an error stopped, which the user should know about.
+    pub not_backed_up: u64,
 }
 
-impl From<StatusSnapshot> for FfiStatus {
-    fn from(status: StatusSnapshot) -> Self {
+impl FfiStatus {
+    pub(crate) fn new(status: StatusSnapshot, unfinished: Unfinished) -> Self {
         Self {
             counts_by_state: BackupState::ALL
                 .into_iter()
@@ -167,6 +170,7 @@ impl From<StatusSnapshot> for FfiStatus {
                 .collect(),
             backed_up: status.backed_up(),
             paused_reason: status.paused_reason.map(Into::into),
+            not_backed_up: unfinished.alerts,
         }
     }
 }

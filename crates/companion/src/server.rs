@@ -28,8 +28,8 @@ use crate::{
     admin,
     config::Identity,
     security::{
-        ClaimLimit, LoginLimit, PairingTokens, PasswordHash, Sessions, cookie_token, lan_address,
-        link_ttl, same_secret,
+        Attempt, ClaimLimit, KnownBrowsers, LoginLimit, PairingTokens, PasswordHash, Sessions,
+        cookie_token, lan_address, link_ttl, same_secret,
     },
     store::{Device, MAX_DEVICES, PersistentState, Store, StoreError, StoredDevice, random_uuid},
 };
@@ -39,6 +39,7 @@ const MIN_CLIENT_VERSION: &str = "0.1.0";
 const POLICY: &str =
     "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'";
 const SESSION: &str = "opennas_session";
+const BROWSER: &str = "opennas_browser";
 const FORM_COOKIE: &str = "__Host-opennas_csrf";
 const CLIENT_IP: &str = "x-opennas-client-ip";
 const LINK_HASH: &str = "x-opennas-link-hash";
@@ -69,6 +70,7 @@ struct Inner {
     completed_links: VecDeque<(ContentHash, OffsetDateTime)>,
     claims: ClaimLimit,
     logins: LoginLimit,
+    browsers: KnownBrowsers,
     sessions: Sessions,
     unavailable: bool,
 }
@@ -82,6 +84,7 @@ impl App {
         store: Store,
     ) -> Result<Self, StoreError> {
         let persistent = store.load(clock.now(), &mut rng)?;
+        let browsers = store.load_browsers();
         Ok(Self {
             identity,
             fingerprint,
@@ -94,6 +97,7 @@ impl App {
                 completed_links: VecDeque::new(),
                 claims: ClaimLimit::default(),
                 logins: LoginLimit::default(),
+                browsers,
                 sessions: Sessions::default(),
                 unavailable: false,
             }),
@@ -195,9 +199,6 @@ async fn claim(
     let (completed_link, mut rng) = {
         let mut inner = app.inner.lock().await;
         let now = app.clock.now();
-        if inner.claims.blocked(now) {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
-        }
         let request = match &request {
             Ok(Json(request)) if request.validate().is_ok() => request,
             _ => {
@@ -262,7 +263,7 @@ async fn claim(
 }
 
 fn claim_failure(limit: &mut ClaimLimit, now: OffsetDateTime, status: StatusCode) -> StatusCode {
-    if limit.failed(now) {
+    if limit.blocked(now) || limit.failed(now) {
         StatusCode::TOO_MANY_REQUESTS
     } else {
         status
@@ -461,7 +462,7 @@ async fn setup(
         let mut next = inner.persistent.clone();
         next.admin_hash = Some(password_hash);
         app.commit(&mut inner, next)?;
-        Ok(start_session(&mut inner, now))
+        Ok(start_session(&app, &mut inner, &headers, now))
     })
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -474,34 +475,46 @@ async fn login(
     form: Result<Form<PasswordForm>, FormRejection>,
 ) -> Result<Response, StatusCode> {
     let form = require_form_cookie(&headers, form)?;
+    let (attempt, stored) = {
+        let mut inner = app.inner.lock().await;
+        let now = app.clock.now();
+        let stored = inner
+            .persistent
+            .admin_hash
+            .clone()
+            .ok_or(StatusCode::FORBIDDEN)?;
+        let cookie = read_cookie(&headers, BROWSER);
+        let attempt = match inner.browsers.recognize(cookie.as_ref(), now) {
+            Some(token) => Attempt::Browser(token),
+            None => Attempt::Stranger(ip),
+        };
+        if !inner.logins.begin(attempt, now) {
+            return Ok(password_page(
+                &app,
+                &mut inner,
+                now,
+                StatusCode::TOO_MANY_REQUESTS,
+                Some(match attempt {
+                    Attempt::Browser(_) => "Try again in 15 minutes.",
+                    Attempt::Stranger(_) => {
+                        "Too many wrong passwords. Try again in 15 minutes, or use a browser that has signed in here before."
+                    }
+                }),
+            ));
+        }
+        (attempt, stored)
+    };
+    // Every waiting attempt is already charged, so this queue stays short.
     let permit = Arc::clone(&app.password_job)
-        .try_acquire_owned()
-        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        .acquire_owned()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let stored = {
-            let mut inner = app.inner.blocking_lock();
-            let now = app.clock.now();
-            if inner.logins.blocked(ip, now) {
-                return Ok(password_page(
-                    &app,
-                    &mut inner,
-                    now,
-                    StatusCode::TOO_MANY_REQUESTS,
-                    Some("Try again in 15 minutes."),
-                ));
-            }
-            inner
-                .persistent
-                .admin_hash
-                .clone()
-                .ok_or(StatusCode::FORBIDDEN)?
-        };
         let verified = stored.verify_admin(&form.password);
         let mut inner = app.inner.blocking_lock();
         let now = app.clock.now();
         if !verified {
-            inner.logins.failed(ip, now);
             return Ok(password_page(
                 &app,
                 &mut inner,
@@ -510,19 +523,47 @@ async fn login(
                 Some("Incorrect password."),
             ));
         }
+        inner.logins.succeeded(attempt);
         if let Some(key) = read_cookie(&headers, SESSION) {
             inner.sessions.remove(&key);
         }
-        Ok(start_session(&mut inner, now))
+        Ok(start_session(&app, &mut inner, &headers, now))
     })
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
 }
 
-fn start_session(inner: &mut Inner, now: OffsetDateTime) -> Response {
-    let key = inner.sessions.create(now, &mut inner.rng);
+fn start_session(
+    app: &App,
+    inner: &mut Inner,
+    headers: &HeaderMap,
+    now: OffsetDateTime,
+) -> Response {
+    let Inner {
+        sessions,
+        browsers,
+        rng,
+        ..
+    } = inner;
+    let key = sessions.create(now, rng);
+    let browser = browsers.remember(read_cookie(headers, BROWSER), now, rng);
+    // The browser stays known until a restart even if this can't be saved.
+    if let Err(error) = app.store.save_browsers(browsers) {
+        #[cfg(unix)]
+        tracing::warn!(%error, "could not save the list of known browsers");
+        #[cfg(not(unix))]
+        let _ = error;
+    }
     let mut response = Redirect::to(ADMIN_HOME).into_response();
     session_cookie(&mut response, Some(&key));
+    add_cookie(
+        &mut response,
+        Secret::new(format!(
+            "{BROWSER}={}; Secure; HttpOnly; SameSite=Strict; Path=/admin/; Max-Age={}",
+            browser.expose(),
+            KnownBrowsers::MAX_AGE.whole_seconds()
+        )),
+    );
     add_cookie(
         &mut response,
         Secret::new(format!(

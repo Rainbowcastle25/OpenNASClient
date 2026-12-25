@@ -65,6 +65,7 @@ struct WorkspaceView: View {
                 Section("Library") {
                     Destination.files.label.tag(Destination.files)
                     Destination.photos.label.tag(Destination.photos)
+                        .badge(Int(clamping: model.status?.snapshot.notBackedUp ?? 0))
                 }
                 Section("Manage NAS") {
                     Destination.backup.label.tag(Destination.backup)
@@ -120,6 +121,7 @@ struct WorkspaceView: View {
                 Section("Library") {
                     link(.files)
                     link(.photos)
+                        .badge(Int(clamping: model.status?.snapshot.notBackedUp ?? 0))
                 }
                 Section("Manage NAS") {
                     link(.backup)
@@ -191,8 +193,12 @@ private struct FolderList: View {
 
     var body: some View {
         List {
-            if let listing, listing.truncated || listing.skippedInvalid > 0 {
-                Label("Some entries could not be listed", systemImage: "exclamationmark.triangle")
+            if let listing, listing.truncated {
+                Label("This folder is too big to list in full. Showing \(listing.entries.count.formatted()) of its items. Other files, and possibly folders, are missing.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.secondary)
+            }
+            if let listing, listing.skippedInvalid > 0 {
+                Label("Items with names OpenNAS can’t use aren’t shown", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.secondary)
             }
             ForEach(entries, id: \.href) { entry in
@@ -451,6 +457,9 @@ private struct PhotosBackupView: View {
             }
             Section("Backup activity") {
                 if let status = model.status {
+                    if let failure = status.failureMessage {
+                        Label(failure, systemImage: "exclamationmark.triangle")
+                    }
                     ForEach(BackupStatus.State.allCases) { state in
                         let count = state == .verified ? status.backedUp : status.count(state)
                         LabeledContent(state.label, value: count.formatted())

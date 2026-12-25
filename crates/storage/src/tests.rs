@@ -1334,3 +1334,107 @@ fn ios_v6_migration_preserves_legacy_submissions_and_allows_absent_locators() {
         vec![("legacy-job".into(), 4)]
     );
 }
+
+#[test]
+fn v7_migration_keeps_waiting_items_and_starts_without_a_companion() {
+    let db = TestDb::new();
+    let raw = Connection::open(db.path()).unwrap();
+    for schema in [
+        include_str!("schema_v1.sql"),
+        include_str!("schema_v2.sql"),
+        include_str!("schema_v3.sql"),
+        include_str!("schema_v4.sql"),
+        include_str!("schema_v5.sql"),
+        include_str!("schema_v6.sql"),
+        include_str!("schema_v7.sql"),
+    ] {
+        raw.execute_batch(schema).unwrap();
+    }
+    raw.execute("INSERT INTO schema_version VALUES (7)", [])
+        .unwrap();
+    raw.execute(
+        "INSERT INTO store_identity (id, device_id) VALUES (1, ?1)",
+        [Uuid::from_u128(7).to_string()],
+    )
+    .unwrap();
+    raw.execute(
+        "INSERT INTO items (id, source_kind, source_id, source_size, source_mtime, local_sha256,
+            remote_path, state, created_at, updated_at)
+         VALUES (?1, 'file', 'root', 1, ?2, ?3, 'Files/a', 'queued', ?2, ?2)",
+        params![
+            Uuid::from_u128(1).to_string(),
+            timestamp(NOW).unwrap(),
+            HASH.to_string()
+        ],
+    )
+    .unwrap();
+    drop(raw);
+
+    let store = open(db.path());
+    assert_eq!(store.device_id(), Uuid::from_u128(7));
+    assert_eq!(store.waiting_files().unwrap().len(), 1);
+    assert_eq!(store.companion().unwrap(), None);
+
+    let known = Companion {
+        id: Some(Uuid::from_u128(9)),
+        pin: HASH,
+    };
+    store.record_companion(known).unwrap();
+    // The NAS didn't answer the second time. That never erases the ID.
+    store
+        .record_companion(Companion {
+            id: None,
+            pin: HASH,
+        })
+        .unwrap();
+    assert_eq!(store.companion().unwrap(), Some(known));
+    assert_eq!(store.earlier_link(OTHER_HASH).unwrap(), None);
+    for answer in [false, true] {
+        store.record_earlier_link(OTHER_HASH, answer).unwrap();
+        assert_eq!(store.earlier_link(OTHER_HASH).unwrap(), Some(answer));
+    }
+    assert!(store.report_damage(OTHER_HASH).unwrap());
+    assert!(!store.report_damage(OTHER_HASH).unwrap());
+    // Reporting damage is not an answer.
+    assert_eq!(store.earlier_link(OTHER_HASH).unwrap(), Some(true));
+}
+
+#[test]
+fn the_latest_repeat_of_a_source_version_is_found_and_neighbours_are_not() {
+    let mut store = Store::open_in_memory().unwrap();
+    store.acquire_engine_lease(Uuid::new_v4()).unwrap();
+    let mut add = |n: u128, source_id: &str, hash: ContentHash| {
+        let mut item = new_item(n, NOW);
+        item.source_id = source_id.into();
+        let mut patch = TransitionPatch::new(NOW);
+        patch.local_sha256 = Some(hash);
+        patch.remote_path = Some(path(&format!("Files/{n}")));
+        store.insert_planned(&item, &patch, None).unwrap()
+    };
+    let first = add(1, "/photos\0a.jpg", HASH);
+    assert_eq!(
+        first.next_source_id().as_deref(),
+        Some("/photos\0a.jpg\x001")
+    );
+    add(2, "/photos\0a.jpg\x002", HASH);
+    // Ten sorts before two as text.
+    let last = add(3, "/photos\0a.jpg\x0010", HASH);
+    add(4, "/photos\0a.jpg\x0011", OTHER_HASH);
+    add(5, "/photos\0a.jpg2", HASH);
+    add(6, "/photos\0a.jp", HASH);
+    let find = |source_id: &str| {
+        let found = store.find_latest_by_source("file", source_id, HASH);
+        found.unwrap().map(|item| item.id)
+    };
+    assert_eq!(find("/photos\0a.jpg"), Some(last.id));
+    assert_eq!(find("/photos\0a.jp"), Some(Uuid::from_u128(6)));
+    assert_eq!(find("/photos\0a"), None);
+    assert_eq!(
+        last.next_source_id().as_deref(),
+        Some("/photos\0a.jpg\x0011")
+    );
+    assert_eq!(
+        split_file_source(&last.source_id),
+        Some(("/photos", "a.jpg"))
+    );
+}

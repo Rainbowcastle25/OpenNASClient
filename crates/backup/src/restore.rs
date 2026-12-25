@@ -11,13 +11,13 @@ use opennas_core::{
     Clock, ContentHash, JitterRng, PathSegment, RemotePath, hash_reader,
     state::BackupState::Verified,
 };
-use opennas_protocol::{RemoteEntry, Transport};
+use opennas_protocol::{MAX_LISTED_ENTRIES, RemoteEntry, Transport};
 use uuid::Uuid;
 
 use crate::{
     BackupError, CancellationToken, Engine, ItemId, blocking,
     download::fetch,
-    engine::{LIST_LIMIT, MAX_CONFLICTS, conflict_path, required_path},
+    engine::{MAX_CONFLICTS, conflict_path, required_path},
     local::{CHUNK_SIZE, open_regular, open_root, parent_and_name},
 };
 
@@ -125,7 +125,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                     let listing = tokio::select! {
                         biased;
                         () = cancel.cancelled() => return Err(BackupError::Cancelled),
-                        result = self.transport.list_entry(&directory, LIST_LIMIT) => result?,
+                        result = self.transport.list_entry(&directory, MAX_LISTED_ENTRIES) => result?,
                     };
                     if listing.truncated {
                         return Err(BackupError::ListingTruncated);

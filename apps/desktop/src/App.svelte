@@ -22,6 +22,8 @@
   type View = (typeof library | typeof management)[number]['id'] | 'notifications' | 'add' | 'manual';
   const allPages = [...library, ...management, { id: 'notifications', label: 'Notifications' } as const];
   const pageSize = 100;
+  // A phone can't draw tens of thousands of rows at once.
+  const rowStep = 500;
   const images = /\.(jpe?g|png|heic|gif|webp|avif|tiff?)$/i;
   const videos = /\.(mp4|m4v|mov|mkv|webm|avi)$/i;
   const audio = /\.(mp3|m4a|wav|flac|ogg|aac)$/i;
@@ -44,6 +46,7 @@
   let loading = $state(false);
   let location = $state<Entry[]>([]);
   let listing = $state<Listing | null>(null);
+  let rows = $state(rowStep);
   let selected = $state<Entry | null>(null);
   let preview = $state('');
   let previewError = $state('');
@@ -60,6 +63,7 @@
   let recordsVersion = 0;
   let verifiedCount = $derived(status?.verified ?? 0);
   let verifiedLabel = $derived(`${verifiedCount} file${verifiedCount === 1 ? '' : 's'} verified`);
+  let alertCount = $derived((status?.alerts ?? 0) + (status?.pausedReason ? 1 : 0));
   let title = $derived(current === 'add' ? 'Add NAS' : current === 'manual' ? 'Other WebDAV' :
     allPages.find(page => page.id === current)?.label ?? 'Files');
   let query = $derived(search.trim().toLocaleLowerCase());
@@ -73,6 +77,12 @@
     return true;
   }));
 
+  // A new folder, search or filter starts from the top again.
+  $effect.pre(() => {
+    void visibleEntries;
+    rows = rowStep;
+  });
+
   const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   const quantity = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
   const date = (seconds: number | null) => seconds === null ? '—' : dateFormat.format(seconds * 1000);
@@ -85,6 +95,9 @@
     }
     return '—';
   }
+
+  const files = (count: number) => `${count} file${count === 1 ? '' : 's'}`;
+  const notBackedUp = (count: number) => `${files(count)} ${count === 1 ? 'was' : 'were'} not backed up.`;
 
   function message(reason: unknown) {
     return typeof reason === 'string' ? reason : 'OpenNAS could not complete this request.';
@@ -221,6 +234,7 @@
     status = null;
     host = connection.host;
     pinned = connection.pinned;
+    notice = connection.notice ?? '';
     if (showFiles) navigate('files');
     await Promise.all([loadFolder([]), refreshStatus()]);
   }
@@ -248,12 +262,12 @@
   const addFiles = () => perform(async () => {
     try {
       const added = await api.chooseFiles();
-      const files = (count: number) => `${count} file${count === 1 ? '' : 's'}`;
       notice = [
         added.queued && `${files(added.queued)} added to the backup queue.`,
         added.waiting && `${files(added.waiting)} not queued yet. Run the backup queue when your NAS is reachable.`,
         added.alreadyBackedUp && `${files(added.alreadyBackedUp)} already backed up.`,
-        added.missingFromNas && `${files(added.missingFromNas)} backed up before, but no longer on the NAS. To back up again, add a renamed copy.`,
+        added.replacedOnNas && `${files(added.replacedOnNas)} backed up before, but the NAS now has a different file under that name. To back up again, add a renamed copy.`,
+        added.unchecked && `${files(added.unchecked)} backed up before, but OpenNAS couldn’t check that the NAS still has ${added.unchecked === 1 ? 'it' : 'them'}. Add again when your NAS is reachable.`,
       ].filter(Boolean).join(' ');
     } finally {
       await refreshStatus();
@@ -263,10 +277,17 @@
     running = true;
     const timer = setInterval(() => void refreshStatus(), 1000);
     try {
-      const stopped = await api.run(resume);
-      if (stopped) notice = 'Backup run paused. Run the queue again to continue.';
+      const result = await api.run(resume);
+      if (result.stopped) notice = 'Backup run paused. Run the queue again to continue.';
       if (current === 'backup') await loadVerified(0);
       if (current === 'files') await loadFolder(location);
+      await refreshStatus();
+      // Loading a folder clears the last error, so this comes last.
+      if (!result.stopped && result.notBackedUp) {
+        const next = status?.pausedReason ? `Backups are paused · ${status.pausedReason}` :
+          'Check that your NAS is on and reachable, then run the backup queue again.';
+        error = `${notBackedUp(result.notBackedUp)} ${next}`;
+      }
     } finally {
       clearInterval(timer);
       running = false;
@@ -322,7 +343,7 @@
     OpenNAS
   </div>
   <label class="search"><span aria-hidden="true">⌕</span><input type="search" aria-label="Search the open folder and workspace" placeholder="Search this folder and workspace" bind:value={search} disabled={!host || current === 'add' || current === 'manual'}></label>
-  <button class="button" disabled={!host || pairingBusy} onclick={() => navigate('notifications')}>Notifications{status?.pausedReason ? ' · 1' : ''}</button>
+  <button class="button" disabled={!host || pairingBusy} onclick={() => navigate('notifications')}>Notifications{alertCount ? ` · ${alertCount}` : ''}</button>
 </header>
 
 <div class="workspace">
@@ -369,8 +390,11 @@
             {/each}
             <button class="refresh" onclick={() => loadFolder(location)} disabled={loading}>Refresh</button>
           </div>
-          {#if listing?.truncated || listing?.skippedInvalid}
-            <p class="message">The server returned an incomplete listing. {listing.skippedInvalid || ''} {listing.skippedInvalid ? 'invalid entries omitted.' : ''}</p>
+          {#if listing?.truncated}
+            <p class="message">This folder is too big to list in full. Showing {quantity.format(entries.length)} of its items. Other files, and possibly folders, are missing here. Search covers only what is shown. To reach the rest, move some items into subfolders on your NAS.</p>
+          {/if}
+          {#if listing?.skippedInvalid}
+            <p class="message">{quantity.format(listing.skippedInvalid)} {listing.skippedInvalid === 1 ? 'item has a name' : 'items have names'} OpenNAS can’t use and {listing.skippedInvalid === 1 ? 'isn’t' : 'aren’t'} shown.</p>
           {/if}
           {#if listing?.duplicates}
             <p class="message">Conflicting server entries omitted: {listing.duplicates}</p>
@@ -379,7 +403,7 @@
             <table aria-label="Files in the current folder">
               <thead><tr><th scope="col">Name</th><th scope="col">Size</th><th scope="col">Modified</th></tr></thead>
               <tbody>
-                {#each visibleEntries as entry (entry.href)}
+                {#each visibleEntries.slice(0, rows) as entry (entry.href)}
                   <tr class:active={selected?.href === entry.href}>
                     <td><button class="file" aria-pressed={entry.directory ? undefined : selected?.href === entry.href} onclick={() => openEntry(entry)}><span class:folder={entry.directory} class="file-icon" aria-hidden="true"></span>{entry.name}</button></td>
                     <td>{size(entry.bytes)}</td><td>{date(entry.modifiedAt)}</td>
@@ -387,6 +411,9 @@
                 {/each}
               </tbody>
             </table>
+            {#if visibleEntries.length > rows}
+              <div class="actions more"><button class="button" onclick={() => { rows += rowStep; }}>Show more</button><span class="muted">{quantity.format(rows)} of {quantity.format(visibleEntries.length)} shown. Search looks through all of them.</span></div>
+            {/if}
           {:else}
             <p class="empty">{loading ? 'Loading files…' : query ? 'No matching files in this folder.' : 'No files to show in this folder.'}</p>
           {/if}
@@ -435,11 +462,12 @@
           <div class="panel"><h2>{host}</h2><p class="online">Connected via HTTPS</p><div class="actions"><button class="button" onclick={() => navigate('files')}>Browse files</button><button class="button" onclick={() => navigate('storage')}>Storage</button></div></div>
         {/if}
         {#if current === 'notifications'}
-          <div class="panel"><h2>Backup alerts</h2><p>{status?.pausedReason ? `Backup paused · ${status.pausedReason}` : 'No backup alerts.'}</p>{#if status?.pausedReason}<button class="button" onclick={() => navigate('tasks')}>Open Task Manager</button>{/if}</div>
+          <div class="panel"><h2>Backup alerts</h2>{#if status?.pausedReason}<p>Backup paused · {status.pausedReason}</p>{/if}{#if status?.alerts}<p>{notBackedUp(status.alerts)} Run the backup queue to try again.</p>{/if}{#if !alertCount}<p>No backup alerts.</p>{:else}<button class="button" onclick={() => navigate('tasks')}>Open Task Manager</button>{/if}</div>
         {:else}
           <div class="panel">
             <div class="row"><h2>Backup activity</h2><button class="button" onclick={refreshStatus}>Refresh</button></div>
             {#if status?.pausedReason}<p class="message">Backup paused · {status.pausedReason}</p>{/if}
+            {#if status?.alerts && !running && !error}<p class="message">{notBackedUp(status.alerts)}</p>{/if}
             {#if status?.counts.length}
               <dl class="counts">{#each status.counts as [state, count] (state)}<div><dt>{state}</dt><dd>{count}</dd></div>{/each}</dl>
             {:else}<p>No backup activity yet.</p>{/if}

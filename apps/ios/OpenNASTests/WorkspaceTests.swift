@@ -83,12 +83,24 @@ import Testing
 @Test func backedUpCountUsesOnlyVerifiedState() {
     let status = BackupStatus(snapshot: FfiStatus(
         countsByState: ["queued": 3, "transferring": 4, "uploaded": 7, "verifying": 11, "verified": 2],
-        backedUp: 23, pausedReason: nil
+        backedUp: 23, pausedReason: nil, notBackedUp: 0
     ))
+    #expect(status.failureMessage == nil)
     #expect(status.backedUp == 2)
     #expect(status.count(.uploaded) == 7)
     #expect(status.count(.verifying) == 11)
     #expect(status.count(.failed) == 0)
+}
+
+@Test func stoppedItemsAreReportedAsNotBackedUp() {
+    func message(_ count: UInt64) -> String? {
+        BackupStatus(snapshot: FfiStatus(
+            countsByState: [:], backedUp: 0, pausedReason: nil, notBackedUp: count
+        )).failureMessage
+    }
+    #expect(message(0) == nil)
+    #expect(message(1) == "1 item was not backed up.")
+    #expect(message(12) == "12 items were not backed up.")
 }
 
 @Test func scannerFeedsEachResourcesChunksInOrder() async throws {

@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+mod companion;
 mod error;
 mod item;
 mod lease;
@@ -24,10 +25,11 @@ use rusqlite::{
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+pub use companion::Companion;
 pub use error::StoreError;
 pub use item::{
     ClaimExecutor, Executor, ExternalOutcome, ItemRecord, NewItem, Page, RecoveryReport,
-    SanitizedErrorMessage, TempCleanup, TransitionPatch,
+    SanitizedErrorMessage, TempCleanup, TransitionPatch, split_file_source,
 };
 use item::{ITEM_COLUMNS, error_kind_name, is_temp_path, parse_error_kind, timestamp};
 use lease::{Lease, check_lease};
@@ -779,6 +781,37 @@ impl Store {
         )
     }
 
+    /// Items an error stopped that a later run tries again by itself.
+    pub fn count_stopped(&self) -> Result<u64, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT count(*) FROM items WHERE state = 'interrupted'
+                OR (state IN ('uploaded', 'verifying') AND last_error_kind IS NOT NULL)",
+            [],
+            |row| row.get(0),
+        )?;
+        count.try_into().map_err(|_| StoreError::Corrupt)
+    }
+
+    /// Every failed item, oldest first.
+    pub fn failed_items(&self) -> Result<Vec<ItemRecord>, StoreError> {
+        select_items(
+            &self.conn,
+            "WHERE state = 'failed' ORDER BY created_at, id",
+            [],
+        )
+    }
+
+    /// Local files with the same content as a failed one that are queued, in
+    /// progress or verified.
+    pub fn live_twins_of_failed(&self) -> Result<Vec<ItemRecord>, StoreError> {
+        select_items(
+            &self.conn,
+            "WHERE source_kind = 'file' AND state NOT IN ('failed', 'cancelled')
+             AND local_sha256 IN (SELECT local_sha256 FROM items WHERE state = 'failed')",
+            [],
+        )
+    }
+
     pub fn ready_items(
         &self,
         state: BackupState,
@@ -845,6 +878,39 @@ impl Store {
             .optional()?)
     }
 
+    /// The newest record of a source version, counting the times it was added again.
+    pub fn find_latest_by_source(
+        &self,
+        source_kind: &str,
+        source_id: &str,
+        hash: ContentHash,
+    ) -> Result<Option<ItemRecord>, StoreError> {
+        let found = self.find_repeats(source_kind, source_id, hash)?;
+        Ok(found.into_iter().max_by_key(ItemRecord::repeats))
+    }
+
+    /// Every record of a source version. There is one for each time the user added it
+    /// after its backup went missing. `source_id` has no repeat number.
+    pub fn find_repeats(
+        &self,
+        source_kind: &str,
+        source_id: &str,
+        hash: ContentHash,
+    ) -> Result<Vec<ItemRecord>, StoreError> {
+        select_items(
+            &self.conn,
+            "WHERE source_kind = ?1 AND local_sha256 = ?4
+             AND (source_id = ?2 OR (source_id > ?3 AND source_id < ?5))",
+            params![
+                source_kind,
+                source_id,
+                format!("{source_id}\0"),
+                hash.to_string(),
+                format!("{source_id}\u{1}"),
+            ],
+        )
+    }
+
     /// Local files with this content that are queued, in progress or verified.
     pub fn live_files_with_hash(&self, hash: ContentHash) -> Result<Vec<ItemRecord>, StoreError> {
         select_items(
@@ -852,6 +918,17 @@ impl Store {
             "WHERE source_kind = 'file' AND local_sha256 = ?1
              AND state NOT IN ('failed', 'cancelled')",
             [hash.to_string()],
+        )
+    }
+
+    /// Local files without a verified backup that the user hasn't cancelled.
+    pub fn waiting_files(&self) -> Result<Vec<ItemRecord>, StoreError> {
+        select_items(
+            &self.conn,
+            "WHERE source_kind = 'file' AND state NOT IN ('verified', 'cancelled')
+             AND local_sha256 IS NOT NULL AND remote_path IS NOT NULL
+             ORDER BY created_at, id",
+            [],
         )
     }
 

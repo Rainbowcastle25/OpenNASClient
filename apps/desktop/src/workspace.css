@@ -75,6 +75,7 @@ dt { font-size: .77rem; }
 dd { margin-top: 3px; font-weight: 650; font-size: .85rem; }
 .empty { padding: 15px 0; color: var(--muted); }
 .matches, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.more { padding: 12px 6px; }
 .matches { padding: 10px 12px; border-bottom: 1px solid var(--line); }
 .panels { padding: 15px; display: grid; justify-items: start; gap: 10px; }
 .panel { width: 100%; padding: 16px; background: white; border: 1px solid var(--line); border-radius: 8px; }

@@ -12,18 +12,21 @@ use opennas_backup::{
 use opennas_core::{
     ContentHash, ErrorKind, RandomJitter, ServerConfig, SystemClock, state::BackupState,
 };
-use opennas_protocol::{ListOutcome, RemoteEntry, Transport, WebDavTransport};
-use opennas_storage::{Page, Store};
+use opennas_protocol::{
+    ListOutcome, MAX_LISTED_ENTRIES, RemoteEntry, Transport, WebDavTransport, pair,
+};
+use opennas_storage::{Companion, Page, Store};
 use serde::Serialize;
 use tauri::AppHandle;
+use url::Url;
 use uuid::Uuid;
 
 use crate::{
     profile::{Profile, TrustPolicy, server_config},
+    relink,
     secrets::KEYRING_ERROR,
 };
 
-const LIST_LIMIT: usize = 10_000;
 const BACKUP_PAGE_SIZE: u32 = 100;
 type AppResult<T> = Result<T, String>;
 type DesktopEngine = Engine<WebDavTransport, SystemClock, RandomJitter>;
@@ -108,7 +111,6 @@ pub struct Session {
     records: Arc<Mutex<Store>>,
     active_run: Mutex<Option<CancellationToken>>,
     active_download: Mutex<Option<CancellationToken>>,
-    #[cfg(target_os = "android")]
     pub app_dir: PathBuf,
     pub connection: Connection,
     pub companion_account: Option<ContentHash>,
@@ -118,6 +120,8 @@ pub struct Session {
 pub struct Connection {
     host: String,
     pinned: bool,
+    /// What the user should know about files an earlier link left waiting.
+    notice: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -185,6 +189,18 @@ pub struct Status {
     counts: Vec<(&'static str, u64)>,
     verified: u64,
     paused_reason: Option<String>,
+    /// Files an error stopped. They need another run, or the user's attention.
+    alerts: u64,
+}
+
+/// How a run the user started ended.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunResult {
+    /// The user paused it.
+    stopped: bool,
+    /// Files that still have no verified backup.
+    not_backed_up: u64,
 }
 
 /// What happened to the files the user picked.
@@ -194,7 +210,8 @@ pub struct Added {
     queued: usize,
     waiting: usize,
     already_backed_up: usize,
-    missing_from_nas: usize,
+    replaced_on_nas: usize,
+    unchecked: usize,
 }
 
 impl Added {
@@ -203,12 +220,13 @@ impl Added {
             AddedFile::Queued => &mut self.queued,
             AddedFile::Waiting => &mut self.waiting,
             AddedFile::AlreadyBackedUp => &mut self.already_backed_up,
-            AddedFile::MissingFromNas => &mut self.missing_from_nas,
+            AddedFile::ReplacedOnNas => &mut self.replaced_on_nas,
+            AddedFile::Unchecked => &mut self.unchecked,
         } += 1;
     }
 
     pub fn total(&self) -> usize {
-        self.queued + self.waiting + self.already_backed_up + self.missing_from_nas
+        self.queued + self.waiting + self.already_backed_up + self.replaced_on_nas + self.unchecked
     }
 }
 
@@ -219,6 +237,94 @@ pub struct VerifiedFile {
     path: String,
     bytes: u64,
     verified_at: Option<i64>,
+}
+
+/// Queues the files that earlier links to this companion left waiting. A problem
+/// here never keeps the new link from opening. Returns what to tell the user.
+async fn carry_over(
+    app: &AppHandle,
+    device: &relink::Device<'_>,
+    engine: &DesktopEngine,
+    collection: &Url,
+    pin: ContentHash,
+) -> Option<String> {
+    let known = device.read(Store::companion).await.flatten();
+    let id = match known.and_then(|companion| companion.id) {
+        Some(id) => Some(id),
+        // Older versions didn't record it. The certificate alone can still match.
+        None => pair::fetch_companion_id(collection, pin).await.ok(),
+    };
+    let relinked = device
+        .carry_over(
+            engine,
+            Companion { id, pin },
+            Profile::companion_pin,
+            |count| {
+                crate::dialogs::decide(
+                    app,
+                    "Files from an earlier link",
+                    unconfirmed_message(count),
+                    UPLOAD,
+                    KEEP,
+                )
+            },
+        )
+        .await;
+    #[cfg(target_os = "android")]
+    if let Some(copies) = device.copies.clone() {
+        let covered = relinked.covered.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::imports::remove_covered(&copies, &covered);
+        })
+        .await;
+    }
+    carry_notice(&relinked)
+}
+
+const UPLOAD: &str = "Upload here";
+const KEEP: &str = "Keep on device";
+
+fn unconfirmed_message(count: usize) -> String {
+    format!(
+        "{} added under an earlier link. That NAS had the same ID as this one but a different certificate, so OpenNAS can't tell for sure that they are the same.\n\nIf you replaced the certificate, upload them here. If you are not sure, keep them on this device. They then don't upload.\n\nUpload the files here?",
+        waiting_files(count),
+    )
+}
+
+fn waiting_files(count: usize) -> String {
+    if count == 1 {
+        "1 waiting file was".into()
+    } else {
+        format!("{count} waiting files were")
+    }
+}
+
+fn carry_notice(relinked: &relink::Relinked) -> Option<String> {
+    let mut notice = Vec::new();
+    if relinked.queued > 0 {
+        notice.push(format!(
+            "{} moved over from an earlier link. Run the backup queue to upload.",
+            waiting_files(relinked.queued)
+        ));
+    }
+    if relinked.damaged {
+        notice.push("An earlier link's backup list is damaged, so files still waiting in it may not have moved over. If you added files that never finished, add them again.".into());
+    }
+    if relinked.failed {
+        notice.push("OpenNAS could not check whether an earlier link left files waiting. It tries again the next time you connect.".into());
+    }
+    (!notice.is_empty()).then(|| notice.join(" "))
+}
+
+/// Where Android keeps its private copies of picked files. Desktop reads files in place.
+fn copies_dir(app_dir: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    return Some(app_dir.join(crate::imports::DIRECTORY));
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app_dir;
+        None
+    }
 }
 
 impl Session {
@@ -245,11 +351,14 @@ impl Session {
             return Err("The selected NAS account changed after pairing.".into());
         }
         let database_id = profile.id;
+        let companion_pin = match profile.trust {
+            TrustPolicy::CompanionPinned(pin) => Some(pin),
+            TrustPolicy::SystemRoots | TrustPolicy::Pinned(_) => None,
+        };
         let (transport, pinned) = connect_transport(app, config, profile).await?;
         // Android user data may be reached through /data/user/0. The engine requires a symlink-free root.
         #[cfg(target_os = "android")]
         let app_dir = app_dir.canonicalize().map_err(|_| LOCAL_STORE_ERROR)?;
-        #[cfg(target_os = "android")]
         let data_dir = app_dir.clone();
         let (store, records) =
             tokio::task::spawn_blocking(move || open_stores(&app_dir, database_id))
@@ -268,25 +377,42 @@ impl Session {
             engine_config,
         );
         engine.start().await.map_err(engine_error)?;
+        let records = Arc::new(Mutex::new(records));
+        let notice = match companion_pin {
+            Some(pin) => {
+                let device = relink::Device {
+                    app_dir: &data_dir,
+                    account: database_id,
+                    records: &records,
+                    copies: copies_dir(&data_dir),
+                };
+                carry_over(app, &device, &engine, transport.base_url(), pin).await
+            }
+            None => None,
+        };
         #[cfg(target_os = "android")]
-        let records = {
+        {
             let root = data_dir.clone();
+            let records = Arc::clone(&records);
             tokio::task::spawn_blocking(move || {
-                crate::imports::cleanup_after_open(&root, database_id, &records)?;
-                Ok::<_, &'static str>(records)
+                let records = records.lock().map_err(|_| LOCAL_STORE_ERROR)?;
+                crate::imports::cleanup_after_open(&root, database_id, &records)
             })
             .await
-            .map_err(|_| LOCAL_STORE_ERROR)??
-        };
+            .map_err(|_| LOCAL_STORE_ERROR)??;
+        }
         Ok(Self {
             transport,
             engine,
-            records: Arc::new(Mutex::new(records)),
+            records,
             active_run: Mutex::default(),
             active_download: Mutex::default(),
-            #[cfg(target_os = "android")]
             app_dir: data_dir,
-            connection: Connection { host, pinned },
+            connection: Connection {
+                host,
+                pinned,
+                notice,
+            },
             companion_account,
         })
     }
@@ -298,9 +424,9 @@ impl Session {
             if is_internal(&entry.path) {
                 return Err("That collection is reserved for OpenNAS.".into());
             }
-            self.transport.list_entry(&entry, LIST_LIMIT).await
+            self.transport.list_entry(&entry, MAX_LISTED_ENTRIES).await
         } else {
-            self.transport.list_base(LIST_LIMIT).await
+            self.transport.list_base(MAX_LISTED_ENTRIES).await
         };
         outcome
             .map(Listing::from)
@@ -378,6 +504,11 @@ impl Session {
 
     pub async fn status(&self) -> AppResult<Status> {
         let snapshot = self.engine.status().await.map_err(engine_error)?;
+        let unfinished = self
+            .engine
+            .unfinished(copies_dir(&self.app_dir).as_deref())
+            .await
+            .map_err(engine_error)?;
         #[cfg(target_os = "android")]
         self.sweep_imports().await?;
         let mut counts: Vec<_> = snapshot
@@ -390,6 +521,7 @@ impl Session {
             counts,
             verified: snapshot.backed_up(),
             paused_reason: snapshot.paused_reason.map(|reason| format!("{reason:?}")),
+            alerts: unfinished.alerts,
         })
     }
 
@@ -433,7 +565,7 @@ impl Session {
         self.engine.added_file(id).await.map_err(engine_error)
     }
 
-    pub async fn run(&self, resume: bool) -> AppResult<bool> {
+    pub async fn run(&self, resume: bool) -> AppResult<RunResult> {
         let token = CancellationToken::new();
         {
             let mut active = self
@@ -445,17 +577,15 @@ impl Session {
             }
             *active = Some(token.clone());
         }
+        let copies = copies_dir(&self.app_dir);
         let result = async {
             if resume {
                 self.engine.resume().await?;
             }
             // Starting a run is the user's request to try failed files again.
-            #[cfg(target_os = "android")]
-            let copies = Some(self.app_dir.join(crate::imports::DIRECTORY));
-            #[cfg(not(target_os = "android"))]
-            let copies: Option<PathBuf> = None;
             self.engine.retry_failed(copies.as_deref()).await?;
-            self.engine.run_until_idle(token.clone()).await
+            self.engine.run_until_idle(token.clone()).await?;
+            self.engine.unfinished(copies.as_deref()).await
         }
         .await;
         *self
@@ -464,10 +594,13 @@ impl Session {
             .map_err(|_| "The backup run state is unavailable.")? = None;
         #[cfg(target_os = "android")]
         let cleanup = self.sweep_imports().await;
-        result.map_err(engine_error)?;
+        let unfinished = result.map_err(engine_error)?;
         #[cfg(target_os = "android")]
         cleanup?;
-        Ok(token.is_cancelled())
+        Ok(RunResult {
+            stopped: token.is_cancelled(),
+            not_backed_up: unfinished.total,
+        })
     }
 
     #[cfg(target_os = "android")]
@@ -564,6 +697,27 @@ mod tests {
 
     use super::*;
     use crate::profile::account_id;
+
+    #[test]
+    fn carried_files_and_damaged_accounts_are_reported() {
+        let notice = |queued, damaged, failed| {
+            carry_notice(&relink::Relinked {
+                queued,
+                damaged,
+                failed,
+                ..relink::Relinked::default()
+            })
+        };
+        assert_eq!(notice(0, false, false), None);
+        let one = notice(1, false, false).unwrap();
+        assert!(one.starts_with("1 waiting file was moved over"), "{one}");
+        // A later problem doesn't hide what already moved.
+        assert!(notice(1, false, true).unwrap().starts_with(&one));
+        let both = notice(30, true, false).unwrap();
+        assert!(both.starts_with("30 waiting files were moved over"));
+        assert!(both.contains("damaged"));
+        assert!(unconfirmed_message(2).starts_with("2 waiting files were added"));
+    }
 
     #[test]
     fn usernames_at_the_same_collection_never_share_verified_records() {

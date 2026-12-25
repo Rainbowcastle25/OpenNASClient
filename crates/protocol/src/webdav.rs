@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fmt, pin::pin, time::Duration};
+use std::{collections::HashMap, fmt, io, pin::pin, time::Duration};
 
 use futures_util::{StreamExt, TryStreamExt};
 use opennas_core::{Credentials, ErrorKind, RemotePath, ServerConfig};
@@ -9,33 +9,37 @@ use reqwest::{
     redirect, retry,
 };
 use tokio::{
+    io::AsyncBufRead,
     sync::watch,
     time::{sleep, timeout},
 };
+use tokio_util::io::StreamReader;
 use url::Url;
 
 use crate::{
     ByteStream, ListOutcome, MoveOutcome, OwnedRemoteObject, PutCondition, PutOutcome, RemoteEntry,
     Transport, TransportError,
     metadata::{Metadata, parse_etag, parse_length, parse_modified},
-    multistatus::{self, MAX_BODY_BYTES},
+    multistatus::{self, Bounds},
     tls, validated_href,
 };
 
 const PROP_QUERY: &str = r#"<propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/><getetag/><getlastmodified/></prop></propfind>"#;
 
-/// How long a request may make no progress.
+/// How long a request may make no progress, and how much of a listing is read.
 #[derive(Debug, Clone, Copy)]
 struct Limits {
     /// Without a byte moving in either direction.
     idle: Duration,
     /// From the last uploaded byte to the response. The NAS may still be writing to disk.
     response: Duration,
+    listing: Bounds,
 }
 
 const LIMITS: Limits = Limits {
     idle: Duration::from_secs(60),
     response: Duration::from_secs(300),
+    listing: multistatus::LISTING,
 };
 
 #[derive(Clone)]
@@ -167,8 +171,8 @@ impl WebDavTransport {
         };
 
         let mut found = None;
-        let body = read_metadata(response).await?;
-        multistatus::parse(&body, |response| {
+        let body = metadata_body(response);
+        let complete = multistatus::parse(body, multistatus::STAT, |response| {
             let Some(raw_href) = response.href else {
                 return Ok(());
             };
@@ -182,7 +186,11 @@ impl WebDavTransport {
                 found = Some((raw_href, response.metadata, response.status));
             }
             Ok(())
-        })?;
+        })
+        .await?;
+        if !complete {
+            return Err(multistatus::limit_error());
+        }
 
         match found {
             Some((_, _, Some(StatusCode::NOT_FOUND))) => Ok(None),
@@ -199,22 +207,8 @@ impl WebDavTransport {
         if response.status() != StatusCode::MULTI_STATUS {
             return Err(TransportError::status(response.status()));
         }
-        let outcome = match read_metadata(response).await {
-            Ok(body) => parse_listing(&self.base, &url, limit, &body),
-            Err(error) => Err(error),
-        };
-        let outcome = match outcome {
-            Err(error)
-                if error == multistatus::body_limit_error()
-                    || error == multistatus::response_limit_error() =>
-            {
-                return Ok(ListOutcome {
-                    truncated: true,
-                    ..ListOutcome::default()
-                });
-            }
-            result => result?,
-        };
+        let body = metadata_body(response);
+        let outcome = parse_listing(&self.base, &url, limit, self.limits.listing, body).await?;
         if outcome.skipped_invalid != 0 {
             tracing::warn!(
                 skipped_invalid = outcome.skipped_invalid,
@@ -466,21 +460,12 @@ fn header_text(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
     headers.get(name)?.to_str().ok()
 }
 
-async fn read_metadata(mut response: Response) -> Result<Vec<u8>, TransportError> {
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_BODY_BYTES as u64)
-    {
-        return Err(multistatus::body_limit_error());
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(TransportError::request)? {
-        if chunk.len() > MAX_BODY_BYTES - body.len() {
-            return Err(multistatus::body_limit_error());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+fn metadata_body(response: Response) -> impl AsyncBufRead + Unpin + Send {
+    StreamReader::new(Box::pin(
+        response
+            .bytes_stream()
+            .map_err(|error| io::Error::other(TransportError::request(error))),
+    ))
 }
 
 fn same_path(first: &str, second: &str) -> bool {
@@ -488,15 +473,16 @@ fn same_path(first: &str, second: &str) -> bool {
         .eq(percent_decode_str(second.trim_end_matches('/')))
 }
 
-fn parse_listing(
+async fn parse_listing(
     base: &Url,
     dir: &Url,
     limit: usize,
-    body: &[u8],
+    bounds: Bounds,
+    body: impl AsyncBufRead + Unpin,
 ) -> Result<ListOutcome, TransportError> {
     let mut outcome = ListOutcome::default();
     let mut first_by_href = HashMap::new();
-    multistatus::parse(body, |response| {
+    let complete = multistatus::parse(body, bounds, |response| {
         let Some(raw_href) = response.href else {
             outcome.skipped_invalid += 1;
             return Ok(());
@@ -533,11 +519,17 @@ fn parse_listing(
             }
         }
         Ok(())
-    })?;
+    })
+    .await?;
     // The XML parser bounds the total response count. Apply the caller's limit
     // after deduplication so repeated hrefs cannot displace distinct entries.
-    outcome.truncated = outcome.entries.len() > limit;
-    outcome.entries.truncate(limit);
+    let over_limit = outcome.entries.len() > limit;
+    outcome.truncated = !complete || over_limit;
+    if over_limit {
+        // Without its subfolders, everything below them would be out of reach.
+        outcome.entries.sort_by_key(|entry| !entry.is_dir);
+        outcome.entries.truncate(limit);
+    }
     Ok(outcome)
 }
 
@@ -547,8 +539,29 @@ mod upload_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
+mod listing_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod test_server;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
+    use futures_util::FutureExt;
+
     use super::*;
+
+    fn parse_listing(
+        base: &Url,
+        dir: &Url,
+        limit: usize,
+        body: &[u8],
+    ) -> Result<ListOutcome, TransportError> {
+        super::parse_listing(base, dir, limit, multistatus::LISTING, body)
+            .now_or_never()
+            .unwrap()
+    }
 
     #[test]
     fn f8_listing_indicates_that_valid_children_exceed_the_limit() {
