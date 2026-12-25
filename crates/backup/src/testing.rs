@@ -156,6 +156,20 @@ impl FakeTransport {
         }
     }
 
+    /// The contents of every file whose href contains `part`.
+    pub fn files(&self, part: &str) -> Vec<Bytes> {
+        let state = self.state.lock().unwrap();
+        state
+            .objects
+            .iter()
+            .filter(|(href, _)| href.contains(part))
+            .filter_map(|(_, object)| match object {
+                Object::File(bytes) => Some(bytes.clone()),
+                Object::Directory => None,
+            })
+            .collect()
+    }
+
     fn href(&self, path: &RemotePath) -> String {
         path.to_url(&self.base).path().into()
     }

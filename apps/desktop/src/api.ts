@@ -19,6 +19,7 @@ export interface Listing {
 export interface Connection {
   host: string;
   pinned: boolean;
+  notice: string | null;
 }
 
 export interface PairingCompatibility {

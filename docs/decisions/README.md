@@ -17,3 +17,4 @@ Format: Context / Decision / Consequences. Status is one of Proposed, Accepted o
 | [0011](0011-nas-companion-pairing.md) | NAS companion container and device pairing (amends 0003) | Accepted |
 | [0012](0012-android-tauri-shell.md) | Android via the Tauri shell (lifts the Android deferral) | Accepted |
 | [0013](0013-mobile-file-access-and-ios-beta.md) | Open and save NAS files, iOS pairing and TestFlight betas (amends 0011) | Accepted |
+| [0014](0014-carry-waiting-files-to-a-new-link.md) | Carry waiting files over to a new link (extends 0011) | Proposed |

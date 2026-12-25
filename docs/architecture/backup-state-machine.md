@@ -75,6 +75,10 @@ The engine records final-write intent before a MOVE. If the outcome is unknown, 
 - The retained quarantine path and expected local SHA-256 survive requeue, failure and verification. A later quarantine can supersede the retained path after its bytes match the expected hash. An item restore from quarantine also verifies the streamed bytes before publishing. The restore leaves the `Verified` count unchanged.
 - If the write validator is missing or the quarantine MOVE gets 412, the object stays in place. The item records `orphaned_corrupt_path` and charges an integrity attempt if the mismatch has yet to be charged. It re-plans with a suffix while the attempt budget allows. The final charged attempt ends in `Failed(Integrity)`. Unowned verification candidates never qualify for quarantine.
 
+## Moving to a new link
+
+Linking a device to its companion again creates a new account and database. `Engine::carry_over` queues the files that earlier accounts on that same companion still had waiting: every local-file item that isn't `Verified` or `Cancelled`. It is a new `Discovered -> Queued` item in the new database with the same item ID, hash and remote path, and a fresh set of attempts. The old database's items keep their states. An item that is already in the new database, or was verified or cancelled in any earlier one, is skipped, so repeating or interrupting this never uploads a file twice. [ADR-0014](../decisions/0014-carry-waiting-files-to-a-new-link.md) says which accounts count as the same companion.
+
 ## Retry policy (deterministic)
 
 - Error classes: `Transient` (network, timeout, 5xx except 507, 408, 429), `AuthRequired` (401), `Forbidden` (403, permanent), `StorageFull` (507 / ENOSPC), `Conflict` (412 / 409), `Integrity` (hash mismatch), `SourceChanged`, `Permanent` (anything else 4xx, malformed responses).

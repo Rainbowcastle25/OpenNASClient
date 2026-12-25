@@ -51,6 +51,7 @@ These are binding interface contracts for the Phase 1–2 tasks. Signatures are 
 - Schema v7 stores the optional platform source locator with the item and tracks whether an external claim was submitted. Existing active external claims migrate as submitted because earlier clients could already have handed them to the OS.
 - Schema v5 adds a destination fingerprint to `store_identity`. A pre-v5 store adopts the destination used at its first successful binding.
 - Schema v6 renames the old quarantine field to `quarantine_intent_path`, preserving pending moves and their attempt charges. It adds `quarantine_path` and `quarantine_sha256` for retained copies. The stored digest is the expected local hash.
+- Schema v8 adds the companion ID and certificate to `store_identity`, and the `earlier_links` table with the user's answers about earlier accounts (ADR-0014). It changes no existing row.
 - `Store::transition_guarded(expected: &ItemRecord, to, patch: TransitionPatch) -> Result<ItemRecord, StoreError>`:
   1. It validates `expected.state.can_transition_to(to)` and checks engine ownership in the `IMMEDIATE` transaction.
   2. It runs an `UPDATE` comparing the ID, expected state and claim generation, plus the OS job ID for external work. Zero rows gives `StoreError::Conflict { actual }`.

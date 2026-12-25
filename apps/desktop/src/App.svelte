@@ -234,6 +234,7 @@
     status = null;
     host = connection.host;
     pinned = connection.pinned;
+    notice = connection.notice ?? '';
     if (showFiles) navigate('files');
     await Promise.all([loadFolder([]), refreshStatus()]);
   }

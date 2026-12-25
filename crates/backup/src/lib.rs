@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod carry;
 mod download;
 mod engine;
 mod external;
@@ -23,6 +24,7 @@ use opennas_storage::StoreError;
 pub use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub use carry::{CarriedOver, SameCompanion, same_companion};
 pub use download::{download_entry, is_internal};
 pub use engine::{AddedFile, Engine, EngineConfig, PrehashedAsset};
 pub use external::{ExternalReporter, TransferPlan};

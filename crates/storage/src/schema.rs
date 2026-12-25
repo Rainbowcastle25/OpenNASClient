@@ -4,7 +4,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::StoreError;
 
-pub(crate) const SCHEMA_VERSION: i64 = 7;
+pub(crate) const SCHEMA_VERSION: i64 = 8;
 const MIGRATIONS: &[&str] = &[
     include_str!("schema_v1.sql"),
     include_str!("schema_v2.sql"),
@@ -13,6 +13,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v5.sql"),
     include_str!("schema_v6.sql"),
     include_str!("schema_v7.sql"),
+    include_str!("schema_v8.sql"),
 ];
 
 pub(crate) fn initialize(conn: &mut Connection, in_memory: bool) -> Result<(), StoreError> {
@@ -133,7 +134,7 @@ fn migrate(tx: Transaction<'_>, version: i64) -> Result<(), StoreError> {
 fn validate_schema(tx: &Transaction<'_>) -> Result<(), StoreError> {
     let objects: u32 = tx.query_row(
         "SELECT count(*) FROM sqlite_schema WHERE
-            (type = 'table' AND name IN ('items', 'item_events', 'queue_state', 'external_jobs', 'store_identity', 'engine_lease', 'temp_cleanup'))
+            (type = 'table' AND name IN ('items', 'item_events', 'queue_state', 'external_jobs', 'store_identity', 'engine_lease', 'temp_cleanup', 'earlier_links'))
             OR (type = 'index' AND name IN ('items_live_remote_path', 'items_state_created', 'items_live_temp_path'))
             OR (type = 'trigger' AND name IN ('item_events_no_update', 'item_events_no_delete'))",
         [],
@@ -146,7 +147,7 @@ fn validate_schema(tx: &Transaction<'_>) -> Result<(), StoreError> {
         [],
         |row| row.get(0),
     )?;
-    if objects != 12 || !queue_row {
+    if objects != 13 || !queue_row {
         return Err(StoreError::InvalidSchema);
     }
     Ok(())

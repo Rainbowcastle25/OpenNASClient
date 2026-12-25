@@ -87,6 +87,15 @@ fn sweep_superseded(root: &Path, records: &Store) -> Result<(), StoreError> {
     }
 }
 
+/// Removes private copies an earlier link left behind, once another copy of the
+/// same file is verified on that NAS. One that can't be removed now is found
+/// again at the next connection.
+pub fn remove_covered(root: &Path, covered: &[ItemRecord]) {
+    for record in covered {
+        let _ = delete_verified_copy(root, record);
+    }
+}
+
 pub fn cleanup_after_open(
     app_dir: &Path,
     database_id: ContentHash,
@@ -382,6 +391,26 @@ mod tests {
         assert!(!superseded.exists());
         assert!(needed.exists());
         assert!(picked_later.exists());
+    }
+
+    #[test]
+    fn covered_copies_are_removed_but_files_outside_the_import_folder_never_are() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(DIRECTORY);
+        let mut store = Store::open(temp.path().join("earlier.sqlite3")).unwrap();
+        store.acquire_engine_lease(Uuid::new_v4()).unwrap();
+        let imported = root.join(Uuid::new_v4().to_string());
+        let picked = temp.path().join(Uuid::new_v4().to_string());
+        let copy = private_copy(&imported, "video.mp4");
+        let original = private_copy(&picked, "original.mp4");
+        let covered = [
+            plan(&mut store, &imported, "video.mp4"),
+            plan(&mut store, &picked, "original.mp4"),
+        ];
+        remove_covered(&root, &covered);
+        assert!(!copy.exists());
+        assert!(!imported.exists());
+        assert!(original.exists());
     }
 
     #[test]

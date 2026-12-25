@@ -213,6 +213,27 @@ async fn fetches_info_and_claims_an_account_over_pinned_https() {
 }
 
 #[tokio::test]
+async fn a_linked_collection_reports_its_companion_id_only_over_its_pin() {
+    let mut server = Fixture::start(|path| match path {
+        "/pair/v1/info" => json_response(StatusCode::OK, info()),
+        _ => json_response(StatusCode::NOT_FOUND, ()),
+    })
+    .await;
+    let collection = server.link.origin.join("/dav/Test%20Share/").unwrap();
+    assert_eq!(
+        fetch_companion_id(&collection, server.link.leaf_sha256).await,
+        Ok(COMPANION_ID)
+    );
+    let request = server.request().await;
+    assert_eq!(request.uri(), "/pair/v1/info");
+    assert!(request.headers().get(header::AUTHORIZATION).is_none());
+    assert_eq!(
+        fetch_companion_id(&collection, ContentHash::from_bytes([0; 32])).await,
+        Err(PairError::CertificateMismatch)
+    );
+}
+
+#[tokio::test]
 async fn wrong_pin_prevents_sending_the_claim_body() {
     let mut server = Fixture::start(|_| json_response(StatusCode::CREATED, claim_response())).await;
     server.link.leaf_sha256 = ContentHash::from_bytes([0; 32]);
@@ -268,7 +289,7 @@ async fn counts_chunked_bytes_at_and_beyond_the_limit_without_content_length() {
         })
         .await;
 
-        let response = pinned_client(&server.link)
+        let response = pinned_client(server.link.leaf_sha256)
             .unwrap()
             .get(server.link.origin.clone())
             .send()
