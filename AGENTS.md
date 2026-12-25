@@ -1,80 +1,51 @@
-# AGENTS.md: OpenNAS Client
+# OpenNAS Client
 
-These rules apply to every agent working in this repository. Use the owner's current global policy for model selection, review depth and usage limits. Keep the project gates below.
+A privacy-first, open-source client that backs up photos, videos and files to a user-owned NAS over WebDAV/HTTPS, and proves each copy arrived. Rust engine, Tauri desktop app, SwiftUI iOS app, and the `opennas-companion` NAS container (pairing and WebDAV).
 
-## Objective
-Build a privacy-first, open-source NAS client that does verifiable photo, video and file backup to a user-owned NAS over WebDAV/HTTPS. Initial targets are Linux and Windows (Tauri 2), iOS/iPadOS (SwiftUI), and the `opennas-companion` NAS container (pairing + Apache WebDAV, ADR-0011). Android, macOS packaging, SMB/SFTP, a custom file API and AI features are **deferred**. Do not scaffold them.
+[ROADMAP.md](ROADMAP.md) says which platforms and features are in scope and which are deferred. Don't scaffold deferred ones. [TASKS.md](TASKS.md) holds task briefs, and [PROGRESS.md](PROGRESS.md) records gate evidence. Both are long: search for your task or gate and read only that section.
 
-## Required reading
-- `docs/architecture/overview.md`: layers, crate responsibilities, executors
-- `docs/architecture/backup-state-machine.md`: states, transitions, recovery, ownership rule
-- `docs/security/threat-model.md`
-- `docs/decisions/`: the ADRs. Don't contradict an Accepted ADR. Propose a superseding ADR instead.
-- `TASKS.md` (your task brief), `PROGRESS.md`, `ROADMAP.md`
+Read before changing the engine: [overview](docs/architecture/overview.md), [backup state machine](docs/architecture/backup-state-machine.md), [threat model](docs/security/threat-model.md). Don't contradict an accepted [ADR](docs/decisions/); propose one that supersedes it, and get the reviewer's approval before building on it.
 
-## Phase gates (never bypass)
-Phase 0 → **Gate A** (Rust infra) → Phase 1–2 engine → **Gate B** (full integration suite 100% green, no ignored/skipped tests) → Phase 3 platform apps → **Gate C** → Phase 4 companion + pairing → **Gate P** (pairing E2E green) → Gate D (physical device and real NAS, post-finals). No production UI before Gate B passes.
+## Merging and releases
 
-## Architecture boundaries
-- Dependency direction: `core` ← `protocol`, `storage` ← `backup` ← apps / `mobile-bindings`. `core` has no workspace deps. `protocol` never touches SQLite. `storage` never touches the network. `companion` (the NAS service) depends only on `core`; clients never depend on `companion`.
-- No backup business logic in Swift or TypeScript. UIs call engine APIs.
-- Never pass raw credentials, file descriptors or OS handles across FFI. Pass values and byte chunks.
-- Everything in the platform layer stays native: PhotoKit, Keychain/credential manager, background scheduling.
+Work on a feature branch and open a PR. **Merging to `main` and publishing a public release each need the owner's explicit OK.** Builds for TestFlight and Google Play internal testing don't: upload them when the work is ready to try. Workers never push.
 
-## Security rules (non-negotiable)
-- Never disable TLS validation (`danger_accept_invalid_certs` must not appear anywhere). Never allow `http://`.
-- Never store or log credentials. Wrap them in `Secret<T>`. Sanitize errors before persisting them or showing them in the UI.
-- Never overwrite remote objects. Never delete anything except engine-owned temp or quarantine objects (`OwnedRemoteObject`). Never delete local originals.
-- Validate all untrusted input (server hrefs, XML, filenames, metadata) via typed validators (`RemotePath`, etc.).
-- `unsafe_code = "forbid"`. The only exception is generated UniFFI scaffolding, which needs an ADR.
-- Client apps never expose network services. `opennas-companion` is the project's only network service: LAN-only, HTTPS-only (no HTTP listener), never given the Docker socket, and covered by the threat model (T16–T22). Its pairing and admin code is security-sensitive (Sol High review).
-- Never connect to a real NAS or request personal credentials. Tests use the Docker WebDAV server and the locally built companion on `127.0.0.1` with synthetic credentials only.
-- No custom crypto. SHA-256 comes from `sha2`. TLS comes from `rustls`.
+Never bypass a phase gate. Gate B, the full integration suite passing with nothing skipped, comes before production UI. The reviewer signs off gates.
 
-## Coding conventions
-- Rust 2024 edition, toolchain from `rust-toolchain.toml`. `cargo fmt` is the standard. `cargo clippy --workspace --all-targets -- -D warnings` must be clean.
-- Errors: `thiserror` enums per crate, mapped to `opennas_core::ErrorKind` for retry classification. No `unwrap()`/`expect()` in non-test code unless an invariant is proved in a comment.
-- Logging: `tracing` with structured fields. No `println!` in library code.
-- Small modules, explicit types, no speculative abstraction. Traits only at real seams: `Transport`, `Clock`, `Rng`, the source reader.
-- Stream large data. Never `read_to_end` a user file or response body except bounded metadata responses.
-- Time and randomness are injected (`Clock`, `Rng`) so tests are deterministic.
-- New dependencies need a justification line in the commit or PR (see ADR-0008).
+## Security and data safety
 
-## Testing conventions
-- Unit tests live beside the code. Integration tests live in `tests/integration` (crate `opennas-integration-tests`, not a default member) and need the Docker server: `scripts/webdav-test-env.sh up`.
-- Tests are deterministic. No sleeps for synchronization (use explicit signals). No network beyond 127.0.0.1.
-- Never weaken, skip, `#[ignore]` or `allow-failure` a test to make CI green. Never fabricate results. Report actual command output.
-- Bug fixes come with regression tests.
+- Never disable TLS validation (`danger_accept_invalid_certs` must not appear anywhere) or allow `http://`.
+- Never overwrite a remote object. Delete only engine-owned temp or quarantine objects (`OwnedRemoteObject`). Never delete local originals.
+- Never store or log credentials. Wrap them in `Secret<T>`, and sanitize errors before saving or showing them.
+- Validate server hrefs, XML, filenames and metadata through the typed validators (`RemotePath` and others).
+- `opennas-companion` is the project's only network service: LAN-only, HTTPS-only (no HTTP listener), never given the Docker socket, and covered by the threat model (T16–T22). Client apps never expose one. Changes to its pairing or admin code get the security-level review.
+- Never connect to a real NAS or ask for personal credentials. Tests use the Docker WebDAV server and the locally built companion on `127.0.0.1` with synthetic credentials.
+- No custom crypto (`sha2`, `rustls`). `unsafe` is forbidden except in generated UniFFI scaffolding, which needs an ADR.
 
-## Commands
+## Architecture
+
+- `core` ← `protocol`, `storage` ← `backup` ← apps and `mobile-bindings`. `core` depends on no workspace crate, `protocol` never touches SQLite, and `storage` never touches the network. `companion` depends only on `core`, and clients never depend on it.
+- Backup logic stays in Rust. Swift and TypeScript only call the engine. PhotoKit, credential storage and background scheduling stay native.
+- Pass values and byte chunks across FFI, never raw credentials, file descriptors or OS handles.
+- Stream large data. Never `read_to_end` a user file or an unbounded response.
+- Map errors to `opennas_core::ErrorKind`, which decides retries. Inject time and randomness (`Clock`, `Rng`).
+- A state machine change updates `backup-state-machine.md` and the exhaustive transition test in the same commit.
+- Justify each new dependency in the commit or PR (ADR-0008).
+
+## Checks
+
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --locked                      # default members (unit tests)
-cargo deny check                         # advisories, licenses, sources, bans
-scripts/webdav-test-env.sh up            # start isolated WebDAV (127.0.0.1:8443)
-scripts/webdav-test-env.sh test          # run integration tests against it
+cargo test --locked                  # unit tests only (default members)
+cargo deny check
+scripts/webdav-test-env.sh up        # Docker WebDAV server on 127.0.0.1:8443
+scripts/webdav-test-env.sh test      # integration tests; run for protocol, backup or test-env changes
 scripts/webdav-test-env.sh down
-scripts/companion-test-env.sh test       # build the companion image and run the Gate P pairing suite (127.0.0.1)
+scripts/companion-test-env.sh test   # builds the companion image and runs the Gate P pairing suite
 ```
-If `cargo` complains about no toolchain (mise shims), run it via `mise x rust@1.100.0 -- cargo ...`.
 
-## Definition of done (per task)
-1. Implements the task spec in `TASKS.md` exactly, or documents deviations with reasons.
-2. fmt, clippy, unit tests and cargo-deny pass locally. Integration tests pass if the task touches protocol, backup or the test env.
-3. Docs updated (ADRs, architecture, or `docs/development/`) where behaviour or decisions changed.
-4. `PROGRESS.md` updated with the **actual** commands run and their results (pass/fail counts).
-5. Small, descriptive commits on the task branch. Commit messages end with the attribution line the harness provides.
+If `cargo` reports no toolchain, use `mise x rust@1.100.0 -- cargo ...`.
 
-## Task ownership and review
-
-- One lead owns the task, verification and delivery. Implement directly by default. For independent work, agree on interfaces and file ownership in `TASKS.md` first. Use at most two workers and one writer per crate.
-- A handoff points to the task ID, scope, invariants, checks and exclusions. Workers report changed files, results, deviations and blockers. They never push or start delegates. Changes to rules, ADRs or the threat model require an explicit task. Codex workers must avoid shell commands containing `rm`.
-- Review the completed batch under the owner's policy. For code, get independent review of state transitions, races, data loss, auth, paths, recovery and complexity where relevant. Fix confirmed defects with regression tests. The reviewer named in that policy does the architecture review and phase gate sign-off.
-- Record task completion in `TASKS.md` and verification and gate status in `PROGRESS.md`. If blocked, preserve unfinished work and identify the next safe step.
-
-## Modifying architecture
-Write or supersede an ADR first, and get the reviewer's approval before implementing. Changes to the state machine need an updated `backup-state-machine.md` and an updated exhaustive transition test in the same commit.
-
-## Git and remote
-Work on feature branches. Opus may push feature branches and open PRs for hosted CI. Other leads need explicit owner permission to publish. Workers never push. **Merging to `main` and publishing releases each require the owner's explicit OK.**
+- Never weaken, skip, `#[ignore]` or allow-fail a test to get CI green. Synchronize with explicit signals, not sleeps.
+- When a gate or milestone is verified, record the actual commands and pass/fail counts in `PROGRESS.md`, never expected results. Everything else goes in the commit and PR description.
