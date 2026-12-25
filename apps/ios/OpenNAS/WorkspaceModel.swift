@@ -52,6 +52,7 @@ final class WorkspaceModel {
     @ObservationIgnored var isActive = false
 
     var canReadPhotos: Bool { permission == .authorized || permission == .limited }
+    var canBackUpPhotos: Bool { destination?.allowsBackgroundUploads ?? true }
 
     func launchUploadSession() {
         uploads.reconnect(onCompletion: {
@@ -103,6 +104,42 @@ final class WorkspaceModel {
         }
     }
 
+    /// Links a companion the user just confirmed.
+    func link(_ inspection: PairingInspection, deviceName: String) async -> Bool {
+        guard !working else { return false }
+        working = true
+        defer { finishWork() }
+        message = nil
+        do {
+            let shared = try SharedStorage()
+            let secret = try DeviceSecret.generate()
+            let paired = try await inspection.claim(deviceName: deviceName, secret: secret)
+            let next: NASAccount
+            do {
+                next = try NASAccount(address: paired.baseUrl, username: paired.username,
+                                      pinnedSHA256: paired.pinnedSha256)
+                // The NAS already lists this device. Keep its login before anything else can fail.
+                try KeychainStore(account: next).save(
+                    NASCredentials(username: paired.username, password: secret)
+                )
+                try shared.select(next)
+            } catch {
+                message = "This device's login could not be saved. Revoke it on the NAS, then link again."
+                return false
+            }
+            let engine = try await loadEngine(try shared.forAccount(next.id), account: next)
+            status = BackupStatus(snapshot: try await engine.status())
+            unreadable = 0
+            return true
+        } catch FfiError.Operation(kind: _, message: let reason) {
+            message = reason
+            return false
+        } catch {
+            message = Self.safeMessage(error)
+            return false
+        }
+    }
+
     func activate() async {
         permission = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         _ = await maintain(verify: true, fill: true)
@@ -114,7 +151,7 @@ final class WorkspaceModel {
     }
 
     func run() {
-        guard scanTask == nil, !working, canReadPhotos, engine != nil else { return }
+        guard scanTask == nil, !working, canReadPhotos, canBackUpPhotos, engine != nil else { return }
         scanTask = Task {
             defer { scanTask = nil }
             await scanAndQueue()
@@ -191,7 +228,7 @@ final class WorkspaceModel {
     }
 
     private func scanAndQueue() async {
-        guard let engine, let account, !working else { return }
+        guard let engine, let account, account.destination.allowsBackgroundUploads, !working else { return }
         working = true
         unreadable = 0
         message = nil
@@ -237,7 +274,7 @@ final class WorkspaceModel {
             engine: engine, account: account, storage: storage, shared: shared,
             allowReadback: verify, redirected: showRedirectAlert
         )
-        let canFill = fill && queueEnabled && canReadPhotos
+        let canFill = fill && queueEnabled && canReadPhotos && account.destination.allowsBackgroundUploads
         let photoKit = canFill ? PhotoUploadAvailability.enable(for: account.destination)
                               : PhotoUploadAvailability.isEnabled(for: account.destination)
         let backlog = try await uploads.photoBacklog(

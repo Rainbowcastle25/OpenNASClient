@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod download;
 mod engine;
 mod external;
 mod local;
@@ -22,6 +23,7 @@ use opennas_storage::StoreError;
 pub use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub use download::{download_entry, is_internal};
 pub use engine::{Engine, EngineConfig, PrehashedAsset};
 pub use external::{ExternalReporter, TransferPlan};
 pub use restore::{

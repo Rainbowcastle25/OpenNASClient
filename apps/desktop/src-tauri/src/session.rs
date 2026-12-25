@@ -7,9 +7,10 @@ use futures_util::TryStreamExt;
 use imagesize::ImageType;
 use opennas_backup::{
     BackupError, CancellationToken, Engine, EngineConfig, RestoreRequest, RestoreSelection,
+    download_entry, is_internal,
 };
 use opennas_core::{
-    ContentHash, RandomJitter, RemotePath, ServerConfig, SystemClock, state::BackupState,
+    ContentHash, ErrorKind, RandomJitter, ServerConfig, SystemClock, state::BackupState,
 };
 use opennas_protocol::{ListOutcome, RemoteEntry, Transport, WebDavTransport};
 use opennas_storage::{Page, Store};
@@ -37,6 +38,20 @@ fn engine_error(error: BackupError) -> String {
         }
         BackupError::Transport(error) => error.message.to_string(),
         _ => format!("The backup operation ended with {:?}.", error.kind()),
+    }
+}
+
+fn download_error(error: BackupError) -> String {
+    match error.kind() {
+        ErrorKind::Cancelled => "Download cancelled.".into(),
+        ErrorKind::NotFound => "That file is no longer on the NAS.".into(),
+        ErrorKind::StorageFull => "This device is out of space.".into(),
+        ErrorKind::Integrity => "The download was incomplete. Try again.".into(),
+        ErrorKind::InvalidInput => "That item can't be downloaded.".into(),
+        _ => match error {
+            BackupError::Transport(error) => error.message.to_string(),
+            _ => "OpenNAS could not save the download.".into(),
+        },
     }
 }
 
@@ -92,6 +107,7 @@ pub struct Session {
     engine: DesktopEngine,
     records: Arc<Mutex<Store>>,
     active_run: Mutex<Option<CancellationToken>>,
+    active_download: Mutex<Option<CancellationToken>>,
     #[cfg(target_os = "android")]
     pub app_dir: PathBuf,
     pub connection: Connection,
@@ -157,12 +173,6 @@ impl From<ListOutcome> for Listing {
             truncated: outcome.truncated,
         }
     }
-}
-
-fn is_internal(path: &RemotePath) -> bool {
-    path.segments()
-        .first()
-        .is_some_and(|segment| segment.as_str().eq_ignore_ascii_case(".opennas"))
 }
 
 fn time_stamp(value: time::OffsetDateTime) -> i64 {
@@ -248,6 +258,7 @@ impl Session {
             engine,
             records: Arc::new(Mutex::new(records)),
             active_run: Mutex::default(),
+            active_download: Mutex::default(),
             #[cfg(target_os = "android")]
             app_dir: data_dir,
             connection: Connection { host, pinned },
@@ -309,6 +320,35 @@ impl Session {
             preview.extend_from_slice(&chunk);
         }
         crate::preview::preview_image(preview, format)
+    }
+
+    /// Saves one listed file under a free name in `destination`, a folder chosen by the host.
+    pub async fn download(&self, href: String, destination: PathBuf) -> AppResult<PathBuf> {
+        const STATE_ERROR: &str = "The download state is unavailable.";
+        let entry = RemoteEntry::from_href(self.transport.base_url(), href)
+            .map_err(|_| "That file path is invalid.")?;
+        let token = CancellationToken::new();
+        {
+            let mut active = self.active_download.lock().map_err(|_| STATE_ERROR)?;
+            if active.is_some() {
+                return Err("Wait for the current download to finish.".into());
+            }
+            *active = Some(token.clone());
+        }
+        let result = download_entry(&self.transport, &entry, destination, &token).await;
+        *self.active_download.lock().map_err(|_| STATE_ERROR)? = None;
+        result.map_err(download_error)
+    }
+
+    pub fn cancel_download(&self) -> AppResult<()> {
+        let active = self
+            .active_download
+            .lock()
+            .map_err(|_| "The download state is unavailable.")?;
+        if let Some(token) = active.as_ref() {
+            token.cancel();
+        }
+        Ok(())
     }
 
     pub async fn status(&self) -> AppResult<Status> {
@@ -486,6 +526,7 @@ impl Session {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use opennas_core::RemotePath;
     use opennas_storage::{ClaimExecutor, NewItem, TransitionPatch};
     use time::OffsetDateTime;
 

@@ -1,4 +1,5 @@
 import Photos
+import QuickLook
 import SwiftUI
 import UIKit
 
@@ -105,7 +106,8 @@ struct WorkspaceView: View {
             }
         } detail: {
             if destination == .files, let inspected {
-                FileInspector(file: inspected) { destination = .backup }
+                FileInspector(file: inspected, engine: model.engine) { destination = .backup }
+                    .id(inspected.href)
             } else {
                 ContentUnavailableView("File inspector", systemImage: "doc")
             }
@@ -138,7 +140,7 @@ struct WorkspaceView: View {
                 case .folder(let folder):
                     folderList(folder, open: openInStack)
                 case .file(let file):
-                    FileInspector(file: file) { path = [.destination(.backup)] }
+                    FileInspector(file: file, engine: model.engine) { path = [.destination(.backup)] }
                 }
             }
         }
@@ -259,18 +261,70 @@ private struct FolderList: View {
 
 private struct FileInspector: View {
     let file: FfiDirectoryEntry
+    let engine: MobileEngine?
     let findBackups: () -> Void
+
+    @State private var download: Task<Void, Never>?
+    @State private var opened: URL?
+    @State private var saving: URL?
+    @State private var choosingPlace = false
+    @State private var note: String?
 
     var body: some View {
         List {
-            LabeledContent("Path", value: file.path)
-            if let bytes = file.bytes { LabeledContent("Size", value: fileSize(bytes)) }
-            if let modified = file.modifiedAt {
-                LabeledContent("Modified", value: Date(timeIntervalSince1970: Double(modified)).formatted())
+            Section {
+                LabeledContent("Path", value: file.path)
+                if let bytes = file.bytes { LabeledContent("Size", value: fileSize(bytes)) }
+                if let modified = file.modifiedAt {
+                    LabeledContent("Modified", value: Date(timeIntervalSince1970: Double(modified)).formatted())
+                }
             }
-            Button("Find verified backups", systemImage: "magnifyingglass", action: findBackups)
+            Section {
+                if download != nil {
+                    ProgressView("Downloading")
+                    Button("Cancel", systemImage: "xmark", role: .cancel) { download?.cancel() }
+                } else {
+                    Button("Open", systemImage: "eye") { start { opened = $0 } }
+                    Button("Save a copy", systemImage: "square.and.arrow.down") {
+                        start { saving = $0; choosingPlace = true }
+                    }
+                    Button("Find verified backups", systemImage: "magnifyingglass", action: findBackups)
+                }
+            } footer: {
+                if let note { Text(note) }
+            }
+            .disabled(engine == nil)
         }
         .navigationTitle(file.name)
+        .quickLookPreview($opened)
+        .fileMover(isPresented: $choosingPlace, file: saving) { result in
+            if case .success = result { note = "Saved a copy." } else { note = "The copy could not be saved." }
+            saving = nil
+        }
+        .onDisappear { download?.cancel() }
+    }
+
+    private func start(_ show: @escaping @MainActor (URL) -> Void) {
+        guard download == nil, let engine else { return }
+        note = nil
+        download = Task { @MainActor in
+            defer { download = nil }
+            let cancellation = DownloadCancellation()
+            do {
+                // Only the most recently opened file stays on the device.
+                OpenedFiles.clear()
+                let folder = try OpenedFiles.newFolder()
+                let path = try await withTaskCancellationHandler {
+                    try await engine.downloadFile(href: file.href, destDir: folder.path, cancellation: cancellation)
+                } onCancel: {
+                    cancellation.cancel()
+                }
+                try Task.checkCancellation()
+                show(URL(fileURLWithPath: path))
+            } catch {
+                if !Task.isCancelled { note = OpenedFiles.message(error) }
+            }
+        }
     }
 }
 
@@ -279,12 +333,36 @@ private struct ConnectionView: View {
     @State private var address = ""
     @State private var username = ""
     @State private var password = ""
+    @State private var inspection: PairingInspection?
+    @State private var confirming = false
+    @State private var checking = false
+    @State private var deviceName = UIDevice.current.model
+
+    private var linked: NASDestination? { model.destination.flatMap { $0.pinnedSHA256 == nil ? nil : $0 } }
+    private var manual: NASDestination? { model.destination.flatMap { $0.pinnedSHA256 == nil ? $0 : nil } }
 
     var body: some View {
         Form {
             Section {
-                if let destination = model.destination {
-                    LabeledContent("WebDAV collection", value: destination.endpoint.absoluteString)
+                if let linked {
+                    LabeledContent("Linked NAS", value: linked.endpoint.host() ?? linked.endpoint.absoluteString)
+                }
+                if checking {
+                    ProgressView("Checking link")
+                } else {
+                    PasteButton(payloadType: String.self) { links in
+                        Task { @MainActor in await inspect(links.first ?? "") }
+                    }
+                    .disabled(model.working)
+                }
+            } header: {
+                Text("OpenNAS companion")
+            } footer: {
+                Text("On your NAS, open the companion and choose Link device. Copy the link, then paste it here.")
+            }
+            Section("Other WebDAV") {
+                if let manual {
+                    LabeledContent("WebDAV collection", value: manual.endpoint.absoluteString)
                 } else {
                     TextField("HTTPS WebDAV collection", text: $address)
                         .keyboardType(.URL)
@@ -298,20 +376,45 @@ private struct ConnectionView: View {
                     .autocorrectionDisabled()
                 SecureField("Password", text: $password)
                     .textContentType(.password)
-            }
-            Button(model.destination == nil ? "Connect" : "Update credentials") {
-                Task {
-                    let endpoint = model.destination?.endpoint.absoluteString ?? address
-                    if await model.connect(address: endpoint, username: username, password: password) {
-                        password = ""
-                        username = ""
+                Button(manual == nil ? "Connect" : "Update credentials") {
+                    Task {
+                        let endpoint = manual?.endpoint.absoluteString ?? address
+                        if await model.connect(address: endpoint, username: username, password: password) {
+                            password = ""
+                            username = ""
+                        }
                     }
                 }
+                .disabled(model.working || username.isEmpty || password.isEmpty || (manual == nil && address.isEmpty))
             }
-            .disabled(model.working || username.isEmpty || password.isEmpty || (model.destination == nil && address.isEmpty))
         }
         .navigationTitle("Connection")
+        .alert("Link this NAS?", isPresented: $confirming, presenting: inspection) { inspection in
+            if inspection.summary().updateMessage == nil {
+                TextField("Name for this device", text: $deviceName)
+                Button("Link") { Task { _ = await model.link(inspection, deviceName: deviceName) } }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { inspection in
+            let nas = inspection.summary()
+            Text(nas.updateMessage
+                ?? "\u{2068}\(nas.name)\u{2069} at \(nas.host). Certificate begins \(nas.fingerprintPrefix).")
+        }
         .onDisappear { password = "" }
+    }
+
+    @MainActor
+    private func inspect(_ link: String) async {
+        checking = true
+        defer { checking = false }
+        do {
+            inspection = try await inspectPairingLink(link: link)
+            confirming = true
+        } catch FfiError.Operation(kind: _, message: let reason) {
+            model.message = reason
+        } catch {
+            model.message = WorkspaceModel.safeMessage(error)
+        }
     }
 }
 
@@ -332,6 +435,10 @@ private struct PhotosBackupView: View {
                     }
                 default: EmptyView()
                 }
+                if !model.canBackUpPhotos {
+                    Text("Photo backup isn’t available with a linked NAS yet. iOS uploads photos in the background and can’t check the companion’s certificate.")
+                        .foregroundStyle(.secondary)
+                }
                 if model.unreadable > 0 {
                     LabeledContent("Resources that couldn’t be scanned", value: model.unreadable.formatted())
                 }
@@ -351,7 +458,7 @@ private struct PhotosBackupView: View {
                 }
                 if model.working { ProgressView("Working") }
                 Button(model.queueEnabled ? "Scan library" : "Run backup", systemImage: "play") { model.run() }
-                    .disabled(model.working || !model.canReadPhotos || model.engine == nil)
+                    .disabled(model.working || !model.canReadPhotos || !model.canBackUpPhotos || model.engine == nil)
                 if model.queueEnabled {
                     Button("Pause backup queue", systemImage: "pause") { model.pause() }
                 }

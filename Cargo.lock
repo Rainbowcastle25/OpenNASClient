@@ -3303,7 +3303,7 @@ dependencies = [
 
 [[package]]
 name = "opennas-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clipboard-win",
  "futures-util",
@@ -3361,12 +3361,13 @@ dependencies = [
 
 [[package]]
 name = "opennas-mobile"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "opennas-backup",
  "opennas-core",
  "opennas-protocol",
  "opennas-storage",
+ "rand 0.10.4",
  "tempfile",
  "thiserror 2.0.21",
  "time",

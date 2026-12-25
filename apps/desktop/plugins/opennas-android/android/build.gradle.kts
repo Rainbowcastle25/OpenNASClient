@@ -28,5 +28,7 @@ kotlin {
 
 dependencies {
     implementation(project(":tauri-android"))
+    // FileProvider, to open a NAS file in another app (ADR-0013).
+    implementation("androidx.core:core:1.13.1")
     androidTestImplementation("androidx.test:runner:1.7.0")
 }
