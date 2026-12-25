@@ -9,6 +9,8 @@ on:
       - 'Cargo.*'
       - 'rust-toolchain.toml'
       - 'scripts/build-ios-bindings.sh'
+      - 'scripts/archive-ios.sh'
+      - 'scripts/ios-privacy-check.sh'
       - '.github/workflows/ios.yml'
   pull_request:
     paths:
@@ -17,6 +19,8 @@ on:
       - 'Cargo.*'
       - 'rust-toolchain.toml'
       - 'scripts/build-ios-bindings.sh'
+      - 'scripts/archive-ios.sh'
+      - 'scripts/ios-privacy-check.sh'
       - '.github/workflows/ios.yml'
   workflow_dispatch:
 
@@ -53,6 +57,8 @@ jobs:
       - name: Generate Xcode project
         env:
           IOS_BINDINGS_DIR: ${{ steps.bindings.outputs.bindings_dir }}
+          # Keep the background-upload extension compiling.
+          OPENNAS_BACKGROUND_EXTENSION: 'YES'
         run: apps/ios/generate-project.sh "$IOS_BINDINGS_DIR"
       - name: Select an iPhone simulator
         id: simulator
@@ -76,3 +82,18 @@ jobs:
             -destination "platform=iOS Simulator,id=$IOS_SIMULATOR_UDID" \
             -parallel-testing-enabled NO \
             CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= test
+
+  # The same unsigned archive that ios-release.yml signs and uploads.
+  release-archive:
+    runs-on: macos-26
+    timeout-minutes: 40
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - run: brew install xcodegen
+      - run: scripts/archive-ios.sh

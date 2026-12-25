@@ -1,9 +1,10 @@
 # Builds a signed Android App Bundle for Google Play and, when a Play
 # service-account key is set, releases it to the internal testing track only.
-# Everything secret lives in the `android-release` environment:
-#   OPENNAS_UPLOAD_KEYSTORE_BASE64    the Play upload keystore, base64-encoded
-#   OPENNAS_UPLOAD_KEYSTORE_PASSWORD  its password (also the key password)
-#   PLAY_SERVICE_ACCOUNT_JSON         the Play service-account key (optional)
+# Everything secret lives in the `android-beta` environment:
+#   ANDROID_KEYSTORE_BASE64    the Play upload keystore, base64-encoded
+#   ANDROID_KEYSTORE_PASSWORD  its password (also the key password)
+#   PLAY_SERVICE_ACCOUNT_JSON  the Play service-account key (optional)
+# The environment and secret names match the owner's other apps.
 # Without the keystore the job skips the build. Without the Play key it builds
 # and keeps the bundle as an artifact. See docs/release/google-play.md.
 name: Android release
@@ -25,7 +26,7 @@ jobs:
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    environment: android-release
+    environment: android-beta
     defaults:
       run:
         shell: bash
@@ -33,13 +34,13 @@ jobs:
       - name: Check for the upload keystore
         id: secrets
         env:
-          OPENNAS_UPLOAD_KEYSTORE_BASE64: ${{ secrets.OPENNAS_UPLOAD_KEYSTORE_BASE64 }}
-          OPENNAS_UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.OPENNAS_UPLOAD_KEYSTORE_PASSWORD }}
+          OPENNAS_UPLOAD_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          OPENNAS_UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           if [ -n "$OPENNAS_UPLOAD_KEYSTORE_BASE64" ] && [ -n "$OPENNAS_UPLOAD_KEYSTORE_PASSWORD" ]; then
             echo "keystore=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::The android-release environment has no upload keystore, so no bundle was built."
+            echo "::notice::The android-beta environment has no upload keystore, so no bundle was built."
           fi
 
       # No caches: a signing job should only run code from this commit.
@@ -83,9 +84,9 @@ jobs:
           gradle_id=$(sed -n 's/^ *applicationId = "\([^"]*\)".*/\1/p' apps/desktop/src-tauri/gen/android/app/build.gradle.kts)
           [ "$identifier" = "$gradle_id" ] || { echo "::error::tauri.conf.json identifier ($identifier) and Android applicationId ($gradle_id) differ"; exit 1; }
           version=$(jq -er .version apps/desktop/src-tauri/tauri.conf.json)
-          # Play needs a higher versionCode for every upload. 0.1.0 was 1000,
-          # and run numbers only grow, so CI builds start above it.
-          version_code=$((1000 + GITHUB_RUN_NUMBER))
+          # Play needs a higher versionCode for every upload. The first manual
+          # upload, 0.2.0, is 2000, and run numbers only grow.
+          version_code=$((2000 + GITHUB_RUN_NUMBER))
           {
             echo "package=$identifier"
             echo "version-code=$version_code"
@@ -108,7 +109,7 @@ jobs:
       - name: Decode upload keystore
         if: steps.secrets.outputs.keystore == 'true'
         env:
-          OPENNAS_UPLOAD_KEYSTORE_BASE64: ${{ secrets.OPENNAS_UPLOAD_KEYSTORE_BASE64 }}
+          OPENNAS_UPLOAD_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           # RUNNER_TEMP is outside the checkout and is wiped after the job.
           keystore="$RUNNER_TEMP/upload-keystore.jks"
@@ -119,7 +120,7 @@ jobs:
         if: steps.secrets.outputs.keystore == 'true'
         working-directory: apps/desktop
         env:
-          OPENNAS_UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.OPENNAS_UPLOAD_KEYSTORE_PASSWORD }}
+          OPENNAS_UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           VERSION_CODE: ${{ steps.app.outputs.version-code }}
         run: |
           config=$(jq -nc --argjson code "$VERSION_CODE" '{bundle: {android: {versionCode: $code}}}')
@@ -128,7 +129,7 @@ jobs:
       - name: Verify signature
         if: steps.secrets.outputs.keystore == 'true'
         env:
-          OPENNAS_UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.OPENNAS_UPLOAD_KEYSTORE_PASSWORD }}
+          OPENNAS_UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           LC_ALL: C.UTF-8
         run: |
           aab=apps/desktop/src-tauri/gen/android/app/build/outputs/bundle/universalRelease/app-universal-release.aab
@@ -169,7 +170,7 @@ jobs:
           PACKAGE: ${{ steps.app.outputs.package }}
         run: |
           if [ -z "$PLAY_SERVICE_ACCOUNT_JSON" ]; then
-            echo "::notice::PLAY_SERVICE_ACCOUNT_JSON is not set in the android-release environment, so the bundle was not sent to Google Play."
+            echo "::notice::PLAY_SERVICE_ACCOUNT_JSON is not set in the android-beta environment, so the bundle was not sent to Google Play."
             exit 0
           fi
           key="$RUNNER_TEMP/play-service-account.json"
