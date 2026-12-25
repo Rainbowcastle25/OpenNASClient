@@ -598,3 +598,20 @@ The new test for an oversized answer to a single-object lookup fails when the ch
 | `cargo clippy --target aarch64-linux-android -p opennas-desktop --lib -- -D warnings` | Passed. |
 
 Not verified: the three-button question on a phone, on Linux or on Windows, and the Swift wording change (not compiled).
+
+### Review round 2 fixes (Opus)
+
+The second review of 6d08557 confirmed the round 1 fixes and found two more problems in the relinking.
+
+**Reproduced with a failing test before the fix**
+- A file whose backup was deleted from the NAS, or that was cancelled, and that the user added again under the next link didn't move to the link after that (0 of 1 moved, both variants).
+- An earlier database that another process kept locked was left out without an error, so the files it had settled no longer counted.
+
+| Check (at 95b050c) | Result |
+| --- | --- |
+| `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo deny check` | Passed. |
+| `cargo test --locked` | 247 passed, 0 failed, 0 ignored. |
+| `cargo test --locked -p opennas-desktop` | 36 passed, 0 failed, 0 ignored. |
+| `scripts/webdav-test-env.sh test` | 49 passed, 0 failed, 0 ignored. |
+| `scripts/companion-test-env.sh test` | 16 passed, 0 failed, 0 ignored. |
+| `cargo clippy --locked --target aarch64-linux-android -p opennas-desktop --lib -- -D warnings` | Passed. |
