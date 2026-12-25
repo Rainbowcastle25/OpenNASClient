@@ -615,3 +615,19 @@ The second review of 6d08557 confirmed the round 1 fixes and found two more prob
 | `scripts/webdav-test-env.sh test` | 49 passed, 0 failed, 0 ignored. |
 | `scripts/companion-test-env.sh test` | 16 passed, 0 failed, 0 ignored. |
 | `cargo clippy --locked --target aarch64-linux-android -p opennas-desktop --lib -- -D warnings` | Passed. |
+
+### Review round 3 fix (Opus)
+
+The third review of 3bad075 confirmed the round 2 fixes and found one more problem. This was the last review round, so the fix below had no separate review.
+
+**Reproduced with failing tests before the fix:** a file that was backed up, deleted from the NAS, added again and still waiting was not recognised when the same file was also added under a later link. It moved as a second file (2 instead of 1), or came back after the later backup was deleted on purpose (1 instead of 0). Three tests cover the reviewer's five cases.
+
+| Check (at 3478e82) | Result |
+| --- | --- |
+| `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo deny check` | Passed. |
+| `cargo test --locked` | 247 passed, 0 failed, 0 ignored. |
+| `cargo test --locked -p opennas-desktop` | 40 passed, 0 failed, 0 ignored. |
+| `scripts/webdav-test-env.sh test` | 49 passed, 0 failed, 0 ignored. |
+| `scripts/companion-test-env.sh test` | 16 passed, 0 failed, 0 ignored. |
+| `cargo clippy --locked --target aarch64-linux-android -p opennas-desktop --lib -- -D warnings` | Passed. |
+| `npm run check`, `npm run build` | Passed. |
