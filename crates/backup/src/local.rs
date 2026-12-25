@@ -145,7 +145,7 @@ pub(crate) fn open_root(path: &Path) -> io::Result<Dir> {
 /// Opens a directory inside the app's own container. The iOS sandbox denies
 /// opening the directories above the container, so this can't walk down from
 /// `/`. Only the app can write inside it. The last component can't be a symlink.
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", all(test, target_os = "linux")))]
 fn open_container_root(path: &Path) -> io::Result<Dir> {
     let (true, Some(parent), Some(name)) = (path.is_absolute(), path.parent(), path.file_name())
     else {
