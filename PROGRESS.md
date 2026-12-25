@@ -575,3 +575,26 @@ Follow-up on `release/mobile-ready` (5286c14), on `fix/bug-hunt-4-8`. ADR-0014 i
 | Desktop and Android screens in headless Chromium with a mocked host, 1100x760 and 390x844 | Failed-run message, alert count, big folder with Show more, search and the relink notice worked. No exceptions, no sideways scrolling. |
 
 Not verified: the Swift changes (never compiled, only compared with the generated UniFFI interface), any phone or emulator, the native question about a changed certificate, and a real NAS.
+
+### Review round 1 fixes (Opus)
+
+The first review of fc38de5 asked for changes. ADR-0014 stays Proposed.
+
+**Reproduced with a failing test before the fix**
+- Two failed private copies of one file, plus another file with that name, moved as three items instead of two. A failed copy also stayed behind when its waiting twin had lost its private file.
+- After a certificate replacement, a file that a later link had verified or cancelled was asked about and moved again. All four variants failed: verified and cancelled, each with that later account unconfirmed and declined.
+- A dismissed question was followed by a second one.
+
+The new test for an oversized answer to a single-object lookup fails when the check is switched off.
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo deny check` | Passed. |
+| `cargo test --locked` | 247 passed, 0 failed, 0 ignored. |
+| `cargo test --locked -p opennas-desktop` | 33 passed, 0 failed, 0 ignored. |
+| `scripts/webdav-test-env.sh test` | 49 passed, 0 failed, 0 ignored, after fixing a test. The first run stopped at the big-folder test, which reused a connection just as Apache closed it after 5 idle seconds. The test now opens a new connection for each folder. The `gate_b_faults` binary then passed 14 of 14 runs from fresh containers under the same load. |
+| `scripts/companion-test-env.sh test` | 16 passed, 0 failed, 0 ignored. |
+| `npm run check`, `npm run build` | 0 errors, 0 warnings. |
+| `cargo clippy --target aarch64-linux-android -p opennas-desktop --lib -- -D warnings` | Passed. |
+
+Not verified: the three-button question on a phone, on Linux or on Windows, and the Swift wording change (not compiled).

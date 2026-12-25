@@ -33,7 +33,7 @@ Waiting files must move to the new account when it is the same companion. They m
    - What a damaged account had settled can't be read either. If an older account still lists such a file as waiting, it moves again, and is only verified if it is still on the NAS.
 
 ## Consequences
-- A certificate replacement costs one extra question, and only when files are waiting.
+- A certificate replacement costs one extra question for each earlier account, and only if it still has files waiting.
 - The list of verified backups still starts empty after a new link. The files stay on the NAS.
 - Unfinished temp files of the old link stay in `.opennas/tmp/<old device>/`, because only the store that made them may delete them (ADR-0009).
 - iOS isn't affected. Photo backup is off for linked accounts (ADR-0013), so they have no queue.
