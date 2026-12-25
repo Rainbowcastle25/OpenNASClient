@@ -20,7 +20,7 @@ use pairing::{LinkSummary, PairedSummary, PairingIssue};
 use profile::RememberedCompanion;
 use secrets::KEYRING_ERROR;
 use serde::Deserialize;
-use session::{Connection, Listing, Session, Status, VerifiedFile};
+use session::{Added, Connection, Listing, Session, Status, VerifiedFile};
 use tauri::{
     AppHandle, Manager, State,
     ipc::{InvokeBody, Request, Response},
@@ -235,29 +235,29 @@ async fn verified_files(
 
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
-async fn choose_backup_files(state: State<'_, Workspace>) -> Result<usize, String> {
+async fn choose_backup_files(state: State<'_, Workspace>) -> Result<Added, String> {
     let session = state.session()?;
     let Some(files) = rfd::AsyncFileDialog::new()
         .set_title("Choose files to back up")
         .pick_files()
         .await
     else {
-        return Ok(0);
+        return Ok(Added::default());
     };
-    let mut queued = 0;
+    let mut added = Added::default();
     for file in files {
-        session
+        let file = session
             .enqueue(file.path())
             .await
-            .map_err(|error| format!("{queued} file(s) queued before an error. {error}"))?;
-        queued += 1;
+            .map_err(|error| format!("{} file(s) added before an error. {error}", added.total()))?;
+        added.count(file);
     }
-    Ok(queued)
+    Ok(added)
 }
 
 #[cfg(target_os = "android")]
 #[tauri::command]
-async fn choose_backup_files(app: AppHandle, state: State<'_, Workspace>) -> Result<usize, String> {
+async fn choose_backup_files(app: AppHandle, state: State<'_, Workspace>) -> Result<Added, String> {
     let session = state.session()?;
     let _picker = state
         .file_picker

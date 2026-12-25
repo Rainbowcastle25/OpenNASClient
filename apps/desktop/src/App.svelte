@@ -247,8 +247,13 @@
   const connect = () => perform(() => openConnection(endpoint.trim(), true));
   const addFiles = () => perform(async () => {
     try {
-      const count = await api.chooseFiles();
-      if (count) notice = `${count} file${count === 1 ? '' : 's'} added to the backup queue.`;
+      const added = await api.chooseFiles();
+      const files = (count: number) => `${count} file${count === 1 ? '' : 's'}`;
+      notice = [
+        added.queued && `${files(added.queued)} added to the backup queue.`,
+        added.alreadyBackedUp && `${files(added.alreadyBackedUp)} already backed up.`,
+        added.missingFromNas && `${files(added.missingFromNas)} backed up before, but no longer on the NAS. To back up again, add a renamed copy.`,
+      ].filter(Boolean).join(' ');
     } finally {
       await refreshStatus();
     }
@@ -390,9 +395,6 @@
           {#if selected && (!query || visibleEntries.some(entry => entry.href === selected?.href))}
             <p class="eyebrow">File details</p>
             <h2>{selected.name}</h2>
-            {#if preview}<img src={preview} alt={`Preview of ${selected.name}`} />
-            {:else if previewError}<p class="muted">{previewError}</p>{/if}
-            <dl><div><dt>Path</dt><dd>{selected.path}</dd></div><div><dt>Size</dt><dd>{size(selected.bytes)}</dd></div><div><dt>Modified</dt><dd>{date(selected.modifiedAt)}</dd></div></dl>
             <div class="actions">
               {#if downloading}
                 <span role="status">Downloading {size(selected.bytes)}…</span>
@@ -404,6 +406,9 @@
               {/if}
             </div>
             {#if downloadNote}<p class="message" class:error={downloadFailed} class:good={!downloadFailed} role={downloadFailed ? 'alert' : 'status'}>{downloadNote}</p>{/if}
+            {#if preview}<img src={preview} alt={`Preview of ${selected.name}`} />
+            {:else if previewError}<p class="muted">{previewError}</p>{/if}
+            <dl><div><dt>Path</dt><dd>{selected.path}</dd></div><div><dt>Size</dt><dd>{size(selected.bytes)}</dd></div><div><dt>Modified</dt><dd>{date(selected.modifiedAt)}</dd></div></dl>
           {:else}
             <p class="eyebrow">File details</p>
             <p class="muted">Select a file to inspect it.</p>

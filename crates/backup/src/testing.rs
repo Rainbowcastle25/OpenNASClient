@@ -143,6 +143,12 @@ impl FakeTransport {
         state.objects.insert(href, Object::File(bytes.into()));
     }
 
+    /// Someone deleted the object on the NAS.
+    pub fn remove(&self, path: &RemotePath) {
+        let href = self.href(path);
+        self.state.lock().unwrap().objects.remove(&href);
+    }
+
     pub fn bytes(&self, path: &RemotePath) -> Option<Bytes> {
         match self.state.lock().unwrap().objects.get(&self.href(path)) {
             Some(Object::File(bytes)) => Some(bytes.clone()),

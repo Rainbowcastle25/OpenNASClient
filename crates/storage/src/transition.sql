@@ -29,7 +29,7 @@ UPDATE items SET
     executor = CASE :to WHEN 'queued' THEN NULL WHEN 'transferring' THEN :executor ELSE executor END,
     attempt = CASE
         WHEN :charge_integrity_attempt THEN attempt + 1
-        WHEN :to = 'queued' AND :from = 'failed' THEN 0
+        WHEN :to = 'queued' AND :from IN ('failed', 'cancelled') THEN 0
         WHEN :to = 'queued' AND (
             (:from = 'verifying' AND quarantine_intent_path IS NULL AND :last_error_kind IS NOT 'conflict') OR (
                 :from = 'interrupted' AND last_error_kind NOT IN ('auth_required', 'storage_full', 'conflict', 'cancelled')

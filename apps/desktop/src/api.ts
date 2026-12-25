@@ -46,6 +46,12 @@ export interface Status {
   pausedReason: string | null;
 }
 
+export interface Added {
+  queued: number;
+  alreadyBackedUp: number;
+  missingFromNas: number;
+}
+
 export interface VerifiedFile {
   id: string;
   path: string;
@@ -63,7 +69,7 @@ export const api = {
     invoke<ArrayBuffer | number[]>('preview_file', { href, requestId }),
   status: () => invoke<Status>('backup_status'),
   verified: (offset: number) => invoke<VerifiedFile[]>('verified_files', { offset }),
-  chooseFiles: () => invoke<number>('choose_backup_files'),
+  chooseFiles: () => invoke<Added>('choose_backup_files'),
   run: (resume: boolean) => invoke<boolean>('run_backup', { resume }),
   pause: () => invoke<void>('pause_backup'),
   save: (href: string) => invoke<string | null>('save_remote_file', { href }),

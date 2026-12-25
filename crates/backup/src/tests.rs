@@ -14,8 +14,8 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::{
-    BackupError, CancellationToken, Engine, EngineConfig, ExternalReporter, ItemId, PrehashedAsset,
-    RestoreRequest, RestoreSelection,
+    AddedFile, BackupError, CancellationToken, Engine, EngineConfig, ExternalReporter, ItemId,
+    PrehashedAsset, RestoreRequest, RestoreSelection,
     testing::{FakeTransport, Fault, Gate, Operation},
 };
 
@@ -2019,4 +2019,193 @@ async fn ios_page(engine: &TestEngine, after: Option<ItemId>, limit: u32) -> Vec
         .into_iter()
         .map(|item| item.id)
         .collect()
+}
+
+/// Drives one item to `Failed` the way a NAS that stays unreachable does.
+async fn exhaust_attempts(f: &Fixture, id: ItemId) {
+    for _ in 0..8 {
+        f.dav.inject(
+            Operation::Put,
+            f.dav.calls(Operation::Put).len() + 1,
+            Fault::Error(ErrorKind::Transient),
+        );
+        f.run().await;
+        f.engine.clock.advance(Duration::seconds(3600));
+    }
+    f.run().await;
+    assert_eq!(f.engine.item(id).await.unwrap().state, Failed);
+}
+
+#[tokio::test]
+async fn adding_a_failed_file_again_uploads_it() {
+    let f = Fixture::new().await;
+    let id = f.enqueue("video.mp4", ORIGINAL).await;
+    exhaust_attempts(&f, id).await;
+
+    assert_eq!(f.enqueue("video.mp4", ORIGINAL).await, id);
+    f.run().await;
+    let item = f.engine.item(id).await.unwrap();
+    assert_eq!((item.state, item.attempt), (Verified, 0));
+    assert_eq!(f.dav.bytes(&f.path(id).await).unwrap(), ORIGINAL);
+}
+
+#[tokio::test]
+async fn adding_a_backed_up_file_again_reports_whether_the_nas_still_has_it() {
+    let f = Fixture::new().await;
+    let id = f.enqueue("photo.jpg", ORIGINAL).await;
+    assert_eq!(f.engine.added_file(id).await.unwrap(), AddedFile::Queued);
+    f.run().await;
+    assert_eq!(f.enqueue("photo.jpg", ORIGINAL).await, id);
+    let report = || f.engine.added_file(id);
+    assert_eq!(report().await.unwrap(), AddedFile::AlreadyBackedUp);
+
+    f.dav.remove(&f.path(id).await);
+    assert_eq!(report().await.unwrap(), AddedFile::MissingFromNas);
+    f.dav.inject(
+        Operation::Stat,
+        f.dav.calls(Operation::Stat).len() + 1,
+        Fault::Error(ErrorKind::Transient),
+    );
+    assert_eq!(report().await.unwrap(), AddedFile::AlreadyBackedUp);
+    // The verified record itself never changes.
+    assert_eq!(f.engine.item(id).await.unwrap().state, Verified);
+}
+
+#[tokio::test]
+async fn many_assets_can_share_one_filename_in_a_month() {
+    // iOS names the extra files of every edited photo the same way.
+    let f = Fixture::new().await;
+    let mut paths = std::collections::HashSet::new();
+    for index in 0..150_u32 {
+        let id = f
+            .engine
+            .enqueue_prehashed(
+                PrehashedAsset {
+                    source_kind: "photokit".into(),
+                    source_id: format!("asset-{index}|7|0"),
+                    source_locator: None,
+                    size: 4,
+                    mtime: f.engine.clock.now(),
+                    hash: hash_reader(&index.to_le_bytes()[..], 256).unwrap().0,
+                },
+                "Adjustments.plist",
+            )
+            .await
+            .unwrap_or_else(|error| panic!("asset {index}: {error}"));
+        let path = f.path(id).await.to_string();
+        assert!(path.ends_with(".plist"), "{path}");
+        paths.insert(path);
+    }
+    assert_eq!(paths.len(), 150);
+}
+
+#[tokio::test]
+async fn retry_failed_picks_up_files_that_failed_before_an_app_update() {
+    let f = Fixture::new().await;
+    let failed = f.enqueue("video.mp4", ORIGINAL).await;
+    exhaust_attempts(&f, failed).await;
+    let waiting = f.enqueue("waiting.txt", b"still queued").await;
+    let database = f.database.path().join("state.sqlite");
+    let Fixture {
+        engine,
+        dav,
+        source: _source,
+        database: _database,
+    } = f;
+    drop(engine);
+
+    // A new process opens the store the old one left behind.
+    let engine = Engine::new(
+        Store::open(database).unwrap(),
+        dav.clone(),
+        ManualClock::new(OffsetDateTime::UNIX_EPOCH + Duration::days(1)),
+        ZeroJitter,
+        EngineConfig {
+            device_id: Uuid::nil(),
+            device_label: "test".into(),
+            concurrency: 2,
+        },
+    );
+    engine.recover().await.unwrap();
+    assert_eq!(engine.item(waiting).await.unwrap().state, Queued);
+    assert_eq!(engine.retry_failed().await.unwrap(), 1);
+    engine
+        .run_until_idle(CancellationToken::new())
+        .await
+        .unwrap();
+    for id in [failed, waiting] {
+        assert_eq!(engine.item(id).await.unwrap().state, Verified);
+    }
+    assert_eq!(engine.retry_failed().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn retry_failed_keeps_an_item_whose_partial_upload_cannot_be_deleted_yet() {
+    let f = Fixture::new().await;
+    let first = f.enqueue("first.bin", ORIGINAL).await;
+    let second = f.enqueue("second.bin", ORIGINAL).await;
+    for call in 1..=64 {
+        f.dav
+            .inject(Operation::Delete, call, Fault::Error(ErrorKind::Transient));
+        f.dav
+            .inject(Operation::Put, call, Fault::Error(ErrorKind::Transient));
+    }
+    // The engine cleans up before each retry, so force both straight to Failed.
+    for id in [first, second] {
+        let claimed = f
+            .engine
+            .db(|store| store.claim_engine_files(OffsetDateTime::UNIX_EPOCH, 1))
+            .await
+            .unwrap()
+            .remove(0);
+        assert!([first, second].contains(&claimed.id), "{id}");
+        f.engine.fail(&claimed, ErrorKind::Permanent).await.unwrap();
+    }
+    assert_eq!(f.engine.retry_failed().await.unwrap(), 0);
+    // One refused cleanup is enough to know the NAS isn't taking them.
+    assert_eq!(f.dav.calls(Operation::Delete).len(), 1);
+    for id in [first, second] {
+        let item = f.engine.item(id).await.unwrap();
+        assert_eq!(item.state, Failed);
+        assert!(item.temp_path.is_some());
+    }
+}
+
+#[tokio::test]
+async fn a_photo_scan_retries_failed_items_but_not_cancelled_ones() {
+    let f = Fixture::new().await;
+    let add = |id: &str, at: i64| {
+        f.engine.enqueue_prehashed(
+            PrehashedAsset {
+                source_kind: "photokit".into(),
+                source_id: id.into(),
+                source_locator: Some(format!("locator {at}")),
+                size: ORIGINAL.len() as u64,
+                mtime: OffsetDateTime::from_unix_timestamp(at).unwrap(),
+                hash: hash_reader(ORIGINAL, 256).unwrap().0,
+            },
+            "image.jpg",
+        )
+    };
+    let failed = add("failed", 0).await.unwrap();
+    let cancelled = add("cancelled", 0).await.unwrap();
+    let plan = f.engine.plan_external(failed, "job").await.unwrap();
+    f.engine
+        .mark_submitted("job", plan.claim_generation)
+        .await
+        .unwrap();
+    f.engine
+        .report_external_outcome("job", plan.claim_generation, 403, None)
+        .await
+        .unwrap();
+    assert_eq!(f.engine.item(failed).await.unwrap().state, Failed);
+    f.engine.cancel_item(cancelled).await.unwrap();
+
+    assert_eq!(add("failed", 60).await.unwrap(), failed);
+    assert_eq!(add("cancelled", 60).await.unwrap(), cancelled);
+    let item = f.engine.item(failed).await.unwrap();
+    assert_eq!(item.state, Queued);
+    assert_eq!(item.source_mtime.unix_timestamp(), 60);
+    assert_eq!(item.source_locator.as_deref(), Some("locator 60"));
+    assert_eq!(f.engine.item(cancelled).await.unwrap().state, Cancelled);
 }
