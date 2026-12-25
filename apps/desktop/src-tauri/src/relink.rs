@@ -621,6 +621,99 @@ mod tests {
         assert_eq!(world.stored(), [b"x.txt"]);
     }
 
+    #[tokio::test]
+    async fn a_repeat_and_the_same_file_on_one_certificate_move_as_one() {
+        let world = World::new();
+        waiting_repeat(&world).await;
+        // Link 2 can't read link 1, so the file is added there as well.
+        let busy = rusqlite::Connection::open(database(world.dir.path(), 1)).unwrap();
+        busy.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let second = world.try_connect(2, HERE, None, never).await;
+        assert!(second.relinked.failed);
+        world.add(&second, "docs", "x.txt").await;
+        drop(second);
+        busy.execute_batch("ROLLBACK").unwrap();
+        let third = world.connect(3, HERE, None, never).await;
+        assert_eq!(third.relinked.queued, 1);
+        third.run().await;
+        assert_eq!(world.stored(), [b"x.txt"]);
+    }
+
+    #[tokio::test]
+    async fn a_repeat_moves_even_if_the_clock_was_ahead_at_the_first_backup() {
+        let world = World::new();
+        waiting_repeat(&world).await;
+        let raw = rusqlite::Connection::open(database(world.dir.path(), 1)).unwrap();
+        let changed = raw
+            .execute(
+                "UPDATE items SET verified_at = '2999' || substr(verified_at, 5)
+                 WHERE state = 'verified'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        let second = world.connect(2, HERE, None, never).await;
+        assert!(!second.relinked.damaged);
+        assert_eq!(second.relinked.queued, 1);
+    }
+
+    /// Link 1 has a repeat waiting. Under link 2 the user adds the file and edits it
+    /// before it uploads, so only the edited version is backed up.
+    async fn edited_under_second_link(world: &World) -> PathBuf {
+        waiting_repeat(world).await;
+        let second = world.connect(2, RENEWED, None, |_| None).await;
+        world.add(&second, "docs", "x.txt").await;
+        let path = world.files.path().join("docs/x.txt");
+        fs::write(&path, b"edited").unwrap();
+        second.run().await;
+        second.run().await;
+        assert_eq!(world.stored(), [b"edited"]);
+        path
+    }
+
+    #[tokio::test]
+    async fn a_waiting_version_moves_if_it_was_only_replaced_under_the_new_link() {
+        let world = World::new();
+        let path = edited_under_second_link(&world).await;
+        fs::write(path, b"x.txt").unwrap();
+        let second = world.connect(2, RENEWED, None, |_| Some(true)).await;
+        assert_eq!(second.relinked.queued, 1);
+        second.run().await;
+        assert_eq!(world.stored(), [&b"edited"[..], b"x.txt"]);
+    }
+
+    #[tokio::test]
+    async fn a_moved_file_that_was_edited_is_not_uploaded_again_after_a_new_certificate() {
+        let world = World::new();
+        let first = world.connect(1, HERE, None, never).await;
+        world.add(&first, "docs", "x.txt").await;
+        drop(first);
+        let second = world.connect(2, HERE, None, never).await;
+        assert_eq!(second.relinked.queued, 1);
+        fs::write(world.files.path().join("docs/x.txt"), b"edited").unwrap();
+        second.run().await;
+        second.run().await;
+        assert_eq!(world.stored(), [b"edited"]);
+        drop(second);
+        // Link 1 still lists the first version as waiting.
+        let third = world.connect(3, RENEWED, None, never).await;
+        assert_eq!(third.relinked.queued, 0);
+    }
+
+    #[tokio::test]
+    async fn an_edited_file_is_not_uploaded_again_when_its_old_version_still_waits() {
+        for index in [2, 3] {
+            let world = World::new();
+            edited_under_second_link(&world).await;
+            let link = world.connect(index, RENEWED, None, |_| Some(true)).await;
+            link.run().await;
+            link.run().await;
+            assert_eq!(world.stored(), [b"edited"], "link {index}");
+            let unfinished = link.engine.unfinished(None).await.unwrap();
+            assert_eq!(unfinished.total, 0, "link {index}");
+        }
+    }
+
     /// Repeats, moved items and a cancelled one along a chain of links.
     #[tokio::test]
     async fn a_file_added_again_and_again_moves_only_while_it_waits() {

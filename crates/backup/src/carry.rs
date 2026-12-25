@@ -24,7 +24,7 @@ use opennas_storage::{
 use time::OffsetDateTime;
 
 use crate::{
-    BackupError, Engine,
+    BackupError, Engine, ItemId,
     engine::{has_twin, retry_names, same_file},
     local::LocalSource,
 };
@@ -135,6 +135,9 @@ struct Selection {
     waiting: Vec<ItemRecord>,
     covered: Vec<ItemRecord>,
     unreadable: Vec<PathBuf>,
+    /// How often an earlier account was asked about a request.
+    #[cfg(test)]
+    lookups: usize,
 }
 
 /// An earlier account's open database.
@@ -162,13 +165,24 @@ impl Account {
         }
     }
 
-    /// Whether this request was backed up or cancelled there, itself or by a later
-    /// one for the same version. An older record doesn't count: the user may have
-    /// added the file again since, because its backup was deleted from the NAS.
+    /// Whether this request was dealt with there, itself or by a later one for the
+    /// same version: backed up, cancelled, or replaced because the file changed. An
+    /// older record doesn't count: the user may have added the file again since,
+    /// because its backup was deleted from the NAS.
     fn settled(&mut self, item: &ItemRecord, hash: ContentHash) -> Result<bool, StoreError> {
         let found = self
             .read(|store| store.find_repeats(&item.source_kind, &item.first_source_id(), hash))?;
-        Ok(found.iter().any(|other| settles(other, item)))
+        // An account that has this request itself knows the order without a clock.
+        let ordered = found.iter().any(|other| other.id == item.id);
+        Ok(found
+            .iter()
+            .filter(|other| !ordered || other.repeats() >= item.repeats())
+            .any(|other| {
+                // Moving a version whose file has changed would upload the new one again.
+                let replaced = other.is_replaced_version()
+                    && (other.id == item.id || other.updated_at >= item.created_at);
+                replaced || settles(other, item)
+            }))
     }
 
     /// Whether another private copy of the file was backed up there.
@@ -199,10 +213,9 @@ fn settles(other: &ItemRecord, item: &ItemRecord) -> bool {
 fn is_here(store: &Store, item: &ItemRecord, hash: ContentHash) -> Result<bool, StoreError> {
     let found = store.find_repeats(&item.source_kind, &item.first_source_id(), hash)?;
     Ok(found.iter().any(|other| {
-        !matches!(other.state, Verified | Cancelled)
-            || settles(other, item)
-            // A source ID is unique, so this one has no room for another record.
-            || other.source_id == item.source_id
+        let live = !matches!(other.state, Verified | Cancelled) && !other.is_replaced_version();
+        // A source ID is unique, so this one has no room for another record.
+        live || settles(other, item) || other.source_id == item.source_id
     }))
 }
 
@@ -244,16 +257,34 @@ fn select(
     }
 
     // A chain of links can leave one file waiting in several accounts. It moves once.
-    // Settled requests go first, so that none of them hides a newer one.
+    // Settled requests go first, so that none of them hides a newer one. Copies of one
+    // request share its ID, and old accounts keep them forever, so look each up once.
+    let mut open: HashMap<ItemId, bool> = HashMap::new();
     let mut newest: HashMap<(String, ContentHash), ItemRecord> = HashMap::new();
-    'requests: for item in requests {
+    for item in requests {
         let Some(hash) = item.local_sha256 else {
             continue;
         };
-        for account in &mut accounts {
-            if account.settled(&item, hash)? {
-                continue 'requests;
+        let is_open = match open.get(&item.id) {
+            Some(known) => *known,
+            None => {
+                let mut is_open = !is_here(store, &item, hash)?;
+                for account in &mut accounts {
+                    if !is_open {
+                        break;
+                    }
+                    #[cfg(test)]
+                    {
+                        selection.lookups += 1;
+                    }
+                    is_open = !account.settled(&item, hash)?;
+                }
+                open.insert(item.id, is_open);
+                is_open
             }
+        };
+        if !is_open {
+            continue;
         }
         let key = (item.first_source_id(), hash);
         match newest.get(&key) {
@@ -268,9 +299,6 @@ fn select(
         .collect();
     items.sort_by_key(|(_, item)| (item.state == Failed, item.created_at, item.id));
     for (hash, item) in items {
-        if item.is_replaced_version() || is_here(store, &item, hash)? {
-            continue;
-        }
         if let Some(copies) = copies {
             let here = store.live_files_with_hash(hash)?;
             let verified: Vec<_> = (here.iter())
@@ -346,4 +374,57 @@ fn queue(store: &mut Store, item: ItemRecord, now: OffsetDateTime) -> Result<boo
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use opennas_core::RemotePath;
+    use uuid::Uuid;
+
+    use super::*;
+
+    #[test]
+    fn copies_of_a_request_along_a_chain_are_looked_up_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let id = Uuid::from_u128(1);
+        let open = |name: &str| {
+            let mut store = Store::open(dir.path().join(name)).unwrap();
+            store.acquire_engine_lease(Uuid::new_v4()).unwrap();
+            store
+        };
+        let mut first = open("0");
+        let new = NewItem {
+            id,
+            source_kind: "file".into(),
+            source_id: "/files\0x.txt".into(),
+            source_locator: None,
+            source_size: 1,
+            source_mtime: now,
+            created_at: now,
+        };
+        let mut patch = TransitionPatch::new(now);
+        patch.local_sha256 = Some(ContentHash::from_bytes([1; 32]));
+        patch.remote_path = Some(RemotePath::parse("Files/x.txt").unwrap());
+        first.insert_planned(&new, &patch, None).unwrap();
+        let item = first.get(id).unwrap().unwrap();
+        for name in ["1", "2", "3"] {
+            assert!(queue(&mut open(name), item.clone(), now).unwrap());
+        }
+        let from = || EarlierAccounts {
+            from: ["0", "1", "2", "3"]
+                .map(|name| dir.path().join(name))
+                .into(),
+            evidence: Vec::new(),
+        };
+
+        let mut new_link = open("new");
+        let found = select(&new_link, from(), None).unwrap();
+        assert_eq!((found.waiting.len(), found.lookups), (1, 4));
+        // Once it has moved, no earlier account is asked about it again.
+        assert!(queue(&mut new_link, item, now).unwrap());
+        let found = select(&new_link, from(), None).unwrap();
+        assert_eq!((found.waiting.len(), found.lookups), (0, 0));
+    }
 }
