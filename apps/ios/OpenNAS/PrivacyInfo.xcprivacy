@@ -22,12 +22,12 @@
 			</array>
 		</dict>
 		<dict>
-			<!-- Timers and measuring elapsed time in the Rust runtime. -->
+			<!-- SQLite reads file-system details before it writes the backup database. -->
 			<key>NSPrivacyAccessedAPIType</key>
-			<string>NSPrivacyAccessedAPICategorySystemBootTime</string>
+			<string>NSPrivacyAccessedAPICategoryDiskSpace</string>
 			<key>NSPrivacyAccessedAPITypeReasons</key>
 			<array>
-				<string>35F9.1</string>
+				<string>E174.1</string>
 			</array>
 		</dict>
 	</array>
