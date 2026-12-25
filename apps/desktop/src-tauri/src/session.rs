@@ -346,7 +346,7 @@ impl Accounts<'_> {
 
 fn unconfirmed_message(count: usize) -> String {
     format!(
-        "{} added for this NAS before you linked it again. Its certificate has changed since then, so OpenNAS can't tell for sure that it is the same NAS.\n\nDid you replace the certificate, and should they upload here? If you are not sure, answer no. They then stay on this device and don't upload.",
+        "{} added under an earlier link. That NAS had the same ID as this one but a different certificate, so OpenNAS can't tell for sure that they are the same.\n\nDid you replace the certificate, and should the files upload here? If you are not sure, answer no. They then stay on this device and don't upload.",
         waiting_files(count),
     )
 }
