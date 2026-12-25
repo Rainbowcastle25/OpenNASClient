@@ -1,6 +1,6 @@
 # TASKS
 
-Actionable, self-contained tasks for GPT Sol workers. Opus writes and reviews them. Status values: `todo`, `in-progress (<agent>)`, `review`, `done`, `blocked (<reason>)`.
+Actionable, self-contained tasks. The coder writes and implements them, and the reviewer reviews them; the owner's global policy names the models. Status values: `todo`, `in-progress (<agent>)`, `review`, `done`, `blocked (<reason>)`.
 
 Before starting any task, read `AGENTS.md`.
 

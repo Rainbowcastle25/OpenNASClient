@@ -1,6 +1,6 @@
 # AGENTS.md: OpenNAS Client
 
-Read this first. These rules apply to every agent working in this repo: Opus orchestrator, GPT Sol workers and reviewers.
+These rules apply to every agent working in this repository. Use the owner's current global policy for model selection, review depth and usage limits. Keep the project gates below.
 
 ## Objective
 Build a privacy-first, open-source NAS client that does verifiable photo, video and file backup to a user-owned NAS over WebDAV/HTTPS. Initial targets are Linux and Windows (Tauri 2), iOS/iPadOS (SwiftUI), Android (the Tauri app, ADR-0012), and the `opennas-companion` NAS container (pairing + Apache WebDAV, ADR-0011). Native Android (Kotlin) and background photo backup on Android, macOS packaging, SMB/SFTP, a custom file API and AI features are **deferred**. Do not scaffold them.
@@ -66,20 +66,15 @@ If `cargo` complains about no toolchain (mise shims), run it via `mise x rust@1.
 4. `PROGRESS.md` updated with the **actual** commands run and their results (pass/fail counts).
 5. Small, descriptive commits on the task branch. Commit messages end with the attribution line the harness provides.
 
-## Multi-agent workflow (T3 Code: Opus orchestrator + GPT Sol)
-- **Opus** owns architecture, ADRs, the threat model, task specs in `TASKS.md`, reviews and gate sign-off. It codes directly only for hard architectural pieces or when Sol is blocked after 2 attempts.
-- **GPT Sol** implements tasks from `TASKS.md`, runs every check, and reports real outputs.
-- **Handoff protocol:**
-  1. Opus writes a task in `TASKS.md` with id, scope, files, interfaces, invariants, verification commands and out-of-scope items.
-  2. Opus delegates it (T3 `delegate_task`, Codex `gpt-6.2-sol`). The brief points at the task id. It doesn't restate it.
-  3. Sol works on the current branch, commits, and ends with a report: files changed, commands run with pass/fail output, deviations, open questions.
-  4. Opus reviews the diff with fresh eyes (state transitions, races, data loss, auth/path security, recovery, complexity) and sends verified findings back as a new task. Each fix needs a regression test.
-  5. Opus marks the task done in `TASKS.md` and records the gate status in `PROGRESS.md`.
-- **Codex worker rules:** don't put `rm` in shell commands (use `git rm`, `cargo clean`, or tell Opus). Don't start your own sub-delegates. Don't push to any remote. Don't edit `AGENTS.md`, ADRs or the threat model without an explicit task.
-- Only one worker touches a given crate at a time. Run at most two workers concurrently.
+## Task ownership and review
+
+- One lead owns the task, verification and delivery. Implement directly by default. For independent work, agree on interfaces and file ownership in `TASKS.md` first. Use at most two workers and one writer per crate.
+- A handoff points to the task ID, scope, invariants, checks and exclusions. Workers report changed files, results, deviations and blockers. They never push or start delegates. Changes to rules, ADRs or the threat model require an explicit task. Codex workers must avoid shell commands containing `rm`.
+- Review the completed batch under the owner's policy. For code, get independent review of state transitions, races, data loss, auth, paths, recovery and complexity where relevant. Fix confirmed defects with regression tests. The reviewer named in that policy does the architecture review and phase gate sign-off.
+- Record task completion in `TASKS.md` and verification and gate status in `PROGRESS.md`. If blocked, preserve unfinished work and identify the next safe step.
 
 ## Modifying architecture
-Write or supersede an ADR first, and get Opus review before implementing. Changes to the state machine need an updated `backup-state-machine.md` and an updated exhaustive transition test in the same commit.
+Write or supersede an ADR first, and get the reviewer's approval before implementing. Changes to the state machine need an updated `backup-state-machine.md` and an updated exhaustive transition test in the same commit.
 
 ## Git and remote
-Work on feature branches. Since 2026-12-06 the owner has authorized Opus to push feature branches and open PRs so that hosted CI runs. **Merging to `main` and publishing releases still need the owner's explicit OK.** Workers (Sol) never push.
+Work on feature branches. Opus may push feature branches and open PRs for hosted CI. Other leads need explicit owner permission to publish. Workers never push. **Merging to `main` and publishing releases each require the owner's explicit OK.**

@@ -499,3 +499,18 @@ Emulator system ANR dialogs appeared under host memory pressure and were dismiss
 Sol High approved after three rounds. The Android descriptor tests cover all three transfer findings. The offline policy and its description of retained import copies were checked after the final frontend changes.
 
 Play Console upload, physical ARM64 validation, and reusable app access for Google Play review remain pending.
+
+## 2026-12-18 — Agent workflow documentation
+
+Use the owner's current model policy and keep project architecture, review,
+phase sign-off, push, merge and release permissions explicit. No runtime change.
+
+- `cargo fmt --all --check` passed with Rust 1.100.0 through mise.
+- The initial Clippy run needed the desktop bundle. In `apps/desktop`,
+  `npm ci --no-audit --no-fund`, `npm run check` (zero errors or warnings)
+  and `npm run build` passed. Then
+  `cargo clippy --workspace --all-targets --locked -- -D warnings` passed.
+- `cargo test --locked` passed 141 unit tests and one doctest.
+  `cargo test --locked -p opennas-desktop` passed eight tests.
+- `cargo deny check` passed advisories, bans, licenses and sources with
+  cargo-deny 0.22.3. No protocol, backup or integration fixture changes.
