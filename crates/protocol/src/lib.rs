@@ -32,8 +32,8 @@ pub mod test_util {
     }
 }
 
-/// The most entries to ask a listing for. A folder with more shows its folders
-/// first and says it is incomplete.
+/// The most entries to ask a listing for. Of a folder with more, files are left out
+/// before subfolders, and the listing says it is incomplete.
 pub const MAX_LISTED_ENTRIES: usize = 50_000;
 
 /// An upload source or download body, polled a chunk at a time.
@@ -136,7 +136,8 @@ pub trait Transport: Send + Sync {
     ) -> impl Future<Output = Result<Option<RemoteEntry>, TransportError>> + Send;
 
     /// Return up to `limit` immediate children and count invalid hrefs in the response.
-    /// If there are more, `truncated` is set and folders are kept before files.
+    /// If there are more, `truncated` is set and folders are kept before files. That
+    /// can't include folders after the point where a size bound ended the response.
     fn list(
         &self,
         dir: &RemotePath,

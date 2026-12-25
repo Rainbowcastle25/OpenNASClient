@@ -194,7 +194,7 @@ private struct FolderList: View {
     var body: some View {
         List {
             if let listing, listing.truncated {
-                Label("This folder is too big to list in full. Showing \(listing.entries.count.formatted()) of its items, folders first.", systemImage: "exclamationmark.triangle")
+                Label("This folder is too big to list in full. Showing \(listing.entries.count.formatted()) of its items. Other files, and possibly folders, are missing.", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.secondary)
             }
             if let listing, listing.skippedInvalid > 0 {
