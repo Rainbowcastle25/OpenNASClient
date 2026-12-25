@@ -150,7 +150,8 @@ impl ItemRecord {
         Some(format!("{root}\0{path}\0{next}"))
     }
 
-    pub(crate) fn repeats(&self) -> u32 {
+    /// Its repeat number. Within one account, a higher one was added later.
+    pub fn repeats(&self) -> u32 {
         repeats(&self.source_id)
     }
 
