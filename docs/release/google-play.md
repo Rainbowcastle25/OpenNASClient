@@ -2,9 +2,9 @@
 
 ## First internal release
 
-1. Confirm the owner's permanent package choice, `org.opennas.client`. Merge #7, #8 and #9 in order, checking that each next PR targets `main` and passes checks before merging. #8 includes the root policy used by the app. Open the public policy link below without signing in.
+1. Confirm the owner's permanent package choice, `org.opennas.client`. Merge #7, #8, #9 and #13 in order, checking that each next PR targets `main` and passes checks before merging. #8 includes the root policy used by the app. Open the public policy link below without signing in.
 2. Create the app with the settings below. Complete any account verification and mandatory Play Console declarations. Set the contact email and privacy URL. Use the listing and graphics below when prompted.
-3. Choose **Testing → Internal testing**, set the tester list and create the first release. Enroll in Play App Signing. Upload the verified 0.1.0 AAB (versionCode 1000, SHA-256 `9675a61f3852b07b0da5be3ff655fd2a4c3a3661eff0bab34fb6ddf7c0d22396`) manually. Confirm the package, upload certificate and version before rolling it out. If rebuilding in Actions, configure only the two upload secrets first and use that run's version code and digest instead.
+3. Choose **Testing → Internal testing**, set the tester list and create the first release. Enroll in Play App Signing. Upload the verified 0.2.0 AAB (versionCode 2000, digest in `PROGRESS.md`) manually. Don't use the earlier 0.1.0 bundle, which can't open or save NAS files. Confirm the package, upload certificate and version before rolling it out. If rebuilding in Actions, configure only the two upload secrets first and use that run's version code and digest instead.
 4. Share the opt-in link and run the phone smoke test below. For subsequent automated uploads, finish the environment setup below and add the service account only after the first rollout.
 
 ## Track plan
@@ -14,7 +14,7 @@
 
 ## Release notes (`en-US`)
 
-First Android release. Link your OpenNAS companion, back up files you choose, and restore verified copies to your phone. OpenNAS checks every backup against the original with SHA-256.
+First Android release. Link your OpenNAS companion, open and save the files on your NAS, back up files you choose, and restore verified copies to your phone. OpenNAS checks every backup against the original with SHA-256.
 
 ## App setup (Play Console → Create app)
 - App name: **OpenNAS**
@@ -31,7 +31,7 @@ First Android release. Link your OpenNAS companion, back up files you choose, an
   • Link your NAS in seconds: open the OpenNAS companion on your NAS, tap Link device, copy the link and paste it in the app.
   • Every backup is verified: OpenNAS downloads each uploaded copy and checks its SHA-256 hash before calling it backed up.
   • Nothing is ever overwritten on your NAS, and your local files are never deleted.
-  • Browse your NAS folders and preview photos.
+  • Browse your NAS folders, open files in your other apps, and save copies to your phone.
   • Restore verified files back to your phone.
   • Open source (Apache-2.0). The developer receives no files or analytics. There are no ads.
 
@@ -60,7 +60,8 @@ Use a physical ARM64 Android phone with the Internal testing install and a synth
 2. With the phone connected to the test companion's LAN, choose **Link device** in its admin page. Copy the new link to the phone and choose **Add NAS → Paste link → Link**. Verify the displayed NAS name and certificate fingerprint before confirming.
 3. From **Files → Back up files**, choose a small test file. Run the backup queue if it is idle and wait for the file to show as verified. Compare the SHA-256 of the original and the stored copy.
 4. Open **Backup & Restore**, choose **Restore a copy** for the verified file, and save it under a fresh name. Compare the exported file's SHA-256 with the original.
-5. Force-stop and relaunch OpenNAS. Check that it reconnects. Revoke the test device in the companion and confirm that a new request is denied.
+5. In **Files**, open a folder that was already on the NAS. Choose a PDF or photo and tap **Open**, then go back and tap **Save a copy**. Check that both show the right file.
+6. Force-stop and relaunch OpenNAS. Check that it reconnects. Revoke the test device in the companion and confirm that a new request is denied.
 
 For development without a physical device, `scripts/companion-test-env.sh up` starts a disposable fixture on `127.0.0.1:18443`. Forward that port with `adb -s <emulator> reverse tcp:18443 tcp:18443` and use the generated fixture certificate from `target/companion-test/cert.pem` to reach `/admin/` over verified HTTPS on the host. Stop the fixture and remove the reverse mapping after the test.
 
@@ -90,4 +91,4 @@ For development without a physical device, `scripts/companion-test-env.sh up` st
 - The workflow compares the public policy on `main` against the checkout before signing. It verifies the upload signer, validates the AAB with SHA-256-pinned bundletool 1.18.3, checks the built manifest against the intended package, version and SDKs, and checks all four ABIs and 16 KB alignment. A failure blocks both artifact publication and upload. The job summary includes the bundle digest.
 - An older tag with different policy text will fail this check. Immediately after a policy merge, GitHub may still serve the previous text. Wait a few minutes and verify the public text before retrying.
 - For subsequent uploads, enable the Google Play Android Developer API in the service account's Cloud project. Invite its email in Play Console with app-scoped testing release access only. Add its JSON key to the protected environment. Approve only runs from trusted commits. Start a fresh run for each new upload because rerunning an old job reuses its version code.
-- PRs run separate checks without signing or Play access. Run them locally with `python3 -B scripts/test_play_verify.py`. To repeat the bundle checks from the repository root on Linux with Python 3.11+, Java 21 and binutils, run `python3 scripts/play_verify.py path/to/app.aab --bundletool path/to/bundletool-all-1.18.3.jar --version-code 1000` with the intended version code. Signature verification remains a separate step.
+- PRs run separate checks without signing or Play access. Run them locally with `python3 -B scripts/test_play_verify.py`. To repeat the bundle checks from the repository root on Linux with Python 3.11+, Java 21 and binutils, run `python3 scripts/play_verify.py path/to/app.aab --bundletool path/to/bundletool-all-1.18.3.jar --version-code 2000` with the intended version code. Signature verification remains a separate step.
