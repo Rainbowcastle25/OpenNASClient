@@ -549,3 +549,29 @@ Design: ADR-0013. The usual reviewer model was unavailable, so with the owner's 
 | Signed Play bundle built from e9d8c34 | `scripts/play_verify.py`: `org.opennas.client` 0.2.0 (2000), four ABIs, 16 KB alignment. `jarsigner`: verified, signer matches the upload key. SHA-256 `acb69f02265281c112f4cfe3b8ce23a0ce0a70da0163a8bfa0a59b69a89d42d7`. Kept outside the repo in `~/.local/share/opennas/android/releases/opennas-0.2.0.aab`. |
 
 Not verified: a physical phone, a real NAS, a VPN, a signed iOS build, and how iOS names the extra files of edited photos.
+
+## 2026-12-25 Bug hunt findings 4 to 8, and backing up deleted files again (Opus)
+
+Follow-up on `release/mobile-ready` (5286c14), on `fix/bug-hunt-4-8`. ADR-0014 is proposed and not reviewed yet.
+
+**Reproduced with a failing test before the fix**
+- A run that couldn't reach the NAS reported nothing. The count was written against a stub that returned zero, like the app did. The same tests showed that an old version of an edited file was retried on every run.
+- A folder of 12,001 entries came back empty, and a caller's limit dropped the subfolder.
+- Files waiting under a revoked link stayed behind (0 of 4 moved, against a stub).
+- 30 wrong passwords from one address locked out the owner's browser (429), and so did a restart in the middle. 30 bad claims blocked a valid link (429).
+- A new certificate wasn't valid a day earlier, and a certificate from the future was reported as an invalid pairing response.
+- Adding a file that was deleted from the NAS queued nothing.
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo deny check` | Passed. |
+| `cargo test --locked` | 241 passed, 0 failed, 0 ignored. |
+| `cargo test --locked -p opennas-desktop` | 25 passed, 0 failed, 0 ignored. |
+| `scripts/webdav-test-env.sh test` | 49 passed, 0 failed, 0 ignored. Includes folders of 12,001 and 50,001 entries on Apache. |
+| `scripts/companion-test-env.sh test` | 16 passed, 0 failed, 0 ignored. A first run failed one test, because the new relink test pushed parallel tests over the companion's limit of five unclaimed links. It now runs in the separate `gate_p_phone` binary. |
+| `npm run check`, `npm run build` | 0 errors, 0 warnings. |
+| `cargo clippy --target aarch64-linux-android -p opennas-desktop --lib -- -D warnings` | Passed. |
+| Sign-in through Apache in the companion container, one source address | Strangers got five 401s, then 429, also with the right password. The owner's browser still signed in. The certificate started one day before the container. |
+| Desktop and Android screens in headless Chromium with a mocked host, 1100x760 and 390x844 | Failed-run message, alert count, big folder with Show more, search and the relink notice worked. No exceptions, no sideways scrolling. |
+
+Not verified: the Swift changes (never compiled, only compared with the generated UniFFI interface), any phone or emulator, the native question about a changed certificate, and a real NAS.
