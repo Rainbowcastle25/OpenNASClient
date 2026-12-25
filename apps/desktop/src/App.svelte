@@ -467,7 +467,7 @@
           <div class="panel">
             <div class="row"><h2>Backup activity</h2><button class="button" onclick={refreshStatus}>Refresh</button></div>
             {#if status?.pausedReason}<p class="message">Backup paused · {status.pausedReason}</p>{/if}
-            {#if status?.alerts && !running}<p class="message">{notBackedUp(status.alerts)}</p>{/if}
+            {#if status?.alerts && !running && !error}<p class="message">{notBackedUp(status.alerts)}</p>{/if}
             {#if status?.counts.length}
               <dl class="counts">{#each status.counts as [state, count] (state)}<div><dt>{state}</dt><dd>{count}</dd></div>{/each}</dl>
             {:else}<p>No backup activity yet.</p>{/if}
