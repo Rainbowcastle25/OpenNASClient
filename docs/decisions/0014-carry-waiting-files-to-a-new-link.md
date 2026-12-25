@@ -1,6 +1,6 @@
 # ADR-0014: Carry waiting files over to a new link
 
-Status: Proposed (2026-12-25). Extends ADR-0011. A first review approved the core decision (1 to 3, and never sending the old login) and asked for the clarifications that decisions 2, 5, 6 and 7 now contain.
+Status: Proposed (2026-12-25). Extends ADR-0011. Two reviews approved the core decision (1 to 4, 6, and never sending the old login) and asked for the clarifications that decisions 2, 5, 6 and 7 now contain.
 
 ## Context
 Every link to a companion creates a new device username, and each username has its own local database. Revoking a device, or replacing the companion's certificate, forces a new link (ADR-0011). Files that were still waiting under the old link then never uploaded, and on Android their private copies stayed in app storage.
@@ -23,6 +23,7 @@ Waiting files must move to the new account when it is the same companion. They m
 5. The new account copies items into its own queue. The old database is only read, apart from the usual schema migration when it is opened.
    - Each copy keeps its item ID, content hash and remote path. It moves in one transaction in one database, so a crash leaves it either moved or not. The app looks again at every connection and skips what already moved.
    - An item that was verified or cancelled under any earlier link to this companion ID or certificate isn't moved again. This also holds for accounts the user hasn't confirmed or has declined. Otherwise a file deleted from the NAS on purpose would come back after a certificate replacement.
+   - Such a record blocks only that item, or a request for the same file version made before the record was settled. A file the user added again later, because its backup was deleted, still moves. This compares times from the device's own clock, so a clock that was set wrong can mislead it.
    - If several private Android copies of one file failed, only one moves. A copy that is still waiting goes before a failed one.
    - Because the remote path is kept, an upload that arrived just before the link ended is found there and only verified. Moved files therefore land in the device folder of the old link.
    - A private Android copy is removed only after its file is verified under this link, or under an earlier account that case 1 or the user's answer puts on this companion. An unconfirmed or declined account never causes a removal.
@@ -30,6 +31,7 @@ Waiting files must move to the new account when it is the same companion. They m
 7. If an old database is damaged, the new link still works, and the app says once per account that files waiting there may not have moved.
    - This covers a database that opens but has records that can't be read, whatever its certificate.
    - If a database can't be opened at all, only the certificate saved with its login can tell whose it was. Without that login, or if the certificate changed too, the account may belong to another NAS, and the app says nothing.
+   - A database that is only busy, or that can't be opened because storage is full, isn't damaged. The app then stops, says it couldn't check, and tries again at the next connection.
    - What a damaged account had settled can't be read either. If an older account still lists such a file as waiting, it moves again, and is only verified if it is still on the NAS.
 
 ## Consequences

@@ -200,6 +200,12 @@ fn find(
         }
         let from_login = || saved_pin(id).map(|pin| Companion { id: None, pin });
         let stored = Store::open(&database).and_then(|store| store.companion());
+        // A busy database isn't damaged. Going on without it could bring back a file
+        // that was settled there.
+        let stored = match stored {
+            Err(error) if error.is_temporary() => return Err(io::Error::other(error)),
+            stored => stored,
+        };
         let damaged = stored.is_err();
         let Some(earlier) = stored.unwrap_or_default().or_else(from_login) else {
             continue;
@@ -363,8 +369,20 @@ mod tests {
             }
         }
 
-        /// Connects like the session does. `answer` gets the number of files.
         async fn connect(
+            &self,
+            index: u8,
+            companion: Companion,
+            copies: Option<PathBuf>,
+            answer: impl Fn(usize) -> Option<bool>,
+        ) -> Link {
+            let link = self.try_connect(index, companion, copies, answer).await;
+            assert!(!link.relinked.failed);
+            link
+        }
+
+        /// Connects like the session does. `answer` gets the number of files.
+        async fn try_connect(
             &self,
             index: u8,
             companion: Companion,
@@ -398,7 +416,6 @@ mod tests {
                     },
                 )
                 .await;
-            assert!(!relinked.failed);
             Link {
                 engine,
                 records,
@@ -493,6 +510,70 @@ mod tests {
     #[tokio::test]
     async fn a_cancelled_file_stays_cancelled_when_its_account_is_declined() {
         settled_file_stays_settled(true, true).await;
+    }
+
+    /// Link 1 settles a file. Under link 2 the user adds it again, and it still waits
+    /// there when the device is linked twice more.
+    async fn file_added_again_moves_until_it_is_settled(cancelled: bool) {
+        let world = World::new();
+        let first = world.connect(1, HERE, None, never).await;
+        let id = world.add(&first, "docs", "x.txt").await;
+        if cancelled {
+            first.engine.cancel_item(id).await.unwrap();
+        } else {
+            first.run().await;
+            world.remove_from_nas(&first, id);
+        }
+        drop(first);
+        let second = world.connect(2, HERE, None, never).await;
+        let again = world.add(&second, "docs", "x.txt").await;
+        assert_ne!(again, id);
+        drop(second);
+
+        let third = world.connect(3, HERE, None, never).await;
+        assert_eq!(third.relinked.queued, 1, "cancelled: {cancelled}");
+        third.run().await;
+        assert_eq!(world.stored(), [b"x.txt"]);
+        // Deleting this backup too settles the second request.
+        world.remove_from_nas(&third, again);
+        drop(third);
+        let fourth = world.connect(4, HERE, None, never).await;
+        assert_eq!(fourth.relinked.queued, 0, "cancelled: {cancelled}");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_backup_that_was_added_again_moves_to_a_new_link() {
+        file_added_again_moves_until_it_is_settled(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_file_that_was_added_again_moves_to_a_new_link() {
+        file_added_again_moves_until_it_is_settled(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_busy_account_is_tried_again_and_not_called_damaged() {
+        let world = World::new();
+        let first = world.connect(1, HERE, None, never).await;
+        let id = world.add(&first, "docs", "x.txt").await;
+        drop(first);
+        let second = world.connect(2, HERE, None, never).await;
+        second.run().await;
+        world.remove_from_nas(&second, id);
+        drop(second);
+
+        // Only this account knows that the file was backed up.
+        let busy = rusqlite::Connection::open(database(world.dir.path(), 2)).unwrap();
+        busy.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let third = world.try_connect(3, HERE, None, never).await;
+        assert!(third.relinked.failed);
+        assert!(!third.relinked.damaged);
+        assert_eq!(third.relinked.queued, 0);
+        drop(third);
+        busy.execute_batch("ROLLBACK").unwrap();
+        let third = world.connect(3, HERE, None, never).await;
+        assert!(!third.relinked.damaged);
+        assert_eq!(third.relinked.queued, 0);
     }
 
     #[tokio::test]
