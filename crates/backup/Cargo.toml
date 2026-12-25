@@ -23,6 +23,12 @@ tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
 
+[target.'cfg(target_os = "android")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [features]
 test-util = []
 

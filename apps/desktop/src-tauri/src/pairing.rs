@@ -1,3 +1,4 @@
+#[cfg(any(not(target_os = "android"), test))]
 use std::ffi::OsStr;
 
 use opennas_core::{
@@ -80,6 +81,19 @@ async fn clipboard_link(_app: &AppHandle) -> Result<Secret<String>, PairingIssue
         .await
         .map_err(|_| CLIPBOARD_ERROR)?
         .map_err(|_| CLIPBOARD_ERROR.into())
+}
+
+#[cfg(target_os = "android")]
+async fn clipboard_link(app: &AppHandle) -> Result<Secret<String>, PairingIssue> {
+    use tauri_plugin_opennas_android::OpennasAndroidExt;
+    // The native read waits for the Android UI thread, so keep it off the
+    // async runtime's worker.
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || app.opennas_android().clipboard_text())
+        .await
+        .map_err(|_| CLIPBOARD_ERROR)?
+        .map_err(|_| CLIPBOARD_ERROR)?
+        .ok_or_else(|| CLIPBOARD_ERROR.into())
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -209,6 +223,7 @@ fn display_character(ch: char) -> bool {
         && !matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+#[cfg(any(not(target_os = "android"), test))]
 fn device_name(hostname: Option<&OsStr>) -> String {
     let name: String = hostname
         .and_then(OsStr::to_str)
@@ -226,6 +241,7 @@ fn device_name(hostname: Option<&OsStr>) -> String {
 }
 
 pub async fn confirm_and_claim(
+    app: &AppHandle,
     link: &PairingLink,
 ) -> Result<(PairedSummary, ContentHash), PairingIssue> {
     let client = client_version()?;
@@ -237,17 +253,16 @@ pub async fn confirm_and_claim(
     }
 
     let summary = LinkSummary::new(link, &info, &client);
-    let confirmed = rfd::AsyncMessageDialog::new()
-        .set_title("Link NAS")
-        .set_level(rfd::MessageLevel::Warning)
-        .set_description(format!(
-            "Link this computer to \u{2068}{}\u{2069} at {}? Certificate begins {}.",
-            summary.name, summary.host, summary.fingerprint_prefix,
-        ))
-        .set_buttons(rfd::MessageButtons::YesNo)
-        .show()
-        .await;
-    if confirmed != rfd::MessageDialogResult::Yes {
+    let device = if cfg!(target_os = "android") {
+        "device"
+    } else {
+        "computer"
+    };
+    let message = format!(
+        "Link this {device} to \u{2068}{}\u{2069} at {}? Certificate begins {}.",
+        summary.name, summary.host, summary.fingerprint_prefix,
+    );
+    if !crate::dialogs::confirm(app, "Link NAS", message).await {
         return Err(PairingIssue::Cancelled);
     }
 
@@ -257,10 +272,15 @@ pub async fn confirm_and_claim(
     let platform = Platform::Linux;
     #[cfg(target_os = "windows")]
     let platform = Platform::Windows;
+    // Pairing v1 has no Android platform value. Use a value accepted by existing companions.
+    #[cfg(target_os = "android")]
+    let (platform, label) = (Platform::Linux, "Android device".into());
+    #[cfg(not(target_os = "android"))]
+    let label = device_name(hostname::get().ok().as_deref());
     let request = ClaimRequest {
         v: PAIRING_PROTOCOL_VERSION,
         tok: link.token.clone(),
-        device_name: device_name(hostname::get().ok().as_deref()),
+        device_name: label,
         platform,
         client_version: CLIENT_VERSION.into(),
         secret: DeviceSecret::generate(&mut rng),

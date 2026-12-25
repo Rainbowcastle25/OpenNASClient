@@ -320,9 +320,7 @@ impl RestoreTemp {
         expected: ContentHash,
         cancel: &CancellationToken,
     ) -> Result<(bool, String), BackupError> {
-        self.persist_with(path, expected, cancel, |source, destination, name| {
-            source.hard_link(STAGED_FILE, destination, name)
-        })
+        self.persist_with(path, expected, cancel, publish_noclobber)
     }
 
     fn persist_with(
@@ -363,6 +361,34 @@ impl RestoreTemp {
         let file = open_regular(&self.destination, name)?;
         Ok(hash_reader(file, CHUNK_SIZE)?.0)
     }
+}
+
+/// Publishes the staged file under `name` without replacing anything there.
+///
+/// Android's SELinux policy denies hard links to app processes, so Android
+/// renames with `RENAME_NOREPLACE` instead. Both fail atomically with
+/// `AlreadyExists` when the name is taken, including by a symlink.
+#[cfg(not(target_os = "android"))]
+fn publish_noclobber(staging: &Dir, destination: &Dir, name: &Path) -> io::Result<()> {
+    staging.hard_link(STAGED_FILE, destination, name)
+}
+
+#[cfg(target_os = "android")]
+fn publish_noclobber(staging: &Dir, destination: &Dir, name: &Path) -> io::Result<()> {
+    rename_noreplace(staging, destination, name)
+}
+
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+fn rename_noreplace(staging: &Dir, destination: &Dir, name: &Path) -> io::Result<()> {
+    use rustix::fs::{RenameFlags, renameat_with};
+    renameat_with(
+        staging,
+        STAGED_FILE,
+        destination,
+        name,
+        RenameFlags::NOREPLACE,
+    )
+    .map_err(io::Error::from)
 }
 
 fn same_file(a: &Metadata, b: &Metadata) -> bool {
@@ -444,6 +470,44 @@ mod tests {
         assert_eq!(std::fs::read(mount.join("photo.jpg")).unwrap(), b"verified");
         assert_eq!(mount.read_dir().unwrap().count(), 1);
         assert_eq!(root.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn android_rename_publish_never_replaces_an_existing_name() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        std::fs::write(root.path().join("photo.jpg"), b"existing").unwrap();
+        std::os::unix::fs::symlink("elsewhere", root.path().join("link.jpg")).unwrap();
+        let (stage, mut file) = RestoreTemp::new(destination).unwrap();
+        file.write_all(b"verified").unwrap();
+        drop(file);
+        let staging = stage.staging().unwrap();
+        for taken in ["photo.jpg", "link.jpg"] {
+            let error =
+                rename_noreplace(staging, &stage.destination, Path::new(taken)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        }
+        assert_eq!(
+            std::fs::read(root.path().join("photo.jpg")).unwrap(),
+            b"existing"
+        );
+        let expected = hash_reader(b"verified".as_slice(), CHUNK_SIZE).unwrap().0;
+        let path = RemotePath::parse("photo.jpg").unwrap();
+        let restored = stage.persist_with(&path, expected, &CancellationToken::new(), |s, d, n| {
+            rename_noreplace(s, d, n)
+        });
+        assert_eq!(restored.unwrap(), (true, "photo (2).jpg".into()));
+        assert_eq!(
+            std::fs::read(root.path().join("photo.jpg")).unwrap(),
+            b"existing"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("photo (2).jpg")).unwrap(),
+            b"verified"
+        );
+        // The staging directory is removed, leaving only the two originals and the restore.
+        assert_eq!(root.path().read_dir().unwrap().count(), 3);
     }
 
     #[test]

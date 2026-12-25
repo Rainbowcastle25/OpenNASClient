@@ -3,6 +3,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY apps/desktop/src-tauri/ apps/desktop/src-tauri/
+COPY apps/desktop/plugins/opennas-android/ apps/desktop/plugins/opennas-android/
 COPY tests/integration/ tests/integration/
 
 FROM source AS test-ttl-builder

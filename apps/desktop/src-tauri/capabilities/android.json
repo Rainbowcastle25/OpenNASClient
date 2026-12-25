@@ -1,0 +1,7 @@
+{
+  "identifier": "android",
+  "description": "Android workspace. File and dialog APIs are called only from Rust.",
+  "platforms": ["android"],
+  "windows": ["main"],
+  "permissions": []
+}

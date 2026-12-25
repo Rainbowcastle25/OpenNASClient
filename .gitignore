@@ -5,7 +5,8 @@ node_modules/
 /.env*
 
 /apps/desktop/dist/
-/apps/desktop/src-tauri/gen/
+/apps/desktop/src-tauri/gen/*
+!/apps/desktop/src-tauri/gen/android/
 
 /companion/data/
 /companion/state/

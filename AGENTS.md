@@ -1,6 +1,6 @@
 # OpenNAS Client
 
-A privacy-first, open-source client that backs up photos, videos and files to a user-owned NAS over WebDAV/HTTPS, and proves each copy arrived. Rust engine, Tauri desktop app, SwiftUI iOS app, and the `opennas-companion` NAS container (pairing and WebDAV).
+A privacy-first, open-source client that backs up photos, videos and files to a user-owned NAS over WebDAV/HTTPS, and proves each copy arrived. Rust engine, Tauri desktop and Android app, SwiftUI iOS app, and the `opennas-companion` NAS container (pairing and WebDAV).
 
 [ROADMAP.md](ROADMAP.md) says which platforms and features are in scope and which are deferred. Don't scaffold deferred ones. [TASKS.md](TASKS.md) holds task briefs, and [PROGRESS.md](PROGRESS.md) records gate evidence. Both are long: search for your task or gate and read only that section.
 

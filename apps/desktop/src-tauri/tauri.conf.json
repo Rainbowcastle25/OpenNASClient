@@ -28,6 +28,9 @@
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"
-    ]
+    ],
+    "android": {
+      "minSdkVersion": 30
+    }
   }
 }

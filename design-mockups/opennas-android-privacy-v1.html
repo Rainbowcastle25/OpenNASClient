@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenNAS Android · Privacy policy</title>
+  <style>
+    :root { color-scheme: light; font: 14px system-ui, sans-serif; color: #15263a; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    .app { width: min(100%, 420px); min-height: 600px; margin-inline: auto; background: #f8fafd; display: flex; flex-direction: column; }
+    .top { display: grid; grid-template-columns: 1fr auto; gap: 10px; padding: 12px; align-items: center; background: #fff; }
+    .brand { display: flex; align-items: center; gap: 10px; font-size: 1.28rem; font-weight: 800; letter-spacing: -.045em; }
+    .brand span { display: inline-grid; place-items: center; width: 29px; height: 29px; border-radius: 8px; background: #244fa8; }
+    .brand span::before { content: ''; width: 14px; height: 3px; border-radius: 2px; background: #fff; box-shadow: 0 -5px #fff, 0 5px #fff; }
+    button, input { font: inherit; color: inherit; }
+    .button { min-height: 44px; padding: 6px 11px; border: 1px solid #dce5f0; border-radius: 6px; background: #fff; font-weight: 650; }
+    .top input { grid-column: 1 / -1; min-height: 44px; padding-inline: 10px; background: #edf2f8; border: 1px solid #e3ebf5; border-radius: 8px; }
+    nav { background: #edf2f9; padding: 6px 12px; }
+    ul { display: flex; flex-wrap: wrap; gap: 4px; margin: 0; padding: 0; list-style: none; }
+    nav button { min-height: 44px; padding: 6px 10px; background: transparent; border: 0; border-radius: 6px; }
+    nav button[aria-current] { color: #214fae; background: #d9e6fc; box-shadow: inset 3px 0 #214fae; font-weight: 750; }
+    button:disabled { opacity: .54; }
+    main { flex-grow: 1; }
+    h1 { font-size: 1.72rem; line-height: 1.1; letter-spacing: -.045em; margin: 0; }
+    h2 { font-size: 1rem; margin: 0 0 10px; }
+    .heading { padding: 14px; border-block: 1px solid #dce5f0; }
+    .heading p { margin: 0 0 5px; font-size: .78rem; color: #4e627a; }
+    .panels { display: grid; gap: 10px; padding: 14px; }
+    .panel { background: #fff; border: 1px solid #dce5f0; border-radius: 8px; padding: 14px; }
+    details { background: #fff; border: 1px solid #dce5f0; border-radius: 8px; }
+    summary { padding: 14px; min-height: 44px; font-weight: 650; cursor: pointer; }
+    details > div { padding: 0 14px 14px; line-height: 1.5; }
+    details p { margin: 0 0 10px; }
+    details p:last-child { margin: 0; }
+    :focus-visible { outline: 2px solid #214fae; outline-offset: 2px; }
+    footer { display: flex; justify-content: space-between; align-items: center; background: #ecf2fa; padding: 10px 14px; border-top: 1px solid #dce5f0; font-size: .8rem; }
+    footer button { background: transparent; border: 0; padding: 0; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="top">
+      <div class="brand"><span aria-hidden="true"></span>OpenNAS</div>
+      <button class="button" disabled>Notifications</button>
+      <input type="search" aria-label="Search the open folder and workspace" placeholder="Search this folder and workspace" disabled>
+    </header>
+    <nav aria-label="Workspace">
+      <ul>
+        <li><button disabled>Overview</button></li><li><button disabled>Files</button></li><li><button disabled>Photos</button></li><li><button disabled>Music</button></li><li><button disabled>Recycle Bin</button></li>
+        <li><button disabled>Backup &amp; Restore</button></li><li><button disabled>Task Manager</button></li><li><button disabled>Storage</button></li>
+        <li><button disabled>App Center</button></li><li><button aria-current="page">Settings</button></li>
+      </ul>
+    </nav>
+    <main>
+      <header class="heading"><p>Workspace</p><h1>Settings</h1></header>
+      <div class="panels">
+        <section class="panel"><h2>Connection</h2><button class="button">Add NAS</button></section>
+        <details>
+          <summary>Privacy policy</summary>
+          <div>
+            <p>OpenNAS does not collect your data. Files you select go to the NAS you link over HTTPS. OpenNAS receives no files, analytics, or crash reports.</p>
+            <p>The app stores the NAS address, certificate fingerprint, and device login in Android Keystore-backed storage. Backup records stay in the app, and Android backup and device transfer exclude OpenNAS data.</p>
+            <p>The app reads the pairing link from the clipboard while you link a NAS. It sends the device label and login to that NAS.</p>
+            <p>Uninstalling removes local app data. Your files stay on your NAS until you delete them. You can revoke the connection using the companion.</p>
+          </div>
+        </details>
+      </div>
+    </main>
+    <footer><button disabled>Task Manager</button><span>No NAS connected</span></footer>
+  </div>
+</body>
+</html>

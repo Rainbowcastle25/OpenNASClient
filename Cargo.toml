@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/desktop/src-tauri", "crates/core", "crates/companion", "crates/protocol", "crates/storage", "crates/backup", "crates/mobile-bindings", "tests/integration"]
+members = ["apps/desktop/src-tauri", "apps/desktop/plugins/opennas-android", "crates/core", "crates/companion", "crates/protocol", "crates/storage", "crates/backup", "crates/mobile-bindings", "tests/integration"]
 default-members = ["crates/core", "crates/companion", "crates/protocol", "crates/storage", "crates/backup", "crates/mobile-bindings"]
 
 [workspace.package]

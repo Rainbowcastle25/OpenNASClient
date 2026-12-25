@@ -15,3 +15,4 @@ Format: Context / Decision / Consequences. Status is one of Proposed, Accepted o
 | [0009](0009-remote-ownership-and-engine-lease.md) | Remote ownership proof, engine lease, claim generations | Accepted |
 | [0010](0010-uniffi-bindings.md) | UniFFI Swift bindings and FFI credential boundary | Accepted |
 | [0011](0011-nas-companion-pairing.md) | NAS companion container and device pairing (amends 0003) | Accepted |
+| [0012](0012-android-tauri-shell.md) | Android via the Tauri shell (lifts the Android deferral) | Accepted |
