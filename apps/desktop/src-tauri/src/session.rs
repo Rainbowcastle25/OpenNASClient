@@ -15,7 +15,7 @@ use opennas_core::{
 use opennas_protocol::{
     ListOutcome, MAX_LISTED_ENTRIES, RemoteEntry, Transport, WebDavTransport, pair,
 };
-use opennas_storage::{Companion, Page, Store, StoreError};
+use opennas_storage::{Companion, Page, Store};
 use serde::Serialize;
 use tauri::AppHandle;
 use url::Url;
@@ -239,109 +239,47 @@ pub struct VerifiedFile {
     verified_at: Option<i64>,
 }
 
-/// This account and the others on the device.
-struct Accounts<'a> {
-    app_dir: &'a Path,
-    current: ContentHash,
-    records: &'a Arc<Mutex<Store>>,
-}
-
-impl Accounts<'_> {
-    async fn records<R: Send + 'static>(
-        &self,
-        work: impl FnOnce(&Store) -> Result<R, StoreError> + Send + 'static,
-    ) -> Option<R> {
-        let records = Arc::clone(self.records);
-        tokio::task::spawn_blocking(move || work(&*records.lock().ok()?).ok())
-            .await
-            .ok()?
+/// Queues the files that earlier links to this companion left waiting. A problem
+/// here never keeps the new link from opening. Returns what to tell the user.
+async fn carry_over(
+    app: &AppHandle,
+    device: &relink::Device<'_>,
+    engine: &DesktopEngine,
+    collection: &Url,
+    pin: ContentHash,
+) -> Option<String> {
+    let known = device.read(Store::companion).await.flatten();
+    let id = match known.and_then(|companion| companion.id) {
+        Some(id) => Some(id),
+        // Older versions didn't record it. The certificate alone can still match.
+        None => pair::fetch_companion_id(collection, pin).await.ok(),
+    };
+    let relinked = device
+        .carry_over(
+            engine,
+            Companion { id, pin },
+            Profile::companion_pin,
+            |count| async move {
+                Some(
+                    crate::dialogs::confirm(
+                        app,
+                        "Files from an earlier link",
+                        unconfirmed_message(count),
+                    )
+                    .await,
+                )
+            },
+        )
+        .await;
+    #[cfg(target_os = "android")]
+    if let Some(copies) = device.copies.clone() {
+        let covered = relinked.covered.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::imports::remove_covered(&copies, &covered);
+        })
+        .await;
     }
-
-    /// Queues the files that earlier links to this companion left waiting. A
-    /// problem here never keeps the new link from opening, and the next connection
-    /// tries again. Returns what to tell the user.
-    async fn carry_over(
-        &self,
-        app: &AppHandle,
-        engine: &DesktopEngine,
-        collection: &Url,
-        pin: ContentHash,
-    ) -> Option<String> {
-        const FAILED: &str = "OpenNAS could not check whether an earlier link left files waiting. It tries again the next time you connect.";
-        let known = self.records(Store::companion).await.flatten();
-        let id = match known.and_then(|companion| companion.id) {
-            Some(id) => Some(id),
-            // Older versions didn't record it. The certificate alone can still match.
-            None => pair::fetch_companion_id(collection, pin).await.ok(),
-        };
-        let companion = Companion { id, pin };
-        let (app_dir, current) = (self.app_dir.to_owned(), self.current);
-        let found = self
-            .records(move |records| {
-                records.record_companion(companion)?;
-                Ok(relink::find(
-                    &app_dir,
-                    current,
-                    records,
-                    companion,
-                    Profile::companion_pin,
-                ))
-            })
-            .await;
-        let Some(Ok(mut links)) = found else {
-            return Some(FAILED.into());
-        };
-        let copies = copies_dir(self.app_dir);
-        for account in links.unconfirmed {
-            let Ok(count) = engine
-                .count_carry_over(vec![account.database.clone()], copies.as_deref())
-                .await
-            else {
-                return Some(FAILED.into());
-            };
-            if count == 0 {
-                continue;
-            }
-            let same = crate::dialogs::confirm(
-                app,
-                "Files from an earlier link",
-                unconfirmed_message(count),
-            )
-            .await;
-            let id = account.id;
-            // Ask only once per link.
-            self.records(move |records| records.record_earlier_link(id, same))
-                .await;
-            if same {
-                links.same.push(account);
-            }
-        }
-        let databases = links.same.into_iter().map(|link| link.database).collect();
-        let Ok(carried) = engine.carry_over(databases, copies.as_deref()).await else {
-            return Some(FAILED.into());
-        };
-        #[cfg(target_os = "android")]
-        if let Some(copies) = copies {
-            let covered = carried.covered;
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::imports::remove_covered(&copies, &covered);
-            })
-            .await;
-        }
-        let mut damaged = false;
-        for id in links.damaged {
-            // Say it once. There is nothing more the app can do about it.
-            let told = self
-                .records(move |records| {
-                    let told = records.earlier_link(id)?.is_some();
-                    records.record_earlier_link(id, false)?;
-                    Ok(told)
-                })
-                .await;
-            damaged |= told == Some(false);
-        }
-        carry_notice(carried.queued, damaged)
-    }
+    carry_notice(&relinked)
 }
 
 fn unconfirmed_message(count: usize) -> String {
@@ -359,20 +297,21 @@ fn waiting_files(count: usize) -> String {
     }
 }
 
-fn carry_notice(queued: usize, damaged: bool) -> Option<String> {
-    let queued = (queued > 0).then(|| {
-        format!(
+fn carry_notice(relinked: &relink::Relinked) -> Option<String> {
+    let mut notice = Vec::new();
+    if relinked.queued > 0 {
+        notice.push(format!(
             "{} moved over from an earlier link. Run the backup queue to upload.",
-            waiting_files(queued)
-        )
-    });
-    let damaged = damaged.then(|| {
-        "An earlier link's backup list is damaged, so files still waiting in it can't be moved over. If you added files that never finished, add them again.".to_owned()
-    });
-    match (queued, damaged) {
-        (Some(queued), Some(damaged)) => Some(format!("{queued} {damaged}")),
-        (queued, damaged) => queued.or(damaged),
+            waiting_files(relinked.queued)
+        ));
     }
+    if relinked.damaged {
+        notice.push("An earlier link's backup list is damaged, so files still waiting in it can't be moved over. If you added files that never finished, add them again.".into());
+    }
+    if relinked.failed {
+        notice.push("OpenNAS could not check whether an earlier link left files waiting. It tries again the next time you connect.".into());
+    }
+    (!notice.is_empty()).then(|| notice.join(" "))
 }
 
 /// Where Android keeps its private copies of picked files. Desktop reads files in place.
@@ -439,14 +378,13 @@ impl Session {
         let records = Arc::new(Mutex::new(records));
         let notice = match companion_pin {
             Some(pin) => {
-                let accounts = Accounts {
+                let device = relink::Device {
                     app_dir: &data_dir,
-                    current: database_id,
+                    account: database_id,
                     records: &records,
+                    copies: copies_dir(&data_dir),
                 };
-                accounts
-                    .carry_over(app, &engine, transport.base_url(), pin)
-                    .await
+                carry_over(app, &device, &engine, transport.base_url(), pin).await
             }
             None => None,
         };
@@ -760,10 +698,20 @@ mod tests {
 
     #[test]
     fn carried_files_and_damaged_accounts_are_reported() {
-        assert_eq!(carry_notice(0, false), None);
-        let one = carry_notice(1, false).unwrap();
+        let notice = |queued, damaged, failed| {
+            carry_notice(&relink::Relinked {
+                queued,
+                damaged,
+                failed,
+                ..relink::Relinked::default()
+            })
+        };
+        assert_eq!(notice(0, false, false), None);
+        let one = notice(1, false, false).unwrap();
         assert!(one.starts_with("1 waiting file was moved over"), "{one}");
-        let both = carry_notice(30, true).unwrap();
+        // A later problem doesn't hide what already moved.
+        assert!(notice(1, false, true).unwrap().starts_with(&one));
+        let both = notice(30, true, false).unwrap();
         assert!(both.starts_with("30 waiting files were moved over"));
         assert!(both.contains("damaged"));
         assert!(unconfirmed_message(2).starts_with("2 waiting files were added"));
