@@ -10,9 +10,6 @@ use crate::fault_proxy::{Action, FaultProxy, Rule};
 #[tokio::test]
 async fn folders_with_tens_of_thousands_of_files_are_listed_from_apache() {
     let fixture = Fixture::new("big-folder");
-    let transport = fixture
-        .env
-        .transport(fixture.env.base.clone(), &fixture.label, false);
     // (files, complete) on either side of the 50,000 entries an app asks for.
     for (files, complete) in [(12_000, true), (50_000, false)] {
         let name = format!("{}-{files}", fixture.label);
@@ -21,6 +18,11 @@ async fn folders_with_tens_of_thousands_of_files_are_listed_from_apache() {
         );
         let output = docker_webdav(&["sh", "-ec", &script]).unwrap();
         assert!(output.status.success());
+        // Making the files can take as long as Apache keeps an idle connection, so a
+        // reused one could close just as the request goes out.
+        let transport = fixture
+            .env
+            .transport(fixture.env.base.clone(), &fixture.label, false);
         let listed = transport
             .list(&RemotePath::parse(&name).unwrap(), MAX_LISTED_ENTRIES)
             .await
