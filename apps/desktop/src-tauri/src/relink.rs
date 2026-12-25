@@ -551,6 +551,105 @@ mod tests {
         file_added_again_moves_until_it_is_settled(true).await;
     }
 
+    /// Link 1 has a file waiting that was backed up, deleted from the NAS and added
+    /// again, so its record is a repeat.
+    async fn waiting_repeat(world: &World) {
+        let first = world.connect(1, HERE, None, never).await;
+        let id = world.add(&first, "docs", "x.txt").await;
+        first.run().await;
+        world.remove_from_nas(&first, id);
+        assert_ne!(world.add(&first, "docs", "x.txt").await, id);
+    }
+
+    /// The user leaves the question about link 1 open and adds the same file under
+    /// link 2, where its record is not a repeat.
+    async fn add_under_second_link(world: &World, run: bool, delete: bool) {
+        let second = world.connect(2, RENEWED, None, |_| None).await;
+        assert_eq!(second.asked, [1]);
+        let id = world.add(&second, "docs", "x.txt").await;
+        if run {
+            second.run().await;
+        }
+        if delete {
+            world.remove_from_nas(&second, id);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeat_does_not_move_to_a_link_that_already_has_the_file() {
+        for (run, delete) in [(false, false), (true, false), (true, true)] {
+            let world = World::new();
+            waiting_repeat(&world).await;
+            add_under_second_link(&world, run, delete).await;
+            let second = world.connect(2, RENEWED, None, never).await;
+            assert_eq!(second.relinked.queued, 0, "run: {run}, delete: {delete}");
+            second.run().await;
+            let stored = world.stored().len();
+            assert_eq!(stored, usize::from(!delete), "run: {run}, delete: {delete}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeat_and_the_same_file_under_a_later_link_move_as_one() {
+        for deleted in [false, true] {
+            let world = World::new();
+            waiting_repeat(&world).await;
+            add_under_second_link(&world, deleted, deleted).await;
+            let third = world.connect(3, RENEWED, None, |_| Some(true)).await;
+            let moved = usize::from(!deleted);
+            assert_eq!(third.relinked.queued, moved, "deleted: {deleted}");
+            third.run().await;
+            assert_eq!(world.stored().len(), moved, "deleted: {deleted}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeat_in_a_busy_account_does_not_move_after_the_file_was_added_here() {
+        let world = World::new();
+        waiting_repeat(&world).await;
+        let busy = rusqlite::Connection::open(database(world.dir.path(), 1)).unwrap();
+        busy.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let second = world.try_connect(2, HERE, None, never).await;
+        assert!(second.relinked.failed);
+        world.add(&second, "docs", "x.txt").await;
+        second.run().await;
+        drop(second);
+        busy.execute_batch("ROLLBACK").unwrap();
+        let second = world.connect(2, HERE, None, never).await;
+        assert_eq!(second.relinked.queued, 0);
+        second.run().await;
+        assert_eq!(world.stored(), [b"x.txt"]);
+    }
+
+    /// Repeats, moved items and a cancelled one along a chain of links.
+    #[tokio::test]
+    async fn a_file_added_again_and_again_moves_only_while_it_waits() {
+        let world = World::new();
+        waiting_repeat(&world).await;
+        let second = world.connect(2, HERE, None, never).await;
+        assert_eq!(second.relinked.queued, 1);
+        second.run().await;
+        let id = world.add(&second, "docs", "x.txt").await;
+        world.remove_from_nas(&second, id);
+        let again = world.add(&second, "docs", "x.txt").await;
+        assert_ne!(again, id);
+        drop(second);
+        let third = world.connect(3, HERE, None, never).await;
+        assert_eq!(third.relinked.queued, 1);
+        assert_eq!(third.state(again), Some(BackupState::Queued));
+        third.engine.cancel_item(again).await.unwrap();
+        drop(third);
+        let fourth = world.connect(4, HERE, None, never).await;
+        assert_eq!(fourth.relinked.queued, 0);
+        let last = world.add(&fourth, "docs", "x.txt").await;
+        drop(fourth);
+        let fifth = world.connect(5, HERE, None, never).await;
+        assert_eq!(fifth.relinked.queued, 1);
+        assert_eq!(fifth.state(last), Some(BackupState::Queued));
+        fifth.run().await;
+        assert_eq!(world.stored(), [b"x.txt"]);
+    }
+
     #[tokio::test]
     async fn a_busy_account_is_tried_again_and_not_called_damaged() {
         let world = World::new();

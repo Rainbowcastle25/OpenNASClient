@@ -1,6 +1,6 @@
 # ADR-0014: Carry waiting files over to a new link
 
-Status: Proposed (2026-12-25). Extends ADR-0011. Two reviews approved the core decision (1 to 4, 6, and never sending the old login) and asked for the clarifications that decisions 2, 5, 6 and 7 now contain.
+Status: Accepted (2026-12-25). Extends ADR-0011.
 
 ## Context
 Every link to a companion creates a new device username, and each username has its own local database. Revoking a device, or replacing the companion's certificate, forces a new link (ADR-0011). Files that were still waiting under the old link then never uploaded, and on Android their private copies stayed in app storage.
@@ -24,6 +24,7 @@ Waiting files must move to the new account when it is the same companion. They m
    - Each copy keeps its item ID, content hash and remote path. It moves in one transaction in one database, so a crash leaves it either moved or not. The app looks again at every connection and skips what already moved.
    - An item that was verified or cancelled under any earlier link to this companion ID or certificate isn't moved again. This also holds for accounts the user hasn't confirmed or has declined. Otherwise a file deleted from the NAS on purpose would come back after a certificate replacement.
    - Such a record blocks only that item, or a request for the same file version made before the record was settled. A file the user added again later, because its backup was deleted, still moves. This compares times from the device's own clock, so a clock that was set wrong can mislead it.
+   - Records of one file version count as the same file in every account, however often the user added it again. If it waits in several accounts, or this link already has it, it moves at most once.
    - If several private Android copies of one file failed, only one moves. A copy that is still waiting goes before a failed one.
    - Because the remote path is kept, an upload that arrived just before the link ended is found there and only verified. Moved files therefore land in the device folder of the old link.
    - A private Android copy is removed only after its file is verified under this link, or under an earlier account that case 1 or the user's answer puts on this companion. An unconfirmed or declined account never causes a removal.

@@ -885,7 +885,19 @@ impl Store {
         source_id: &str,
         hash: ContentHash,
     ) -> Result<Option<ItemRecord>, StoreError> {
-        let found = select_items(
+        let found = self.find_repeats(source_kind, source_id, hash)?;
+        Ok(found.into_iter().max_by_key(ItemRecord::repeats))
+    }
+
+    /// Every record of a source version. There is one for each time the user added it
+    /// after its backup went missing. `source_id` has no repeat number.
+    pub fn find_repeats(
+        &self,
+        source_kind: &str,
+        source_id: &str,
+        hash: ContentHash,
+    ) -> Result<Vec<ItemRecord>, StoreError> {
+        select_items(
             &self.conn,
             "WHERE source_kind = ?1 AND local_sha256 = ?4
              AND (source_id = ?2 OR (source_id > ?3 AND source_id < ?5))",
@@ -896,8 +908,7 @@ impl Store {
                 hash.to_string(),
                 format!("{source_id}\u{1}"),
             ],
-        )?;
-        Ok(found.into_iter().max_by_key(ItemRecord::repeats))
+        )
     }
 
     /// Local files with this content that are queued, in progress or verified.
