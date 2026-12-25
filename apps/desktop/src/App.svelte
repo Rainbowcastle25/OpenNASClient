@@ -266,7 +266,8 @@
         added.queued && `${files(added.queued)} added to the backup queue.`,
         added.waiting && `${files(added.waiting)} not queued yet. Run the backup queue when your NAS is reachable.`,
         added.alreadyBackedUp && `${files(added.alreadyBackedUp)} already backed up.`,
-        added.missingFromNas && `${files(added.missingFromNas)} backed up before, but no longer on the NAS. To back up again, add a renamed copy.`,
+        added.replacedOnNas && `${files(added.replacedOnNas)} backed up before, but the NAS now has a different file under that name. To back up again, add a renamed copy.`,
+        added.unchecked && `${files(added.unchecked)} backed up before, but OpenNAS couldn’t check that the NAS still has ${added.unchecked === 1 ? 'it' : 'them'}. Add again when your NAS is reachable.`,
       ].filter(Boolean).join(' ');
     } finally {
       await refreshStatus();

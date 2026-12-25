@@ -1394,3 +1394,43 @@ fn v7_migration_keeps_waiting_items_and_starts_without_a_companion() {
         assert_eq!(store.earlier_link(OTHER_HASH).unwrap(), Some(answer));
     }
 }
+
+#[test]
+fn the_latest_repeat_of_a_source_version_is_found_and_neighbours_are_not() {
+    let mut store = Store::open_in_memory().unwrap();
+    store.acquire_engine_lease(Uuid::new_v4()).unwrap();
+    let mut add = |n: u128, source_id: &str, hash: ContentHash| {
+        let mut item = new_item(n, NOW);
+        item.source_id = source_id.into();
+        let mut patch = TransitionPatch::new(NOW);
+        patch.local_sha256 = Some(hash);
+        patch.remote_path = Some(path(&format!("Files/{n}")));
+        store.insert_planned(&item, &patch, None).unwrap()
+    };
+    let first = add(1, "/photos\0a.jpg", HASH);
+    assert_eq!(
+        first.next_source_id().as_deref(),
+        Some("/photos\0a.jpg\x001")
+    );
+    add(2, "/photos\0a.jpg\x002", HASH);
+    // Ten sorts before two as text.
+    let last = add(3, "/photos\0a.jpg\x0010", HASH);
+    add(4, "/photos\0a.jpg\x0011", OTHER_HASH);
+    add(5, "/photos\0a.jpg2", HASH);
+    add(6, "/photos\0a.jp", HASH);
+    let find = |source_id: &str| {
+        let found = store.find_latest_by_source("file", source_id, HASH);
+        found.unwrap().map(|item| item.id)
+    };
+    assert_eq!(find("/photos\0a.jpg"), Some(last.id));
+    assert_eq!(find("/photos\0a.jp"), Some(Uuid::from_u128(6)));
+    assert_eq!(find("/photos\0a"), None);
+    assert_eq!(
+        last.next_source_id().as_deref(),
+        Some("/photos\0a.jpg\x0011")
+    );
+    assert_eq!(
+        split_file_source(&last.source_id),
+        Some(("/photos", "a.jpg"))
+    );
+}

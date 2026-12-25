@@ -29,7 +29,7 @@ pub use companion::Companion;
 pub use error::StoreError;
 pub use item::{
     ClaimExecutor, Executor, ExternalOutcome, ItemRecord, NewItem, Page, RecoveryReport,
-    SanitizedErrorMessage, TempCleanup, TransitionPatch,
+    SanitizedErrorMessage, TempCleanup, TransitionPatch, split_file_source,
 };
 use item::{ITEM_COLUMNS, error_kind_name, is_temp_path, parse_error_kind, timestamp};
 use lease::{Lease, check_lease};
@@ -876,6 +876,28 @@ impl Store {
                 ItemRecord::from_row,
             )
             .optional()?)
+    }
+
+    /// The newest record of a source version, counting the times it was added again.
+    pub fn find_latest_by_source(
+        &self,
+        source_kind: &str,
+        source_id: &str,
+        hash: ContentHash,
+    ) -> Result<Option<ItemRecord>, StoreError> {
+        let found = select_items(
+            &self.conn,
+            "WHERE source_kind = ?1 AND local_sha256 = ?4
+             AND (source_id = ?2 OR (source_id > ?3 AND source_id < ?5))",
+            params![
+                source_kind,
+                source_id,
+                format!("{source_id}\0"),
+                hash.to_string(),
+                format!("{source_id}\u{1}"),
+            ],
+        )?;
+        Ok(found.into_iter().max_by_key(ItemRecord::repeats))
     }
 
     /// Local files with this content that are queued, in progress or verified.

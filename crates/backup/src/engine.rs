@@ -13,6 +13,7 @@ use opennas_core::{
 use opennas_protocol::{MAX_LISTED_ENTRIES, OwnedRemoteObject, Transport};
 use opennas_storage::{
     ItemRecord, NewItem, Page, SanitizedErrorMessage, Store, StoreError, TransitionPatch,
+    split_file_source,
 };
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Mutex;
@@ -52,7 +53,10 @@ pub enum AddedFile {
     /// The next run the user starts tries again.
     Waiting,
     AlreadyBackedUp,
-    MissingFromNas,
+    /// The NAS now has something else under that name.
+    ReplacedOnNas,
+    /// Backed up before, but the NAS couldn't say whether it still has the copy.
+    Unchecked,
 }
 
 #[derive(Debug, Clone)]
@@ -306,55 +310,36 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         // Picking a file names it. A photo scan only passes over it.
         let picked = item.source_kind == "file";
         let added = obligation.is_none();
+        let (planned, name) = (item.clone(), original.clone());
         let id = self
             .db(move |store| {
+                let existing =
+                    store.find_latest_by_source(&item.source_kind, &item.source_id, hash)?;
+                let Some(existing) = existing else {
+                    return insert_new(store, &item, hash, &original, obligation.as_ref());
+                };
+                let Some(obligation) = obligation else {
+                    if let Some(locator) = item.source_locator.as_deref()
+                        && existing.source_locator.as_deref() != Some(locator)
+                    {
+                        store.refresh_source_locator(existing.id, locator)?;
+                    }
+                    return Ok(Some(existing.id));
+                };
                 let mut patch = TransitionPatch::new(item.created_at);
                 patch.local_sha256 = Some(hash);
-                patch.original_remote_path = Some(original.clone());
-                patch.rescan_failures = obligation.as_ref().map(|record| record.rescan_failures);
-                let existing = store.find_by_source(&item.source_kind, &item.source_id, hash)?;
-                if let Some(existing) = existing {
-                    let Some(obligation) = obligation else {
-                        if let Some(locator) = item.source_locator.as_deref()
-                            && existing.source_locator.as_deref() != Some(locator)
-                        {
-                            store.refresh_source_locator(existing.id, locator)?;
-                        }
-                        return Ok(Some(existing.id));
-                    };
-                    patch.refreshed_source = Some((item.source_size, item.source_mtime));
-                    // The existing item keeps the name its conflict suffixes count from.
-                    patch.original_remote_path = None;
-                    if existing.state != Failed {
-                        return Ok(store
-                            .settle_rescan(&obligation, &existing, &patch)?
-                            .then_some(existing.id));
-                    }
-                    for name in retry_names(&existing) {
-                        name.apply(&mut patch);
-                        match store.settle_rescan(&obligation, &existing, &patch) {
-                            Ok(settled) => return Ok(settled.then_some(existing.id)),
-                            Err(StoreError::RemotePathConflict) => {}
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    return Ok(None);
+                patch.rescan_failures = Some(obligation.rescan_failures);
+                patch.refreshed_source = Some((item.source_size, item.source_mtime));
+                // The existing item keeps the name its conflict suffixes count from.
+                if existing.state != Failed {
+                    return Ok(store
+                        .settle_rescan(&obligation, &existing, &patch)?
+                        .then_some(existing.id));
                 }
-                // iOS gives the extra files of every edited photo the same name, so a
-                // folder can run out of suffixes. A name of its own always fits.
-                let unique = unique_path(&original, &item.source_kind, &item.source_id, hash);
-                let names = (0..=MAX_CONFLICTS)
-                    .map(|index| (index, original.clone()))
-                    .chain((0..=MAX_CONFLICTS).filter_map(|index| Some((index, unique.clone()?))));
-                for (index, original) in names {
-                    patch.remote_path = conflict_path(&original, index);
-                    if patch.remote_path.is_none() {
-                        continue;
-                    }
-                    patch.original_remote_path = Some(original);
-                    patch.conflict_index = Some(index);
-                    match store.insert_planned(&item, &patch, obligation.as_ref()) {
-                        Ok(record) => return Ok(Some(record.id)),
+                for name in retry_names(&existing) {
+                    name.apply(&mut patch);
+                    match store.settle_rescan(&obligation, &existing, &patch) {
+                        Ok(settled) => return Ok(settled.then_some(existing.id)),
                         Err(StoreError::RemotePathConflict) => {}
                         Err(error) => return Err(error),
                     }
@@ -363,10 +348,46 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             })
             .await?
             .ok_or(BackupError::ConflictLimit)?;
-        if added {
-            self.requeue_added(id, facts, picked).await?;
+        if !added {
+            return Ok(id);
         }
+        if picked && self.is_gone_from_nas(id).await? {
+            return self.add_again(id, planned, hash, name).await;
+        }
+        self.requeue_added(id, facts, picked).await?;
         Ok(id)
+    }
+
+    /// Whether a verified backup is no longer on the NAS. Only a clear "not found"
+    /// counts. An error of any kind says nothing about the file.
+    async fn is_gone_from_nas(&self, id: ItemId) -> Result<bool, BackupError> {
+        let item = self.item(id).await?;
+        Ok(item.state == Verified
+            && matches!(self.transport.stat(required_path(&item)?).await, Ok(None)))
+    }
+
+    /// Queues a file whose verified backup was deleted from the NAS. The verified
+    /// record is final, so this makes a new one.
+    async fn add_again(
+        &self,
+        verified: ItemId,
+        mut item: NewItem,
+        hash: ContentHash,
+        original: RemotePath,
+    ) -> Result<ItemId, BackupError> {
+        self.db(move |store| {
+            let latest = store
+                .find_latest_by_source(&item.source_kind, &item.source_id, hash)?
+                .ok_or(StoreError::Corrupt)?;
+            // The user added it twice at once, and the other call came first.
+            if latest.id != verified {
+                return Ok(Some(latest.id));
+            }
+            item.source_id = latest.next_source_id().ok_or(StoreError::Corrupt)?;
+            insert_new(store, &item, hash, &original, None)
+        })
+        .await?
+        .ok_or(BackupError::ConflictLimit)
     }
 
     /// Adding a source again retries a settled item. It never touches one in progress.
@@ -401,8 +422,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         }
     }
 
-    /// What adding a file led to, so the app can say so. A verified record is final,
-    /// so this only reports a NAS copy that has since been deleted or replaced.
+    /// What adding a file led to, so the app can say so.
     pub async fn added_file(&self, id: ItemId) -> Result<AddedFile, BackupError> {
         let item = self.item(id).await?;
         match item.state {
@@ -410,15 +430,15 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             Failed | Cancelled => return Ok(AddedFile::Waiting),
             _ => return Ok(AddedFile::Queued),
         }
-        // An unreachable NAS says nothing about the copy.
         Ok(match self.transport.stat(required_path(&item)?).await {
-            Ok(None) => AddedFile::MissingFromNas,
             Ok(Some(entry))
                 if entry.is_dir || entry.len.is_some_and(|len| len != item.source_size) =>
             {
-                AddedFile::MissingFromNas
+                AddedFile::ReplacedOnNas
             }
-            _ => AddedFile::AlreadyBackedUp,
+            Ok(Some(_)) => AddedFile::AlreadyBackedUp,
+            // Adding a missing file queues it, so here the NAS changed its answer.
+            Ok(None) | Err(_) => AddedFile::Unchecked,
         })
     }
 
@@ -1020,6 +1040,34 @@ impl Name {
     }
 }
 
+/// Records a new source version under the first free name.
+fn insert_new(
+    store: &mut Store,
+    item: &NewItem,
+    hash: ContentHash,
+    original: &RemotePath,
+    obligation: Option<&ItemRecord>,
+) -> Result<Option<ItemId>, StoreError> {
+    let mut patch = TransitionPatch::new(item.created_at);
+    patch.local_sha256 = Some(hash);
+    patch.rescan_failures = obligation.map(|record| record.rescan_failures);
+    // iOS gives the extra files of every edited photo the same name, so a
+    // folder can run out of suffixes. A name of its own always fits.
+    let mut names = suffixed_names(original, 0, true);
+    if let Some(unique) = unique_path(original, &item.source_kind, &item.source_id, hash) {
+        names.extend(suffixed_names(&unique, 0, true));
+    }
+    for name in names {
+        name.apply(&mut patch);
+        match store.insert_planned(item, &patch, obligation) {
+            Ok(record) => return Ok(Some(record.id)),
+            Err(StoreError::RemotePathConflict) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
 fn suffixed_names(original: &RemotePath, first: u32, renamed: bool) -> Vec<Name> {
     (first..=MAX_CONFLICTS)
         .filter_map(|index| {
@@ -1059,7 +1107,7 @@ pub(crate) fn retry_names(item: &ItemRecord) -> Vec<Name> {
 
 /// The file name of a source the app copied into its own directory under `copies`.
 fn copied_name<'a>(source_id: &'a str, copies: &Path) -> Option<&'a str> {
-    let (root, name) = source_id.split_once('\0')?;
+    let (root, name) = split_file_source(source_id)?;
     (Path::new(root).parent() == Some(copies)).then_some(name)
 }
 

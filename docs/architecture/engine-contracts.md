@@ -42,7 +42,7 @@ These are binding interface contracts for the Phase 1–2 tasks. Signatures are 
 - `Store::open_in_memory()` exists for tests.
 - Schema v1:
   - `items(id TEXT PK /*uuid*/, source_kind TEXT, source_id TEXT, source_size INTEGER, source_mtime TEXT, local_sha256 TEXT NULL, remote_path TEXT NULL, state TEXT NOT NULL, executor TEXT NULL, attempt INTEGER NOT NULL DEFAULT 0, temp_path TEXT NULL, external_job_id TEXT NULL, owned_remote INTEGER NOT NULL DEFAULT 0, etag TEXT NULL, last_error_kind TEXT NULL, last_error_message TEXT NULL, next_attempt_at TEXT NULL, claimed_at TEXT NULL, uploaded_at TEXT NULL, verified_at TEXT NULL, verified_sha256 TEXT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`
-  - `UNIQUE(source_kind, source_id, local_sha256)` dedupes the same content from the same source.
+  - `UNIQUE(source_kind, source_id, local_sha256)` dedupes the same content from the same source. A local file's `source_id` is its root and relative path separated by a NUL. A record made because the verified copy was deleted from the NAS and the user added the file again has a further NUL and a number, so the verified record can stay as it is. `find_latest_by_source` returns the newest one.
   - Partial unique index on `remote_path` where `state NOT IN ('failed','cancelled')`, so two live items can never target the same remote path.
   - `item_events(id INTEGER PK, item_id, from_state, to_state, at, error_kind NULL)` is an append-only audit trail.
   - `queue_state(id INTEGER PK CHECK(id=1), paused_reason TEXT NULL)`.

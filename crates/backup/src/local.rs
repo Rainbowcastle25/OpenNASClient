@@ -11,6 +11,7 @@ use cap_std::{
     fs::{Dir, OpenOptions},
 };
 use opennas_core::{PathSegment, RemotePath};
+use opennas_storage::split_file_source;
 use time::OffsetDateTime;
 
 use crate::BackupError;
@@ -38,8 +39,7 @@ impl LocalSource {
     }
 
     pub(crate) fn from_id(id: &str) -> Result<Self, BackupError> {
-        // A NUL cannot occur in a filesystem path, including on Windows.
-        let (root, relative) = id.split_once('\0').ok_or(BackupError::InvalidRecord)?;
+        let (root, relative) = split_file_source(id).ok_or(BackupError::InvalidRecord)?;
         Ok(Self {
             root: root.into(),
             relative: relative.into(),
@@ -49,6 +49,7 @@ impl LocalSource {
     pub(crate) fn id(&self) -> Result<String, BackupError> {
         let root = self.root.to_str().ok_or(BackupError::InvalidRecord)?;
         let relative = self.relative.to_str().ok_or(BackupError::InvalidRecord)?;
+        // A NUL cannot occur in a filesystem path, including on Windows.
         Ok(format!("{root}\0{relative}"))
     }
 
