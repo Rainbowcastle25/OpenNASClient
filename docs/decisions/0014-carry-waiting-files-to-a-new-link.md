@@ -1,6 +1,6 @@
 # ADR-0014: Carry waiting files over to a new link
 
-Status: Proposed (2026-12-25). Extends ADR-0011. Needs review before it is accepted.
+Status: Proposed (2026-12-25). Extends ADR-0011. A first review approved the core decision (1 to 3, and never sending the old login) and asked for the clarifications that decisions 2, 5, 6 and 7 now contain.
 
 ## Context
 Every link to a companion creates a new device username, and each username has its own local database. Revoking a device, or replacing the companion's certificate, forces a new link (ADR-0011). Files that were still waiting under the old link then never uploaded, and on Android their private copies stayed in app storage.
@@ -15,15 +15,22 @@ Waiting files must move to the new account when it is the same companion. They m
 
 ## Decision
 1. Same certificate: move the waiting files without asking.
-2. Same ID, different certificate: ask once in a native dialog that says how many files are waiting and that the certificate changed. "No" leaves them where they are. The answer is saved with the new account.
+2. Same ID, different certificate: ask in a native dialog that says how many files are waiting and that the certificate differs. The buttons are **Upload here**, **Keep on device** and **Decide later** (Windows shows its own Yes, No and Cancel).
+   - Only the first two are answers. They are saved with the new account, and that account isn't asked about again under this link. "Keep on device" leaves the files where they are.
+   - Decide later, Back, Escape or a tap outside is not an answer. Nothing is saved or moved, no other question follows during that connection, and the next connection asks again.
 3. Anything else, including manual WebDAV accounts: never move.
-4. Each account's database records its companion ID and certificate (schema v8). The app fills them in the next time it connects. For an account from before that, the certificate saved with its login still allows case 1. Its ID is unknown, so if the certificate was replaced before the update, its files don't move.
+4. Each account's database records its companion ID and certificate (schema v8, and v9 for damage reports). The app fills them in the next time it connects. For an account from before that, the certificate saved with its login still allows case 1. Its ID is unknown, so if the certificate was replaced before the update, its files don't move.
 5. The new account copies items into its own queue. The old database is only read, apart from the usual schema migration when it is opened.
    - Each copy keeps its item ID, content hash and remote path. It moves in one transaction in one database, so a crash leaves it either moved or not. The app looks again at every connection and skips what already moved.
-   - An item that was verified or cancelled under any later link isn't moved again.
+   - An item that was verified or cancelled under any earlier link to this companion ID or certificate isn't moved again. This also holds for accounts the user hasn't confirmed or has declined. Otherwise a file deleted from the NAS on purpose would come back after a certificate replacement.
+   - If several private Android copies of one file failed, only one moves. A copy that is still waiting goes before a failed one.
    - Because the remote path is kept, an upload that arrived just before the link ended is found there and only verified. Moved files therefore land in the device folder of the old link.
-   - A private Android copy is removed only after its file is verified, as before.
-6. If an old database is damaged, the new link still works. The app says once that files waiting there can't be moved.
+   - A private Android copy is removed only after its file is verified under this link, or under an earlier account that case 1 or the user's answer puts on this companion. An unconfirmed or declined account never causes a removal.
+6. An account that is only named like this companion can stop a move, but never cause an upload or a deletion. So the most a server that repeats the ID can do is this: a file the user sent to that server doesn't move here by itself. It stays on the device, and adding it again backs it up here.
+7. If an old database is damaged, the new link still works, and the app says once per account that files waiting there may not have moved.
+   - This covers a database that opens but has records that can't be read, whatever its certificate.
+   - If a database can't be opened at all, only the certificate saved with its login can tell whose it was. Without that login, or if the certificate changed too, the account may belong to another NAS, and the app says nothing.
+   - What a damaged account had settled can't be read either. If an older account still lists such a file as waiting, it moves again, and is only verified if it is still on the NAS.
 
 ## Consequences
 - A certificate replacement costs one extra question, and only when files are waiting.

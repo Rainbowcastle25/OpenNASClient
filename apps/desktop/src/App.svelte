@@ -391,7 +391,7 @@
             <button class="refresh" onclick={() => loadFolder(location)} disabled={loading}>Refresh</button>
           </div>
           {#if listing?.truncated}
-            <p class="message">This folder is too big to list in full. Showing {quantity.format(entries.length)} of its items, folders first. Search covers only these. To reach the rest, move some items into subfolders on your NAS.</p>
+            <p class="message">This folder is too big to list in full. Showing {quantity.format(entries.length)} of its items. Other files, and possibly folders, are missing here. Search covers only what is shown. To reach the rest, move some items into subfolders on your NAS.</p>
           {/if}
           {#if listing?.skippedInvalid}
             <p class="message">{quantity.format(listing.skippedInvalid)} {listing.skippedInvalid === 1 ? 'item has a name' : 'items have names'} OpenNAS can’t use and {listing.skippedInvalid === 1 ? 'isn’t' : 'aren’t'} shown.</p>

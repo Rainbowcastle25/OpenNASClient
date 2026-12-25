@@ -71,6 +71,43 @@ async fn a_listing_over_a_bound_returns_what_was_read() {
 }
 
 #[tokio::test]
+async fn a_folder_after_the_bound_is_missing_and_the_list_says_it_is_incomplete() {
+    let body = listing(200);
+    let limits = Limits {
+        listing: Bounds {
+            bytes: body.len() as u64 / 2,
+            responses: 1000,
+        },
+        ..LIMITS
+    };
+    let server = serve(limits, body).await;
+    let listed = server.transport.list_base(1000).await.unwrap();
+    assert!(listed.truncated);
+    assert!(listed.entries.iter().all(|entry| !entry.is_dir));
+}
+
+#[tokio::test]
+async fn a_lookup_refuses_an_answer_over_a_bound_even_if_it_starts_with_the_object() {
+    let object = r#"<D:response><D:href>/dav/photo.jpg</D:href></D:response>"#;
+    let answer =
+        |rest: String| format!(r#"<D:multistatus xmlns:D="DAV:">{object}{rest}</D:multistatus>"#);
+    let path = RemotePath::parse("photo.jpg").unwrap();
+    let fits = answer("<D:response/>".repeat(multistatus::STAT.responses - 1));
+    let server = serve(LIMITS, fits).await;
+    assert!(server.transport.stat(&path).await.unwrap().is_some());
+
+    for rest in [
+        "<D:response/>".repeat(multistatus::STAT.responses),
+        " ".repeat(multistatus::STAT.bytes as usize),
+    ] {
+        let server = serve(LIMITS, answer(rest)).await;
+        let error = server.transport.stat(&path).await.unwrap_err();
+        assert_eq!(error, multistatus::limit_error());
+        assert_eq!((error.kind, error.status), (ErrorKind::Permanent, None));
+    }
+}
+
+#[tokio::test]
 async fn a_connection_lost_during_a_listing_is_an_error_not_a_short_list() {
     use futures_util::stream;
     let body = listing(50);
