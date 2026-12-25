@@ -160,8 +160,16 @@ fn opened_root(app: &AppHandle) -> Result<PathBuf, &'static str> {
     Ok(cache.canonicalize().map_err(|_| OPEN_ERROR)?.join("opened"))
 }
 
+/// Removes private copies a previous run left behind, before any NAS connection.
+pub fn clear_stale(app: &AppHandle) {
+    clear_opened(app);
+    if let Ok(data) = app.path().app_local_data_dir() {
+        let _ = fs::remove_dir_all(data.join(imports::RESTORE_DIRECTORY));
+    }
+}
+
 /// Removes files left from earlier opens.
-pub fn clear_opened(app: &AppHandle) {
+fn clear_opened(app: &AppHandle) {
     if let Ok(root) = opened_root(app) {
         let _ = fs::remove_dir_all(root);
     }

@@ -322,7 +322,10 @@ async fn save_remote_file(
     else {
         return Ok(None);
     };
-    let saved = session.download(href, folder.path().to_owned()).await?;
+    // The picked folder may be reached through a symlink, such as a moved Downloads.
+    let folder = std::fs::canonicalize(folder.path())
+        .map_err(|_| "That folder is unavailable. Choose another one.")?;
+    let saved = session.download(href, folder).await?;
     let name = saved.file_name().unwrap_or_default().to_string_lossy();
     Ok(Some(format!("Saved a copy as {name}.")))
 }
@@ -403,7 +406,7 @@ pub fn run() {
         .plugin(tauri_plugin_opennas_android::init())
         .setup(|app| {
             secrets::install(app.handle().clone());
-            android_files::clear_opened(app.handle());
+            android_files::clear_stale(app.handle());
             Ok(())
         });
     if builder

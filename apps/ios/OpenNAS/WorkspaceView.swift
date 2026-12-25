@@ -335,7 +335,7 @@ private struct ConnectionView: View {
     @State private var password = ""
     @State private var inspection: PairingInspection?
     @State private var confirming = false
-    @State private var checking = false
+    @State private var progress: String?
     @State private var deviceName = UIDevice.current.model
 
     private var linked: NASDestination? { model.destination.flatMap { $0.pinnedSHA256 == nil ? nil : $0 } }
@@ -347,8 +347,8 @@ private struct ConnectionView: View {
                 if let linked {
                     LabeledContent("Linked NAS", value: linked.endpoint.host() ?? linked.endpoint.absoluteString)
                 }
-                if checking {
-                    ProgressView("Checking link")
+                if let progress {
+                    ProgressView(progress)
                 } else {
                     PasteButton(payloadType: String.self) { links in
                         Task { @MainActor in await inspect(links.first ?? "") }
@@ -392,7 +392,13 @@ private struct ConnectionView: View {
         .alert("Link this NAS?", isPresented: $confirming, presenting: inspection) { inspection in
             if inspection.summary().updateMessage == nil {
                 TextField("Name for this device", text: $deviceName)
-                Button("Link") { Task { _ = await model.link(inspection, deviceName: deviceName) } }
+                Button("Link") {
+                    Task { @MainActor in
+                        progress = "Linking NAS"
+                        defer { progress = nil }
+                        _ = await model.link(inspection, deviceName: deviceName)
+                    }
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: { inspection in
@@ -405,8 +411,8 @@ private struct ConnectionView: View {
 
     @MainActor
     private func inspect(_ link: String) async {
-        checking = true
-        defer { checking = false }
+        progress = "Checking link"
+        defer { progress = nil }
         do {
             inspection = try await inspectPairingLink(link: link)
             confirming = true

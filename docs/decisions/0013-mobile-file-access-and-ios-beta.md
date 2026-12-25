@@ -14,7 +14,7 @@ The owner's goal for the mobile release is that the household can reach the file
 ## Decision
 1. **Download.** `opennas-backup::download_entry` fetches one listed file into a folder.
    - It takes a server href validated by `RemoteEntry::from_href`. It refuses `.opennas` itself, in any letter case, and calls `stat_entry` first to reject missing entries and collections.
-   - It downloads into the same private staging as restore, checks the byte count against `Content-Length` when present, syncs, then publishes without overwriting. Names use restore's portable mapping and conflict suffixes. An interrupted download never leaves a partial file under the real name.
+   - It downloads into the same private staging as restore, checks the byte count against `Content-Length` when present, syncs, then publishes without overwriting. Names use restore's portable mapping and conflict suffixes. On Linux drives without hard links, publishing falls back to `RENAME_NOREPLACE`. On iOS the destination is opened from its parent inside the app's container, because the sandbox denies walking down from `/`. An interrupted download never leaves a partial file under the real name.
    - It never touches backup records, and a downloaded file never counts as backed up. No earlier hash exists for these files, so integrity rests on TLS and HTTP framing. The UI says "Saved a copy", never "verified".
 2. **Android and desktop.** The file inspector gains **Save a copy** and, on Android, **Open**.
    - Save stages the download in the existing private restore directory, then exports through the system save picker with the existing read-back check. Desktop writes to a new file in a folder the user picks.

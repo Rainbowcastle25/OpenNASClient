@@ -106,7 +106,12 @@ final class WorkspaceModel {
 
     /// Links a companion the user just confirmed.
     func link(_ inspection: PairingInspection, deviceName: String) async -> Bool {
-        guard !working else { return false }
+        // Returning from the companion's page in Safari starts maintenance. Let it finish first.
+        for _ in 0..<100 where working { try? await Task.sleep(for: .milliseconds(100)) }
+        guard !working else {
+            message = "OpenNAS is still busy with the current NAS. Paste the link again in a moment."
+            return false
+        }
         working = true
         defer { finishWork() }
         message = nil

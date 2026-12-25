@@ -98,6 +98,8 @@ jobs:
             -authenticationKeyID "$ASC_KEY_ID" \
             -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
             | tee "$log" | grep -E '(error|EXPORT|Upload|upload)' || true
+          # xcodebuild prints its arguments. GitHub masks secrets in job logs but not in artifacts.
+          sed -i '' -e "s/$ASC_KEY_ID/[key id]/g" -e "s/$ASC_ISSUER_ID/[issuer id]/g" -e "s/$APPLE_TEAM_ID/[team id]/g" "$log"
           grep -q 'EXPORT SUCCEEDED' "$log" || {
             if grep -qiE 'cloud.?managed|certificate|not authorized|permission|role' "$log"; then
               echo "::error::Cloud signing failed. The App Store Connect API key needs the Admin role."

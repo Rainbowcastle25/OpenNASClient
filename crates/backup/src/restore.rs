@@ -347,11 +347,23 @@ impl RestoreTemp {
 /// Publishes the staged file under `name` without replacing anything there.
 ///
 /// Android's SELinux policy denies hard links to app processes, so Android
-/// renames with `RENAME_NOREPLACE` instead. Both fail atomically with
+/// renames with `RENAME_NOREPLACE` instead. Linux does the same on drives without
+/// hard links, such as exFAT USB sticks. Both fail atomically with
 /// `AlreadyExists` when the name is taken, including by a symlink.
 #[cfg(not(target_os = "android"))]
 fn publish_noclobber(staging: &Dir, destination: &Dir, name: &Path) -> io::Result<()> {
-    staging.hard_link(STAGED_FILE, destination, name)
+    match staging.hard_link(STAGED_FILE, destination, name) {
+        #[cfg(target_os = "linux")]
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::Unsupported
+            ) =>
+        {
+            rename_noreplace(staging, destination, name)
+        }
+        result => result,
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -359,7 +371,7 @@ fn publish_noclobber(staging: &Dir, destination: &Dir, name: &Path) -> io::Resul
     rename_noreplace(staging, destination, name)
 }
 
-#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+#[cfg(any(target_os = "android", target_os = "linux"))]
 fn rename_noreplace(staging: &Dir, destination: &Dir, name: &Path) -> io::Result<()> {
     use rustix::fs::{RenameFlags, renameat_with};
     renameat_with(

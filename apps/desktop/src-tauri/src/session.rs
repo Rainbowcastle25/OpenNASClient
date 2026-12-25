@@ -50,7 +50,7 @@ fn download_error(error: BackupError) -> String {
         ErrorKind::InvalidInput => "That item can't be downloaded.".into(),
         _ => match error {
             BackupError::Transport(error) => error.message.to_string(),
-            _ => "OpenNAS could not save the download.".into(),
+            _ => "OpenNAS could not save to that folder. Choose another one.".into(),
         },
     }
 }
