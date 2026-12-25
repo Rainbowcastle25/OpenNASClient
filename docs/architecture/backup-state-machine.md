@@ -45,7 +45,7 @@ Cancelled    -> Queued         (explicit user re-enable only; attempt reset)
 
 A user retry is one of these, and each needs any leftover temp object deleted first:
 
-- `Engine::retry_failed`, which the apps call when the user starts a backup run. It queues every `Failed` item, except those with a pending source rescan. Automatic and background passes never call it. On Android, where each pick of a file is its own private copy, it retries one copy and leaves the others once that one is queued or verified.
+- `Engine::retry_failed`, which the apps call when the user starts a backup run. It queues every `Failed` item, except those with a pending source rescan. Automatic and background passes never call it. On Android, where each pick of a file is its own private copy, it retries one copy and leaves the others while that one is in progress or once it is verified. A backup verified before a copy was picked never stands in for it, because the NAS file may have been deleted since.
 - Adding the same file version again. A picked file also re-enables a `Cancelled` item. A photo library scan doesn't, because it passes over every photo.
 
 Every other transition is invalid and returns `StateError::InvalidTransition { from, to }`. `Verified` is terminal for that item. If the source changes later, the engine creates a new item and new version, and never rewrites a `Verified` record.
@@ -78,7 +78,7 @@ The engine records final-write intent before a MOVE. If the outcome is unknown, 
 - Error classes: `Transient` (network, timeout, 5xx except 507, 408, 429), `AuthRequired` (401), `Forbidden` (403, permanent), `StorageFull` (507 / ENOSPC), `Conflict` (412 / 409), `Integrity` (hash mismatch), `SourceChanged`, `Permanent` (anything else 4xx, malformed responses).
 - Backoff for `Transient`: `min(2s × 2^attempt, 15 min)`. Jitter comes from an injectable RNG, which is the zero RNG in tests. The maximum is 8 attempts, after which the item goes to `Failed`.
 - `AuthRequired` and `StorageFull` **pause the whole queue** (a queue-level `PausedReason`) instead of burning per-item attempts. Interrupted uploads keep the same attempt count. Their owned temp cleanup still runs, including retries with backoff while paused.
-- `Conflict` triggers re-planning (a new name) without counting as an attempt. It is capped at 100 suffixes, after which the item goes to `Failed`. Planning a new item never runs out of names: after 100 suffixes it uses the original stem plus a short digest of the source and content, because iOS gives the extra files of every edited photo the same name. A retried item that finds every name taken moves to such a name too, and later suffixes count from it.
+- `Conflict` triggers re-planning (a new name) without counting as an attempt. It is capped at 100 suffixes, after which the item goes to `Failed`. Planning a new item never runs out of names: after 100 suffixes it uses the original stem plus a short digest of the source and content, because iOS gives the extra files of every edited photo the same name. A retried or rescanned item that finds every name taken, or that failed with `Conflict`, moves to such a name too, and later suffixes count from it.
 - The first source-change rescan is due immediately. Repeated source changes back off across versions of the same source using the retry policy. The replacement version inherits the rescan failure count until it verifies.
 - Time comes from an injectable `Clock` trait so tests are deterministic.
 

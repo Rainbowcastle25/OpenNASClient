@@ -54,7 +54,7 @@ pub fn sweep(root: &Path, records: &Store) -> Result<(), &'static str> {
 }
 
 /// Removes the private copy of a failed pick once another pick of the same file
-/// is verified on the NAS. The engine no longer retries the failed one.
+/// is verified on the NAS after it. The engine no longer retries the failed one.
 fn sweep_superseded(root: &Path, records: &Store) -> Result<(), StoreError> {
     let mut offset = 0;
     loop {
@@ -72,6 +72,7 @@ fn sweep_superseded(root: &Path, records: &Store) -> Result<(), StoreError> {
             };
             let verified = records.live_files_with_hash(hash)?.iter().any(|other| {
                 other.state == BackupState::Verified
+                    && other.stands_in_for(record)
                     && import_source(root, other).is_some_and(|(_, twin)| twin == name)
             });
             // A copy that can't be removed now is tried again on the next sweep.
@@ -348,10 +349,15 @@ mod tests {
         let root = temp.path().join(DIRECTORY);
         let mut store = Store::open(temp.path().join("items.sqlite3")).unwrap();
         store.acquire_engine_lease(Uuid::new_v4()).unwrap();
-        let mut add = |name: &str, state: BackupState| {
+        let mut add = |name: &str, state: BackupState, seconds: i64| {
             let directory = root.join(Uuid::new_v4().to_string());
             let copy = private_copy(&directory, name);
-            let item = plan(&mut store, &directory, name);
+            let mut source = source_item(&directory, name);
+            source.created_at = NOW + time::Duration::seconds(seconds);
+            let mut planned = TransitionPatch::new(source.created_at);
+            planned.local_sha256 = Some(HASH);
+            planned.remote_path = Some(RemotePath::parse(&format!("{seconds}-{name}")).unwrap());
+            let item = store.insert_planned(&source, &planned, None).unwrap();
             let claim = store.claim_next(ClaimExecutor::Engine, NOW, 1).unwrap();
             assert_eq!(claim[0].id, item.id);
             let mut patch = TransitionPatch::new(NOW);
@@ -366,13 +372,16 @@ mod tests {
             }
             copy
         };
-        let superseded = add("video.mp4", BackupState::Failed);
-        add("video.mp4", BackupState::Verified);
-        let needed = add("other.mp4", BackupState::Failed);
+        let superseded = add("video.mp4", BackupState::Failed, 0);
+        add("video.mp4", BackupState::Verified, 0);
+        let needed = add("other.mp4", BackupState::Failed, 0);
+        // Picked after the backup, so that backup may be gone from the NAS by now.
+        let picked_later = add("video.mp4", BackupState::Failed, 60);
 
         sweep(&root, &store).unwrap();
         assert!(!superseded.exists());
         assert!(needed.exists());
+        assert!(picked_later.exists());
     }
 
     #[test]
