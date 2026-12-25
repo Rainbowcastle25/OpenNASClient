@@ -97,6 +97,7 @@ dd { margin-top: 3px; font-weight: 650; font-size: .85rem; }
 .connect details label { margin-top: 7px; }
 .connect summary { color: var(--blue); cursor: pointer; }
 .add-nas { width: min(calc(100% - 40px), 600px); margin: 24px 20px; }
+.inspector h2 + .actions { margin-top: 10px; }
 .pair-paste { display: flex; gap: 12px; }
 .pair-paste input { min-width: 0; flex: 1; border: 1px solid var(--line); background: white; padding: 11px; }
 .pair-button { min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; flex: none; }
