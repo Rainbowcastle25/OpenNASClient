@@ -1,6 +1,6 @@
 # OpenNAS Client
 
-A privacy-first, open-source client that backs up photos, videos and files to a user-owned NAS over WebDAV/HTTPS, and proves each copy arrived. Rust engine, Tauri desktop app, SwiftUI iOS app.
+A privacy-first, open-source client that backs up photos, videos and files to a user-owned NAS over WebDAV/HTTPS, and proves each copy arrived. Rust engine, Tauri desktop app, SwiftUI iOS app, and the `opennas-companion` NAS container (pairing and WebDAV).
 
 [ROADMAP.md](ROADMAP.md) says which platforms and features are in scope and which are deferred. Don't scaffold deferred ones. [TASKS.md](TASKS.md) holds task briefs, and [PROGRESS.md](PROGRESS.md) records gate evidence. Both are long: search for your task or gate and read only that section.
 
@@ -18,12 +18,13 @@ Never bypass a phase gate. Gate B, the full integration suite passing with nothi
 - Never overwrite a remote object. Delete only engine-owned temp or quarantine objects (`OwnedRemoteObject`). Never delete local originals.
 - Never store or log credentials. Wrap them in `Secret<T>`, and sanitize errors before saving or showing them.
 - Validate server hrefs, XML, filenames and metadata through the typed validators (`RemotePath` and others).
-- Never connect to a real NAS or ask for personal credentials. Tests use the Docker server on `127.0.0.1` with synthetic credentials.
+- `opennas-companion` is the project's only network service: LAN-only, HTTPS-only (no HTTP listener), never given the Docker socket, and covered by the threat model (T16–T22). Client apps never expose one. Changes to its pairing or admin code get the security-level review.
+- Never connect to a real NAS or ask for personal credentials. Tests use the Docker WebDAV server and the locally built companion on `127.0.0.1` with synthetic credentials.
 - No custom crypto (`sha2`, `rustls`). `unsafe` is forbidden except in generated UniFFI scaffolding, which needs an ADR.
 
 ## Architecture
 
-- `core` ← `protocol`, `storage` ← `backup` ← apps and `mobile-bindings`. `core` depends on no workspace crate, `protocol` never touches SQLite, and `storage` never touches the network.
+- `core` ← `protocol`, `storage` ← `backup` ← apps and `mobile-bindings`. `core` depends on no workspace crate, `protocol` never touches SQLite, and `storage` never touches the network. `companion` depends only on `core`, and clients never depend on it.
 - Backup logic stays in Rust. Swift and TypeScript only call the engine. PhotoKit, credential storage and background scheduling stay native.
 - Pass values and byte chunks across FFI, never raw credentials, file descriptors or OS handles.
 - Stream large data. Never `read_to_end` a user file or an unbounded response.
@@ -41,6 +42,7 @@ cargo deny check
 scripts/webdav-test-env.sh up        # Docker WebDAV server on 127.0.0.1:8443
 scripts/webdav-test-env.sh test      # integration tests; run for protocol, backup or test-env changes
 scripts/webdav-test-env.sh down
+scripts/companion-test-env.sh test   # builds the companion image and runs the Gate P pairing suite
 ```
 
 If `cargo` reports no toolchain, use `mise x rust@1.100.0 -- cargo ...`.

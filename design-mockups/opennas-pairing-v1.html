@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenNAS pairing</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700&family=IBM+Plex+Mono:wght@500&family=IBM+Plex+Sans:wght@400;500&family=Newsreader:wght@500;600&display=swap">
+<style>
+/* Icon-first design tokens. Generated from tokens.json; edit that and regenerate.
+   Set data-theme="light" | "dark" (Blueprint) or "warm" (Warm) on the root. */
+
+:root {
+  --font-display: "Archivo", "Helvetica Neue", Arial, sans-serif;
+  --font-sans: "IBM Plex Sans", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --font-serif: "Newsreader", "Iowan Old Style", Georgia, serif;
+  --font-system: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 16px;
+  --space-4: 24px;
+  --space-5: 40px;
+  --space-6: 64px;
+  --radius-none: 0px;
+  --radius-sm: 2px;
+  --radius-md: 4px;
+  --radius-warm-sm: 6px;
+  --radius-warm-md: 8px;
+  --radius-warm-lg: 10px;
+  --radius-warm-xl: 12px;
+  --radius-round: 999px;
+  --stroke-hair: 1px;
+  --stroke-icon: 1.5px;
+  --stroke-heavy: 2px;
+  --icon-sm: 16px;
+  --icon-md: 20px;
+  --icon-lg: 24px;
+}
+
+:root, [data-theme="light"] {  /* Blueprint paper */
+  --paper: #f2f4f5;
+  --surface: #ffffff;
+  --ink: #14202b;
+  --muted: #5a6b7a;
+  --line: #b8c4ce;
+  --line-strong: #7a8b99;
+  --grid: #dfe6ea;
+  --structure: #1d4e89;
+  --accent: #e8590c;
+  --accent-text: #b8430a;
+  --on-accent: #14202b;
+  --ok: #1f7a4d;
+  --danger: #b3261e;
+}
+
+[data-theme="dark"] {  /* Blueprint ink */
+  --paper: #0e1b2a;
+  --surface: #14273b;
+  --ink: #e6edf3;
+  --muted: #9aaec0;
+  --line: #2c4259;
+  --line-strong: #5b7893;
+  --grid: #172c42;
+  --structure: #6fa3db;
+  --accent: #ff7a33;
+  --accent-text: #ff8f52;
+  --on-accent: #0e1b2a;
+  --ok: #4cc38a;
+  --danger: #ff8a80;
+}
+
+[data-theme="warm"] {  /* Warm */
+  --paper: #12100d;
+  --surface: #1c1915;
+  --ink: #f1ebe1;
+  --muted: #a59c8d;
+  --line: #2e2923;
+  --line-strong: #6e6557;
+  --grid: #1a1713;
+  --structure: #d9a35b;
+  --accent: #d9a35b;
+  --accent-text: #d9a35b;
+  --on-accent: #1a1208;
+  --ok: #6fbf8f;
+  --danger: #e58c7a;
+}
+
+/* Type styles */
+.t-display { font-family: var(--font-display); font-size: 56px; line-height: 60px; font-weight: 700; letter-spacing: -0.01em; }
+.t-title { font-family: var(--font-display); font-size: 32px; line-height: 36px; font-weight: 700; }
+.t-heading { font-family: var(--font-display); font-size: 20px; line-height: 28px; font-weight: 600; }
+.t-body { font-family: var(--font-sans); font-size: 15px; line-height: 22px; font-weight: 400; }
+.t-label { font-family: var(--font-sans); font-size: 13px; line-height: 18px; font-weight: 500; }
+.t-figure { font-family: var(--font-mono); font-size: 14px; line-height: 20px; font-weight: 500; }
+.t-figure-lg { font-family: var(--font-mono); font-size: 32px; line-height: 36px; font-weight: 500; }
+.t-warm-title { font-family: var(--font-serif); font-size: 36px; line-height: 40px; font-weight: 500; }
+.t-warm-subtitle { font-family: var(--font-serif); font-size: 18px; line-height: 24px; font-weight: 500; }
+.t-warm-row { font-family: var(--font-system); font-size: 16px; line-height: 22px; font-weight: 500; }
+.t-warm-figure { font-family: var(--font-system); font-size: 14px; line-height: 20px; font-weight: 500; }
+
+/* Icon-first components. Requires tokens.css and a data-theme on the root.
+   Blueprint themes (light, dark) are square with square-cap icons.
+   The warm theme is rounded with round-cap icons. */
+
+.ic { width: var(--icon-md); height: var(--icon-md); flex: none; fill: none; stroke: currentColor; stroke-width: var(--stroke-icon); }
+[data-theme="warm"] .ic { stroke-linecap: round; stroke-linejoin: round; }
+:root:not([data-theme="warm"]) .ic, [data-theme="light"] .ic, [data-theme="dark"] .ic { stroke-linecap: square; stroke-linejoin: miter; }
+.ic--sm { width: var(--icon-sm); height: var(--icon-sm); }
+.ic--lg { width: var(--icon-lg); height: var(--icon-lg); }
+
+/* Icon button: 40px visible, 44px tap area. */
+.ib { position: relative; display: inline-flex; align-items: center; justify-content: center;
+  min-width: 40px; height: 40px; padding: 0; background: transparent; color: var(--muted);
+  border: var(--stroke-hair) solid var(--line-strong); border-radius: var(--radius-sm);
+  cursor: pointer; text-decoration: none; font-variant-numeric: tabular-nums; }
+.ib::before { content: ""; position: absolute; inset: -2px; }
+.ib:hover { color: var(--ink); border-color: var(--ink); }
+.ib--ghost { border-color: transparent; }
+.ib--ghost:hover { border-color: var(--line-strong); }
+.ib--selected, .ib[aria-pressed="true"] { border: var(--stroke-heavy) solid var(--structure); color: var(--structure); }
+[data-theme="warm"] .ib { border-radius: var(--radius-warm-md); }
+[data-theme="warm"] .ib--selected { border: var(--stroke-hair) solid var(--line-strong); background: var(--surface); }
+
+/* Primary action: the one accent fill per screen. */
+.ib--primary { width: 48px; height: 48px; border: 0; background: var(--accent); color: var(--on-accent); }
+.ib--primary:hover { color: var(--on-accent); }
+[data-theme="warm"] .ib--primary { width: 52px; height: 52px; border-radius: var(--radius-round); }
+
+/* Focus ring. */
+.ib:focus-visible, input:focus-visible, a:focus-visible { outline: var(--stroke-heavy) solid var(--structure); outline-offset: 2px; }
+
+/* Tooltip: set data-tip="Label" (3 words or fewer) next to the same aria-label.
+   Appears after 400ms of hover or keyboard focus. */
+[data-tip] { position: relative; }
+[data-tip]::after { content: attr(data-tip); position: absolute; top: calc(100% + 8px); left: 50%;
+  transform: translateX(-50%); padding: 4px 8px; background: var(--ink); color: var(--paper);
+  border-radius: var(--radius-md); font-size: 13px; line-height: 18px; font-weight: 500;
+  white-space: nowrap; opacity: 0; pointer-events: none; z-index: 10; }
+[data-theme="warm"] [data-tip]::after { border-radius: var(--radius-warm-sm); }
+[data-tip]:hover::after, [data-tip]:focus-visible::after { animation: tip-in 0s linear 400ms forwards; }
+@keyframes tip-in { to { opacity: 1; } }
+
+/* Status icons: always paired with their icon, never color alone. */
+.status-ok { color: var(--ok); }
+.status-bad { color: var(--danger); }
+
+body { margin: 0; background: var(--paper); color: var(--ink); font: 400 15px/22px var(--font-sans); }
+[data-theme="warm"] body { font-family: var(--font-system); }
+.screen[hidden] { display: none; }
+.cover { flex: none; overflow: hidden; border: 1px solid var(--line); }
+.cover svg { display: block; width: 100%; height: 100%; }
+.num { font-variant-numeric: tabular-nums; }
+[data-theme="light"] .num, [data-theme="dark"] .num { font-family: var(--font-mono); }
+.ib[data-toggle="fav"][aria-pressed="true"] { border-color: var(--line-strong); color: var(--ink); }
+.ib[data-toggle="fav"][aria-pressed="true"] .ic { fill: currentColor; }
+/* Mockup chrome (not part of the design): hide with ?clean */
+.mock-bar { position: fixed; top: 8px; right: 8px; z-index: 100; display: flex; gap: 2px; align-items: center; padding: 4px;
+  background: var(--surface); border: 1px solid var(--line-strong); border-radius: 6px; font: 500 12px/16px system-ui, sans-serif; }
+.mock-bar a, .mock-bar button { padding: 4px 8px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); cursor: pointer; text-decoration: none; font: inherit; }
+.mock-bar a[aria-current="true"], .mock-bar button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+.mock-bar i { width: 1px; height: 14px; margin: 0 4px; background: var(--line-strong); }
+
+.app {display:flex; min-height:100vh} .rail {width:64px; flex:none; border-right:1px solid var(--line); display:flex; flex-direction:column; align-items:center; gap:8px; padding-top:24px} .rail a {display:flex; align-items:center; justify-content:center; width:44px; height:44px; color:var(--muted)} .rail a.active {color:var(--structure); background:var(--surface)} .main {width:min(1120px, calc(100% - 64px)); padding:64px 40px; box-sizing:border-box} .top {display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--line); padding-bottom:24px} h1 {font:700 32px/36px var(--font-display); margin:0} h2 {font:600 20px/28px var(--font-display); margin:0 0 16px} .muted {color:var(--muted)} .fig {font:500 32px/36px var(--font-mono)} .small {font:500 13px/18px var(--font-sans)} .grid {display:grid; grid-template-columns:2fr 1fr; gap:40px; margin-top:40px} .stats {display:grid; grid-template-columns:repeat(3,1fr); border:1px solid var(--line); margin-top:24px} .stat {padding:24px; border-right:1px solid var(--line)} .stat:last-child {border:0} .stat div:last-child {margin-top:8px} .bar {height:6px; background:var(--line); margin:16px 0} .bar span {display:block; height:100%; background:var(--structure)} .row {display:flex; align-items:center; gap:16px; min-height:55px; border-bottom:1px solid var(--line)} .row .grow {flex:1} .row .ic {color:var(--muted)} .row .status-ok {color:var(--ok)} .row .status-bad {color:var(--danger)} .panel {border:1px solid var(--line); padding:24px; margin-top:24px} .fields {max-width:600px; display:grid; gap:20px; margin-top:32px} label {display:grid; gap:8px} input, select {box-sizing:border-box; width:100%; padding:12px; background:var(--surface); color:var(--ink); border:1px solid var(--line-strong); font:inherit} .action {display:inline-flex; align-items:center; gap:8px; padding:12px 18px; background:var(--accent); color:var(--on-accent); border:0; text-decoration:none; font:500 15px var(--font-sans); cursor:pointer} .plain {color:var(--ink); text-decoration:none} .photos {display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin-top:32px} .photo {aspect-ratio:1; min-width:0} .photo .cover {width:100%; height:100%; box-sizing:border-box} .notice {display:flex; gap:16px; align-items:center; border:1px solid var(--line-strong); padding:16px; margin-top:24px} .notice .grow {flex:1} .fingerprint {font:500 14px/24px var(--font-mono); overflow-wrap:anywhere} .mobile-frame {max-width:390px; border:1px solid var(--line-strong); margin:auto} .tablet-frame {max-width:768px; border:1px solid var(--line-strong); margin:auto} .frame .main {padding:56px 24px; width:calc(100% - 64px)} .frame .grid {grid-template-columns:1fr} .frame .stats {grid-template-columns:1fr} .frame .stat {border-right:0;border-bottom:1px solid var(--line)} .frame .photos {grid-template-columns:repeat(2,1fr)} @media(max-width:700px) {.main {padding:64px 20px}.grid {grid-template-columns:1fr}.photos {grid-template-columns:repeat(2,1fr)}.stats {grid-template-columns:1fr}.stat {border-right:0;border-bottom:1px solid var(--line)} .mock-bar {max-width:90vw; overflow:auto} }
+.nas {max-width:720px; margin:0 auto; padding:64px 24px}
+.brand {display:flex; align-items:center; gap:12px; border-bottom:1px solid var(--line); padding-bottom:24px}
+.brand .grow {flex:1}
+.linkbox {display:flex; gap:12px; align-items:center; border:2px solid var(--structure); padding:16px; margin-top:32px}
+.linkbox code {flex:1; font:500 14px/22px var(--font-mono); overflow-wrap:anywhere}
+.count {font:500 32px/36px var(--font-mono)}
+.fp {font:500 14px/22px var(--font-mono)}
+.summary {display:grid; grid-template-columns:auto 1fr; gap:12px 16px; align-items:center; border:1px solid var(--line); padding:24px; margin-top:24px; max-width:600px}
+.paste {display:flex; gap:12px; max-width:600px; margin-top:32px}
+.paste input {flex:1}
+.new {border-left:2px solid var(--structure); padding-left:12px}
+.spin {animation:spin 1.6s linear infinite} @keyframes spin {to {transform:rotate(360deg)}}
+</style>
+</head>
+<body>
+
+<!-- Icon sprite: starter glyphs, use <svg class="ic"><use href="#i-play"/></svg>. Swap in exact Lucide paths when available. -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4L19 12L7 20Z"/></symbol>
+<symbol id="i-pause" viewBox="0 0 24 24"><path d="M7 5H10V19H7Z M14 5H17V19H14Z"/></symbol>
+<symbol id="i-prev" viewBox="0 0 24 24"><path d="M6 5V19 M19 5L9 12L19 19Z"/></symbol>
+<symbol id="i-next" viewBox="0 0 24 24"><path d="M18 5V19 M5 5L15 12L5 19Z"/></symbol>
+<symbol id="i-shuffle" viewBox="0 0 24 24"><path d="M3 7H7L17 17H21 M3 17H7L10 14 M14 10L17 7H21 M18 4L21 7L18 10 M18 14L21 17L18 20"/></symbol>
+<symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 20C5 14.5 3 11 3 8.5A4.5 4.5 0 0 1 12 7A4.5 4.5 0 0 1 21 8.5C21 11 19 14.5 12 20Z"/></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 4V20 M4 12H20"/></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><path d="M10 17a7 7 0 1 0 0-14a7 7 0 0 0 0 14Z M15 15L21 21"/></symbol>
+<symbol id="i-library" viewBox="0 0 24 24"><path d="M4 4V20 M9 4V20 M14 5L19 20"/></symbol>
+<symbol id="i-disc" viewBox="0 0 24 24"><path d="M12 21a9 9 0 1 0 0-18a9 9 0 0 0 0 18Z M12 15a3 3 0 1 0 0-6a3 3 0 0 0 0 6Z"/></symbol>
+<symbol id="i-user" viewBox="0 0 24 24"><path d="M12 11a4 4 0 1 0 0-8a4 4 0 0 0 0 8Z M4 21c0-4 3.5-6 8-6s8 2 8 6"/></symbol>
+<symbol id="i-note" viewBox="0 0 24 24"><path d="M9 18V5L20 3V16 M9 18a3 3 0 1 1-6 0a3 3 0 0 1 6 0Z M20 16a3 3 0 1 1-6 0a3 3 0 0 1 6 0Z"/></symbol>
+<symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6H10L12 8H21V19H3Z"/></symbol>
+<symbol id="i-list" viewBox="0 0 24 24"><path d="M4 6H14 M4 12H14 M4 18H10 M18 16V6 M18 16a2 2 0 1 1-4 0a2 2 0 0 1 4 0Z"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="M4 12L9 17L20 6"/></symbol>
+<symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3L22 20H2Z M12 10V14 M12 17V18"/></symbol>
+<symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12A8 8 0 1 1 17.7 6.3 M20 4V9H15"/></symbol>
+<symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4 M7 9L12 4L17 9 M4 16V20H20V16"/></symbol>
+<symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3H14L18 7V21H6Z M14 3V7H18"/></symbol>
+<symbol id="i-cube" viewBox="0 0 24 24"><path d="M12 3L20 7.5V16.5L12 21L4 16.5V7.5Z M12 12L20 7.5 M12 12V21 M12 12L4 7.5"/></symbol>
+<symbol id="i-ruler" viewBox="0 0 24 24"><path d="M3 16L16 3L21 8L8 21Z M7 12L9.5 14.5 M10 9L12.5 11.5 M13 6L15.5 8.5"/></symbol>
+<symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 3L21 8L12 13L3 8Z M3 13L12 18L21 13"/></symbol>
+<symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9H8L13 5V19L8 15H4Z M17 9a4 4 0 0 1 0 6"/></symbol>
+<symbol id="i-bars" viewBox="0 0 24 24"><path d="M6 20V12 M12 20V4 M18 20V9"/></symbol>
+<symbol id="i-clock" viewBox="0 0 24 24"><path d="M12 21a9 9 0 1 0 0-18a9 9 0 0 0 0 18Z M12 7V12L15 14"/></symbol>
+<symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0L19 10.7a4 4 0 0 0-5.7-5.7L12 6.3 M14 10a4 4 0 0 0-5.7 0L5 13.3a4 4 0 0 0 5.7 5.7L12 17.7"/></symbol>
+<symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 9H20V20H9Z M15 9V4H4V15H9"/></symbol>
+<symbol id="i-server" viewBox="0 0 24 24"><path d="M3 4H21V10H3Z M3 14H21V20H3Z M7 7H7.01 M7 17H7.01"/></symbol>
+<symbol id="i-laptop" viewBox="0 0 24 24"><path d="M5 5H19V15H5Z M2 19H22"/></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6L18 18 M18 6L6 18"/></symbol>
+<symbol id="i-lock" viewBox="0 0 24 24"><path d="M5 11H19V21H5Z M8 11V7a4 4 0 0 1 8 0V11"/></symbol>
+<symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3L20 6V12C20 17 16 20 12 21C8 20 4 17 4 12V6Z M9 12L11 14L15 10"/></symbol>
+<symbol id="i-paste" viewBox="0 0 24 24"><path d="M9 4H15V7H9Z M9 5H5V21H19V5H15"/></symbol>
+<symbol id="i-logout" viewBox="0 0 24 24"><path d="M10 4H4V20H10 M15 8L19 12L15 16 M9 12H19"/></symbol>
+</svg>
+
+<div class="mock-bar" data-mock-chrome></div>
+
+<section class="screen" data-screen="nas-setup" data-title="NAS setup"><div class="nas"><div class="brand"><svg class="ic ic--lg" aria-hidden="true"><use href="#i-server"/></svg><h1 class="grow">Home NAS</h1><span class="muted small num">v0.1.0</span></div><form class="fields"><label>Admin password<input type="password" value="••••••••••••••"></label><label>Confirm<input type="password" value="••••••••••••••"></label>
+<div class="row" style="border:0"><svg class="ic " aria-hidden="true"><use href="#i-clock"/></svg><span class="num">13:47</span></div><div><a class="action" href="#nas-empty"><svg class="ic " aria-hidden="true"><use href="#i-lock"/></svg> Set password</a></div></form></div></section>
+<section class="screen" data-screen="nas-closed" data-title="Setup closed"><div class="nas"><div class="brand"><svg class="ic ic--lg" aria-hidden="true"><use href="#i-server"/></svg><h1 class="grow">Home NAS</h1><span class="muted small num">v0.1.0</span></div><div class="notice"><svg class="ic status-bad" aria-hidden="true"><use href="#i-lock"/></svg><span class="grow">Setup closed</span><span class="muted small num">/state</span></div></div></section>
+<section class="screen" data-screen="nas-login" data-title="NAS login"><div class="nas"><div class="brand"><svg class="ic ic--lg" aria-hidden="true"><use href="#i-server"/></svg><h1 class="grow">Home NAS</h1><span class="muted small num">v0.1.0</span></div><form class="fields"><label>Password<input type="password" value="••••••••••••••"></label><div><a class="action" href="#nas-home"><svg class="ic " aria-hidden="true"><use href="#i-lock"/></svg> Sign in</a></div></form></div></section>
+<section class="screen" data-screen="nas-empty" data-title="NAS empty"><div class="nas"><div class="brand"><svg class="ic ic--lg" aria-hidden="true"><use href="#i-server"/></svg><h1 class="grow">Home NAS</h1><span class="muted small num">v0.1.0</span><a class="ib ib--ghost" href="#nas-login" aria-label="Sign out" title="Sign out" data-tip="Sign out"><svg class="ic " aria-hidden="true"><use href="#i-logout"/></svg></a></div><div class="row"><svg class="ic " aria-hidden="true"><use href="#i-shield"/></svg><span class="grow fp">3f9a 1c02 7be4 90d1 c55e 0a7d 2e19 8b40 6d3c f1a8 9e27 54b0 0c6f a913 7d82 e4c5</span><a class="ib " href="#" aria-label="Copy fingerprint" title="Copy fingerprint" data-tip="Copy fingerprint"><svg class="ic " aria-hidden="true"><use href="#i-copy"/></svg></a></div><div style="text-align:center;padding:64px 0"><svg class="ic" style="width:48px;height:48px;color:var(--muted)" aria-hidden="true"><use href="#i-laptop"/></svg><div style="margin-top:24px"><a class="action" href="#nas-link"><svg class="ic " aria-hidden="true"><use href="#i-link"/></svg> Link device</a></div></div></div></section>
+<section class="screen" data-screen="nas-home" data-title="NAS home"><div class="nas"><div class="brand"><svg class="ic ic--lg" aria-hidden="true"><use href="#i-server"/></svg><h1 class="grow">Home NAS</h1><span class="muted small num">v0.1.0</span><a class="ib ib--ghost" href="#nas-login" aria-label="Sign out" title="Sign out" data-tip="Sign out"><svg class="ic " aria-hidden="true"><use href="#i-logout"/></svg></a></div><div class="row"><svg class="ic " aria-hidden="true"><use href="#i-shield"/></svg><span class="grow fp">3f9a 1c02 7be4 90d1 c55e 0a7d 2e19 8b40 6d3c f1a8 9e27 54b0 0c6f a913 7d82 e4c5</span><a class="ib " href="#" aria-label="Copy fingerprint" title="Copy fingerprint" data-tip="Copy fingerprint"><svg class="ic " aria-hidden="true"><use href="#i-copy"/></svg></a></div><div class="top" style="margin-top:40px;border:0;padding:0"><h2 style="margin:0" class="num"># 2</h2><a class="action" href="#nas-link"><svg class="ic " aria-hidden="true"><use href="#i-link"/></svg> Link device</a></div><div class="row"><svg class="ic " aria-hidden="true"><use href="#i-laptop"/></svg><span class="grow">rain-desktop</span><span class="muted small num">2026-12-10</span><a class="ib " href="#nas-revoke" aria-label="Revoke" title="Revoke" data-tip="Revoke"><svg class="ic " aria-hidden="true"><use href="#i-x"/></svg></a></div>
+<div class="row"><svg class="ic " aria-hidden="true"><use href="#i-laptop"/></svg><span class="grow">rain-laptop</span><span class="muted small num">2026-12-08</span><a class="ib " href="#nas-revoke" aria-label="Revoke" title="Revoke" data-tip="Revoke"><svg class="ic " aria-hidden="true"><use href="#i-x"/></svg></a></div></div></section>
+<section class="screen" data-screen="nas-link" data-title="NAS link"><div class="nas"><div class="brand"><svg class="ic ic--lg" aria-hidden="true"><use href="#i-server"/></svg><h1 class="grow">Home NAS</h1><span class="muted small num">v0.1.0</span><a class="ib ib--ghost" href="#nas-login" aria-label="Sign out" title="Sign out" data-tip="Sign out"><svg class="ic " aria-hidden="true"><use href="#i-logout"/></svg></a></div><div class="linkbox"><svg class="ic " aria-hidden="true"><use href="#i-link"/></svg><code data-link>opennas://pair/v1#eyJ2IjoxLCJ1cmwiOiJodHRwczovLzE5Mi4xNjguMS4yMDo4NDQzLyIsImZwIjoiM2Y5YTFjMDI3YmU0OTBkMWM1NWUwYTdkMmUxOThiNDA2ZDNjZjFhODllMjc1NGIwMGM2ZmE5MTM3ZDgyZTRjNSIsInRvayI6IlRrRmZRbGd4V2tWeE4zSnFiZyIsImNpZCI6IjdmM2Ui</code><a class="ib ib--primary" href="#nas-copied" aria-label="Copy link" title="Copy link" data-tip="Copy link"><svg class="ic " aria-hidden="true"><use href="#i-copy"/></svg></a></div>
+<div class="row" style="margin-top:24px"><svg class="ic " aria-hidden="true"><use href="#i-clock"/></svg><span class="grow count">04:52</span><a class="ib ib--ghost" href="#nas-home" aria-label="Cancel link" title="Cancel link" data-tip="Cancel link"><svg class="ic " aria-hidden="true"><use href="#i-x"/></svg></a></div>
+<div class="row"><svg class="ic spin" aria-hidden="true"><use href="#i-refresh"/></svg><span class="grow muted">Waiting</span></div></div></section>
+<section class="screen" data-screen="nas-copied" data-title="NAS copied"><div class="nas"><div class="brand"><svg class="ic ic--lg" aria-hidden="true"><use href="#i-server"/></svg><h1 class="grow">Home NAS</h1><span class="muted small num">v0.1.0</span><a class="ib ib--ghost" href="#nas-login" aria-label="Sign out" title="Sign out" data-tip="Sign out"><svg class="ic " aria-hidden="true"><use href="#i-logout"/></svg></a></div><div class="linkbox"><svg class="ic " aria-hidden="true"><use href="#i-link"/></svg><code data-link>opennas://pair/v1#eyJ2IjoxLCJ1cmwiOiJodHRwczovLzE5Mi4xNjguMS4yMDo4NDQzLyIsImZwIjoiM2Y5YTFjMDI3YmU0OTBkMWM1NWUwYTdkMmUxOThiNDA2ZDNjZjFhODllMjc1NGIwMGM2ZmE5MTM3ZDgyZTRjNSIsInRvayI6IlRrRmZRbGd4V2tWeE4zSnFiZyIsImNpZCI6IjdmM2Ui</code><a class="ib ib--primary" href="#nas-paired" aria-label="Copied" title="Copied" data-tip="Copied"><svg class="ic " aria-hidden="true"><use href="#i-check"/></svg></a></div>
+<div class="row" style="margin-top:24px"><svg class="ic " aria-hidden="true"><use href="#i-clock"/></svg><span class="grow count">04:31</span><a class="ib ib--ghost" href="#nas-home" aria-label="Cancel link" title="Cancel link" data-tip="Cancel link"><svg class="ic " aria-hidden="true"><use href="#i-x"/></svg></a></div>
+<div class="row"><svg class="ic spin" aria-hidden="true"><use href="#i-refresh"/></svg><span class="grow muted">Waiting</span></div></div></section>
+<section class="screen" data-screen="nas-paired" data-title="NAS paired"><div class="nas"><div class="brand"><svg class="ic ic--lg" aria-hidden="true"><use href="#i-server"/></svg><h1 class="grow">Home NAS</h1><span class="muted small num">v0.1.0</span><a class="ib ib--ghost" href="#nas-login" aria-label="Sign out" title="Sign out" data-tip="Sign out"><svg class="ic " aria-hidden="true"><use href="#i-logout"/></svg></a></div><div class="row"><svg class="ic " aria-hidden="true"><use href="#i-shield"/></svg><span class="grow fp">3f9a 1c02 7be4 90d1 c55e 0a7d 2e19 8b40 6d3c f1a8 9e27 54b0 0c6f a913 7d82 e4c5</span><a class="ib " href="#" aria-label="Copy fingerprint" title="Copy fingerprint" data-tip="Copy fingerprint"><svg class="ic " aria-hidden="true"><use href="#i-copy"/></svg></a></div><div class="top" style="margin-top:40px;border:0;padding:0"><h2 style="margin:0" class="num"># 3</h2><a class="action" href="#nas-link"><svg class="ic " aria-hidden="true"><use href="#i-link"/></svg> Link device</a></div><div class="row new"><svg class="ic " aria-hidden="true"><use href="#i-laptop"/></svg><span class="grow">rain-workstation</span><svg class="ic status-ok" aria-hidden="true"><use href="#i-check"/></svg><span class="muted small num">now</span><a class="ib " href="#nas-revoke" aria-label="Revoke" title="Revoke" data-tip="Revoke"><svg class="ic " aria-hidden="true"><use href="#i-x"/></svg></a></div><div class="row"><svg class="ic " aria-hidden="true"><use href="#i-laptop"/></svg><span class="grow">rain-desktop</span><span class="muted small num">2026-12-10</span><a class="ib " href="#nas-revoke" aria-label="Revoke" title="Revoke" data-tip="Revoke"><svg class="ic " aria-hidden="true"><use href="#i-x"/></svg></a></div>
+<div class="row"><svg class="ic " aria-hidden="true"><use href="#i-laptop"/></svg><span class="grow">rain-laptop</span><span class="muted small num">2026-12-08</span><a class="ib " href="#nas-revoke" aria-label="Revoke" title="Revoke" data-tip="Revoke"><svg class="ic " aria-hidden="true"><use href="#i-x"/></svg></a></div></div></section>
+<section class="screen" data-screen="nas-revoke" data-title="NAS revoke"><div class="nas"><div class="brand"><svg class="ic ic--lg" aria-hidden="true"><use href="#i-server"/></svg><h1 class="grow">Home NAS</h1><span class="muted small num">v0.1.0</span><a class="ib ib--ghost" href="#nas-login" aria-label="Sign out" title="Sign out" data-tip="Sign out"><svg class="ic " aria-hidden="true"><use href="#i-logout"/></svg></a></div><div class="row"><svg class="ic " aria-hidden="true"><use href="#i-shield"/></svg><span class="grow fp">3f9a 1c02 7be4 90d1 c55e 0a7d 2e19 8b40 6d3c f1a8 9e27 54b0 0c6f a913 7d82 e4c5</span><a class="ib " href="#" aria-label="Copy fingerprint" title="Copy fingerprint" data-tip="Copy fingerprint"><svg class="ic " aria-hidden="true"><use href="#i-copy"/></svg></a></div><div class="top" style="margin-top:40px;border:0;padding:0"><h2 style="margin:0" class="num"># 2</h2><a class="action" href="#nas-link"><svg class="ic " aria-hidden="true"><use href="#i-link"/></svg> Link device</a></div><div class="notice"><svg class="ic status-bad" aria-hidden="true"><use href="#i-alert"/></svg><span class="grow">rain-laptop</span><a class="ib " href="#nas-home" aria-label="Keep" title="Keep" data-tip="Keep"><svg class="ic " aria-hidden="true"><use href="#i-x"/></svg></a><a class="action" href="#nas-home" style="background:var(--danger)"><svg class="ic " aria-hidden="true"><use href="#i-x"/></svg> Revoke</a></div><div class="row"><svg class="ic " aria-hidden="true"><use href="#i-laptop"/></svg><span class="grow">rain-desktop</span><span class="muted small num">2026-12-10</span><a class="ib " href="#nas-revoke" aria-label="Revoke" title="Revoke" data-tip="Revoke"><svg class="ic " aria-hidden="true"><use href="#i-x"/></svg></a></div>
+<div class="row"><svg class="ic " aria-hidden="true"><use href="#i-laptop"/></svg><span class="grow">rain-laptop</span><span class="muted small num">2026-12-08</span><a class="ib " href="#nas-revoke" aria-label="Revoke" title="Revoke" data-tip="Revoke"><svg class="ic " aria-hidden="true"><use href="#i-x"/></svg></a></div></div></section>
+<section class="screen" data-screen="desk-add" data-title="Desktop add"><div class="app"><nav class="rail" aria-label="Navigation"><a href="#home" class="" aria-label="Home" title="Home" data-tip="Home"><svg class="ic " aria-hidden="true"><use href="#i-bars"/></svg></a><a href="#desk-add" class="" aria-label="Files" title="Files" data-tip="Files"><svg class="ic " aria-hidden="true"><use href="#i-folder"/></svg></a><a href="#desk-add" class="" aria-label="Photos" title="Photos" data-tip="Photos"><svg class="ic " aria-hidden="true"><use href="#i-library"/></svg></a><a href="#desk-add" class="" aria-label="Activity" title="Activity" data-tip="Activity"><svg class="ic " aria-hidden="true"><use href="#i-clock"/></svg></a><a href="#desk-add" class="active" aria-label="Settings" title="Settings" data-tip="Settings"><svg class="ic " aria-hidden="true"><use href="#i-layers"/></svg></a></nav><main class="main"><div class="top"><h1>Add NAS</h1></div><div class="paste"><input aria-label="Pairing link" placeholder="opennas://pair/v1#…" value=""><a class="ib " href="#desk-pasted" aria-label="Paste link" title="Paste link" data-tip="Paste link"><svg class="ic " aria-hidden="true"><use href="#i-paste"/></svg></a></div>
+<div class="row" style="margin-top:40px"><svg class="ic " aria-hidden="true"><use href="#i-server"/></svg><span class="grow">Other WebDAV</span><a class="ib " href="#desk-add" aria-label="Connect manually" title="Connect manually" data-tip="Connect manually"><svg class="ic " aria-hidden="true"><use href="#i-refresh"/></svg></a></div></main></div></section>
+<section class="screen" data-screen="desk-pasted" data-title="Desktop pasted"><div class="app"><nav class="rail" aria-label="Navigation"><a href="#home" class="" aria-label="Home" title="Home" data-tip="Home"><svg class="ic " aria-hidden="true"><use href="#i-bars"/></svg></a><a href="#desk-add" class="" aria-label="Files" title="Files" data-tip="Files"><svg class="ic " aria-hidden="true"><use href="#i-folder"/></svg></a><a href="#desk-add" class="" aria-label="Photos" title="Photos" data-tip="Photos"><svg class="ic " aria-hidden="true"><use href="#i-library"/></svg></a><a href="#desk-add" class="" aria-label="Activity" title="Activity" data-tip="Activity"><svg class="ic " aria-hidden="true"><use href="#i-clock"/></svg></a><a href="#desk-add" class="active" aria-label="Settings" title="Settings" data-tip="Settings"><svg class="ic " aria-hidden="true"><use href="#i-layers"/></svg></a></nav><main class="main"><div class="top"><h1>Add NAS</h1></div><div class="paste"><input aria-label="Pairing link" placeholder="opennas://pair/v1#…" value="opennas://pair/v1#eyJ2IjoxLCJ1cmwiOiJodHRwczovLzE5Mi4x…"><a class="action" href="#desk-summary"><svg class="ic " aria-hidden="true"><use href="#i-link"/></svg> Link</a></div></main></div></section>
+<section class="screen" data-screen="desk-summary" data-title="Desktop confirm"><div class="app"><nav class="rail" aria-label="Navigation"><a href="#home" class="" aria-label="Home" title="Home" data-tip="Home"><svg class="ic " aria-hidden="true"><use href="#i-bars"/></svg></a><a href="#desk-add" class="" aria-label="Files" title="Files" data-tip="Files"><svg class="ic " aria-hidden="true"><use href="#i-folder"/></svg></a><a href="#desk-add" class="" aria-label="Photos" title="Photos" data-tip="Photos"><svg class="ic " aria-hidden="true"><use href="#i-library"/></svg></a><a href="#desk-add" class="" aria-label="Activity" title="Activity" data-tip="Activity"><svg class="ic " aria-hidden="true"><use href="#i-clock"/></svg></a><a href="#desk-add" class="active" aria-label="Settings" title="Settings" data-tip="Settings"><svg class="ic " aria-hidden="true"><use href="#i-layers"/></svg></a></nav><main class="main"><div class="top"><h1>Add NAS</h1></div><div class="summary"><svg class="ic ic--lg" aria-hidden="true"><use href="#i-server"/></svg><strong style="font:600 20px/28px var(--font-display)">Home NAS</strong><svg class="ic " aria-hidden="true"><use href="#i-link"/></svg><span class="num">192.168.1.20:8443</span><svg class="ic " aria-hidden="true"><use href="#i-shield"/></svg><span class="fp">3f9a 1c02 7be4 90d1</span><svg class="ic status-ok" aria-hidden="true"><use href="#i-check"/></svg><span class="num">v0.1.0</span></div><div style="margin-top:24px;display:flex;gap:12px"><a class="action" href="#desk-linked"><svg class="ic " aria-hidden="true"><use href="#i-link"/></svg> Link</a><a class="ib " href="#desk-add" aria-label="Cancel" title="Cancel" data-tip="Cancel"><svg class="ic " aria-hidden="true"><use href="#i-x"/></svg></a></div></main></div></section>
+<section class="screen" data-screen="desk-linked" data-title="Desktop linked"><div class="app"><nav class="rail" aria-label="Navigation"><a href="#home" class="" aria-label="Home" title="Home" data-tip="Home"><svg class="ic " aria-hidden="true"><use href="#i-bars"/></svg></a><a href="#desk-add" class="" aria-label="Files" title="Files" data-tip="Files"><svg class="ic " aria-hidden="true"><use href="#i-folder"/></svg></a><a href="#desk-add" class="" aria-label="Photos" title="Photos" data-tip="Photos"><svg class="ic " aria-hidden="true"><use href="#i-library"/></svg></a><a href="#desk-add" class="" aria-label="Activity" title="Activity" data-tip="Activity"><svg class="ic " aria-hidden="true"><use href="#i-clock"/></svg></a><a href="#desk-add" class="active" aria-label="Settings" title="Settings" data-tip="Settings"><svg class="ic " aria-hidden="true"><use href="#i-layers"/></svg></a></nav><main class="main"><div class="top"><h1>Add NAS</h1></div><div class="summary"><svg class="ic ic--lg" aria-hidden="true"><use href="#i-server"/></svg><strong style="font:600 20px/28px var(--font-display)">Home NAS</strong><svg class="ic " aria-hidden="true"><use href="#i-link"/></svg><span class="num">192.168.1.20:8443</span><svg class="ic " aria-hidden="true"><use href="#i-shield"/></svg><span class="fp">3f9a 1c02 7be4 90d1</span><svg class="ic status-ok" aria-hidden="true"><use href="#i-check"/></svg><span class="num">v0.1.0</span></div><div class="row" style="margin-top:24px"><svg class="ic status-ok" aria-hidden="true"><use href="#i-check"/></svg><span class="grow">Home NAS</span><a class="action" href="#home"><svg class="ic " aria-hidden="true"><use href="#i-folder"/></svg> Open</a></div></main></div></section>
+<section class="screen" data-screen="desk-expired" data-title="Desktop expired"><div class="app"><nav class="rail" aria-label="Navigation"><a href="#home" class="" aria-label="Home" title="Home" data-tip="Home"><svg class="ic " aria-hidden="true"><use href="#i-bars"/></svg></a><a href="#desk-add" class="" aria-label="Files" title="Files" data-tip="Files"><svg class="ic " aria-hidden="true"><use href="#i-folder"/></svg></a><a href="#desk-add" class="" aria-label="Photos" title="Photos" data-tip="Photos"><svg class="ic " aria-hidden="true"><use href="#i-library"/></svg></a><a href="#desk-add" class="" aria-label="Activity" title="Activity" data-tip="Activity"><svg class="ic " aria-hidden="true"><use href="#i-clock"/></svg></a><a href="#desk-add" class="active" aria-label="Settings" title="Settings" data-tip="Settings"><svg class="ic " aria-hidden="true"><use href="#i-layers"/></svg></a></nav><main class="main"><div class="top"><h1>Add NAS</h1></div><div class="paste"><input aria-label="Pairing link" placeholder="opennas://pair/v1#…" value="opennas://pair/v1#eyJ2IjoxLCJ1cmwiOiJodHRwczovLzE5Mi4x…"></div><div class="notice"><svg class="ic status-bad" aria-hidden="true"><use href="#i-alert"/></svg><span class="grow">Link expired</span><span class="muted small num">05:00</span><a class="ib " href="#desk-add" aria-label="Paste new link" title="Paste new link" data-tip="Paste new link"><svg class="ic " aria-hidden="true"><use href="#i-paste"/></svg></a></div></main></div></section>
+<section class="screen" data-screen="desk-cert" data-title="Desktop wrong cert"><div class="app"><nav class="rail" aria-label="Navigation"><a href="#home" class="" aria-label="Home" title="Home" data-tip="Home"><svg class="ic " aria-hidden="true"><use href="#i-bars"/></svg></a><a href="#desk-add" class="" aria-label="Files" title="Files" data-tip="Files"><svg class="ic " aria-hidden="true"><use href="#i-folder"/></svg></a><a href="#desk-add" class="" aria-label="Photos" title="Photos" data-tip="Photos"><svg class="ic " aria-hidden="true"><use href="#i-library"/></svg></a><a href="#desk-add" class="" aria-label="Activity" title="Activity" data-tip="Activity"><svg class="ic " aria-hidden="true"><use href="#i-clock"/></svg></a><a href="#desk-add" class="active" aria-label="Settings" title="Settings" data-tip="Settings"><svg class="ic " aria-hidden="true"><use href="#i-layers"/></svg></a></nav><main class="main"><div class="top"><h1>Add NAS</h1></div><div class="paste"><input aria-label="Pairing link" placeholder="opennas://pair/v1#…" value="opennas://pair/v1#eyJ2IjoxLCJ1cmwiOiJodHRwczovLzE5Mi4x…"></div><div class="notice"><svg class="ic status-bad" aria-hidden="true"><use href="#i-shield"/></svg><span class="grow">Certificate mismatch</span><span class="fp muted">3f9a 1c02 ≠ 81d0 77ae</span><a class="ib " href="#desk-add" aria-label="Dismiss" title="Dismiss" data-tip="Dismiss"><svg class="ic " aria-hidden="true"><use href="#i-x"/></svg></a></div></main></div></section>
+<section class="screen" data-screen="desk-update" data-title="Desktop update NAS"><div class="app"><nav class="rail" aria-label="Navigation"><a href="#home" class="" aria-label="Home" title="Home" data-tip="Home"><svg class="ic " aria-hidden="true"><use href="#i-bars"/></svg></a><a href="#desk-add" class="" aria-label="Files" title="Files" data-tip="Files"><svg class="ic " aria-hidden="true"><use href="#i-folder"/></svg></a><a href="#desk-add" class="" aria-label="Photos" title="Photos" data-tip="Photos"><svg class="ic " aria-hidden="true"><use href="#i-library"/></svg></a><a href="#desk-add" class="" aria-label="Activity" title="Activity" data-tip="Activity"><svg class="ic " aria-hidden="true"><use href="#i-clock"/></svg></a><a href="#desk-add" class="active" aria-label="Settings" title="Settings" data-tip="Settings"><svg class="ic " aria-hidden="true"><use href="#i-layers"/></svg></a></nav><main class="main"><div class="top"><h1>Add NAS</h1></div><div class="summary"><svg class="ic ic--lg" aria-hidden="true"><use href="#i-server"/></svg><strong style="font:600 20px/28px var(--font-display)">Home NAS</strong><svg class="ic " aria-hidden="true"><use href="#i-link"/></svg><span class="num">192.168.1.20:8443</span><svg class="ic " aria-hidden="true"><use href="#i-shield"/></svg><span class="fp">3f9a 1c02 7be4 90d1</span><svg class="ic status-bad" aria-hidden="true"><use href="#i-alert"/></svg><span class="num">v0.1.0 &lt; 0.2.0</span></div><div class="notice"><svg class="ic " aria-hidden="true"><use href="#i-refresh"/></svg><span class="grow">Update NAS app</span><a class="ib " href="#" aria-label="Copy update steps" title="Copy update steps" data-tip="Copy update steps"><svg class="ic " aria-hidden="true"><use href="#i-copy"/></svg></a></div></main></div></section>
+<section class="screen" data-screen="home" data-title="Desktop home"><div class="app"><nav class="rail" aria-label="Navigation"><a href="#home" class="active" aria-label="Home" title="Home" data-tip="Home"><svg class="ic " aria-hidden="true"><use href="#i-bars"/></svg></a><a href="#desk-add" class="" aria-label="Files" title="Files" data-tip="Files"><svg class="ic " aria-hidden="true"><use href="#i-folder"/></svg></a><a href="#desk-add" class="" aria-label="Photos" title="Photos" data-tip="Photos"><svg class="ic " aria-hidden="true"><use href="#i-library"/></svg></a><a href="#desk-add" class="" aria-label="Activity" title="Activity" data-tip="Activity"><svg class="ic " aria-hidden="true"><use href="#i-clock"/></svg></a><a href="#desk-add" class="" aria-label="Settings" title="Settings" data-tip="Settings"><svg class="ic " aria-hidden="true"><use href="#i-layers"/></svg></a></nav><main class="main"><div class="top"><h1>Home</h1></div><div class="notice"><svg class="ic status-ok" aria-hidden="true"><use href="#i-check"/></svg><span class="grow">Home NAS</span><span class="muted small">opennas-v1.html</span></div></main></div></section>
+<script>
+// Deterministic fallback cover art. See ../references/cover-art.md.
+// Usage (Node): node cover-art.mjs "Album title" > cover.svg
+// Usage (module): import { coverSvg } from "./cover-art.mjs";
+
+const PALETTES = [
+  { bg: "#1c1915", c1: "#d9a35b", c2: "#9a6a33" }, // amber (house color)
+  { bg: "#0f1c1c", c1: "#4fb8a8", c2: "#2b7a70" }, // teal
+  { bg: "#201413", c1: "#e9806e", c2: "#a1493c" }, // coral
+  { bg: "#17141f", c1: "#a995e0", c2: "#6a58a8" }, // lavender
+  { bg: "#141a14", c1: "#a3c27a", c2: "#5f7d3f" }, // sage
+  { bg: "#0f1824", c1: "#6fa8e0", c2: "#3d6fa3" }, // sky
+  { bg: "#1f1319", c1: "#e08aa8", c2: "#9a4a68" }, // rose
+  { bg: "#1a1814", c1: "#cbbba0", c2: "#7d7260" }, // sand
+];
+
+function normalizeKey(title) {
+  return title.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function fnv1a(str) {
+  let h = 2166136261;
+  for (const b of new TextEncoder().encode(str)) {
+    h ^= b;
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function initials(title) {
+  const words = title.split(/\s+/).filter(Boolean);
+  const first = (w) => (w?.match(/[\p{L}\p{N}]/u) ?? [""])[0].toUpperCase();
+  return (first(words[0]) + first(words[1])) || "?";
+}
+
+function coverSvg(title) {
+  const h = fnv1a(normalizeKey(title));
+  const { bg, c1, c2 } = PALETTES[h % 8];
+  const [cx, cy] = [[120, 120], [0, 120], [0, 0], [120, 0]][(h >>> 3) % 4];
+  const spacing = [12, 14, 16, 18][(h >>> 5) % 4];
+  const dot = [8, 11, 14][(h >>> 8) % 3];
+
+  let rings = "";
+  for (let r = dot + spacing, k = 0; r < 190; r += spacing, k++) {
+    rings += `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${k % 3 === 0 ? c2 : c1}" stroke-width="1.6"/>`;
+  }
+  // Monogram sits in the corner opposite the ring center.
+  const tx = cx === 120 ? 9 : 111;
+  const anchor = cx === 120 ? "start" : "end";
+  const ty = cy === 120 ? 34 : 110;
+
+  return `<svg viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Album art">` +
+    `<rect width="120" height="120" fill="${bg}"/>${rings}` +
+    `<circle cx="${cx}" cy="${cy}" r="${dot}" fill="${c1}"/>` +
+    `<text x="${tx}" y="${ty}" text-anchor="${anchor}" style="font:600 28px Newsreader,Georgia,serif;fill:#f1ebe1;stroke:${bg};stroke-width:5px;paint-order:stroke;stroke-linejoin:round">${initials(title)}</text></svg>`;
+}
+(function () {
+  var screens = [].slice.call(document.querySelectorAll(".screen"));
+  var bar = document.querySelector(".mock-bar");
+  if (new URLSearchParams(location.search).has("clean")) bar.hidden = true;
+
+  var links = screens.map(function (s) {
+    var a = document.createElement("a");
+    a.href = "#" + s.dataset.screen;
+    a.textContent = s.dataset.title || s.dataset.screen;
+    bar.appendChild(a);
+    return a;
+  });
+  bar.appendChild(document.createElement("i"));
+  var themeButtons = ["light", "dark", "warm"].map(function (t) {
+    var b = document.createElement("button");
+    b.type = "button"; b.textContent = t;
+    b.addEventListener("click", function () { setTheme(t); });
+    bar.appendChild(b);
+    return b;
+  });
+  function setTheme(t) {
+    document.documentElement.dataset.theme = t;
+    themeButtons.forEach(function (b) { b.setAttribute("aria-pressed", String(b.textContent === t)); });
+  }
+  function show() {
+    var id = location.hash.slice(1) || (screens[0] && screens[0].dataset.screen);
+    screens.forEach(function (s) { s.hidden = s.dataset.screen !== id; });
+    links.forEach(function (a) { a.setAttribute("aria-current", String(a.getAttribute("href") === "#" + id)); });
+  }
+  window.addEventListener("hashchange", show);
+  show();
+  setTheme(document.documentElement.dataset.theme);
+
+  document.querySelectorAll("[data-cover]").forEach(function (el) { el.innerHTML = coverSvg(el.dataset.cover); });
+  document.addEventListener("click", function (e) {
+    var g = e.target.closest("[data-go]");
+    if (g) location.hash = g.dataset.go;
+    var t = e.target.closest("[data-toggle]");
+    if (t) t.setAttribute("aria-pressed", String(t.getAttribute("aria-pressed") !== "true"));
+    var s = e.target.closest("[data-swap]");
+    if (s) [].slice.call(s.children).forEach(function (c) { c.hidden = !c.hidden; });
+  });
+})();
+</script>
+</body>
+</html>

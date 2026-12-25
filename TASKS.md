@@ -392,6 +392,231 @@ These come from the Sol High review of `cbc023f`. Design: **ADR-0005 Amendment 1
 
 ---
 
+## Phase 4: NAS companion + desktop pairing (ADR-0011)
+
+Read ADR-0011, the threat model rows T16–T22, and ADR-0003/0010 first. Order: **P4-1** (shared contract) → **P4-2** and **P4-3** in parallel (different crates) → **P4-4** (Gate P). Every task: fmt, clippy `-D warnings`, `cargo test --locked`, `cargo deny check`, plus the task's own checks. Each new dependency gets a one-line justification in the commit message (ADR-0008). Never log tokens, secrets, passwords or cookies. Use `Secret<T>` for all of them.
+
+## P4-1: Pairing contract in `opennas-core` + pinned pairing client in `opennas-protocol` (status: done f046822 + ae8b0e5; Opus reviewed)
+
+**Files:** `crates/core/src/pairing.rs` (new, re-exported from `lib.rs`), `crates/protocol/src/pair.rs` (new), `crates/protocol/src/lib.rs`, and the `Cargo.toml` of both crates. **Don't edit `crates/protocol/src/tls.rs`** beyond making an existing function reachable (the `fix/pinned-v1-cert` branch is changing that file). If you need a shared `reqwest::Client` builder, add it in a new private helper that calls `tls::client_config`.
+
+### Core (`opennas_core::pairing`), pure with no I/O
+- `pub const PAIRING_PROTOCOL_VERSION: u32 = 1;`
+- `PairingLink { origin: Url, leaf_sha256: ContentHash, token: PairingToken, companion_id: Uuid, name: String }`, with `parse(&str) -> Result<Self, PairingError>` and `encode(&self) -> String`.
+  - Format: exactly `opennas://pair/v1#` followed by unpadded base64url (URL-safe alphabet) of compact JSON `{"v":1,"url":…,"fp":…,"tok":…,"cid":…,"name":…}`. Unknown keys are rejected (`deny_unknown_fields`), and so is `v != 1`.
+  - `parse` trims surrounding ASCII whitespace only. The total input must be ≤ 1024 bytes.
+  - `url` must be `https`, have a host, no userinfo, no query or fragment, and path exactly `/`. An optional port is allowed. Normalize through `Url`.
+  - `fp` must be 64 lowercase hex characters (`ContentHash`).
+  - `tok` must be base64url that decodes to exactly 16 bytes.
+  - `cid` must be a UUID.
+  - `name` must be 1–64 Unicode scalar values with no control characters.
+  - `Debug` for `PairingLink` and `PairingToken` redacts the token. `PairingToken` wraps `Secret<String>` and compares in constant time (`subtle`) if it needs `PartialEq`.
+- `PairingToken::generate(rng)` and `DeviceSecret::generate(rng)`. The token is 16 random bytes and the secret is 32 random bytes, both as unpadded base64url. Use `rand` through an injected `&mut impl rand::CryptoRng` (or the crate's existing RNG seam if one fits). `DeviceSecret` wraps `Secret<String>`.
+- Wire types, `serde` with `deny_unknown_fields`, shared by companion and clients:
+  - `CompanionInfo { v: u32, cid: Uuid, name: String, version: String, min_client_version: String }`
+  - `ClaimRequest { v: u32, tok: PairingToken, device_name: String (1–64, no control chars), platform: Platform, client_version: String, secret: DeviceSecret }`, where `Platform` is a lowercase-serialized enum `Linux | Windows | Ios`.
+  - `ClaimResponse { username: String, dav_path: String, companion_version: String, min_client_version: String }`
+  - `username` must match `device-<lowercase hyphenated uuid>`. `dav_path` must be an absolute path ending in `/` that passes `validate_base_path`.
+  - Serialization of the secret and token is explicit. Their `Debug` output stays redacted.
+- Versions: `Version` parses strict `MAJOR.MINOR.PATCH` (`u32` each, no prefixes or suffixes). `pub const MIN_COMPANION_VERSION: &str`. `compatibility(client: &Version, info: &CompanionInfo) -> Compatibility { Compatible, UpdateClient, UpdateCompanion }`.
+- `PairingError` is a `thiserror` enum with sanitized messages that never echo input.
+- **Tests:**
+  - Round-trip `encode`/`parse`.
+  - Proptest: arbitrary strings never panic, and valid links round-trip.
+  - One rejection test per rule: http, userinfo, a path, a query, an oversized link, a bad fp, a 15- or 17-byte token, an unknown key, `v: 2`, a control char in the name, and a wrong prefix.
+  - `Debug` never contains the token or secret.
+  - The compatibility matrix.
+
+### Protocol (`opennas_protocol::pair`)
+- `pub async fn fetch_info(link: &PairingLink) -> Result<CompanionInfo, PairError>`: `GET {origin}pair/v1/info`.
+- `pub async fn claim(link: &PairingLink, request: &ClaimRequest) -> Result<PairedAccount, PairError>`: `POST {origin}pair/v1/claim` with a JSON body.
+- `PairedAccount { config: ServerConfig, username: String, companion_version: String, min_client_version: String }`.
+  - `config.base_url` is `origin` joined with `dav_path`, and must keep the same origin.
+  - `trust` is `PinnedLeafSha256(link.leaf_sha256)`, and `device_label` is `"OpenNAS"`.
+  - Call `validate()`.
+- **Transport:** build the client with the same settings as `WebDavTransport::new` (pinned `tls::client_config`, `https_only`, `no_proxy`, no redirects, no retries, 10 s connect, 30 s read). Read the response body with a hard cap of 16 KiB and stream-count the bytes; don't trust Content-Length. Require `Content-Type: application/json`.
+- `fetch_info` checks that `info.cid == link.companion_id` and `info.v == 1`. A mismatch returns `PairError::WrongCompanion`.
+- **`PairError`** (sanitized `Display`, mapped to `ErrorKind`):
+
+  | Variant | Cause |
+  | --- | --- |
+  | `CertificateMismatch` | The pin failed. Reuse the existing pinned-mode detection. |
+  | `Unreachable` | Network failure |
+  | `LinkRejected` | 401 or 410: invalid, expired or already used |
+  | `RateLimited` | 429 |
+  | `DeviceLimit` | 409 |
+  | `WrongCompanion` | `cid` or version mismatch |
+  | `Protocol` | Malformed or oversized response |
+  | `Server` | 5xx |
+- **Tests:** unit tests with a local `hyper` + `tokio-rustls` server on 127.0.0.1 (copy the pattern from `tests/integration` dev-deps, as protocol dev-dependencies). Cover:
+  - The happy path for info and claim.
+  - A wrong pin, which must fail before any request body is sent.
+  - A redirect response, which must not be followed.
+  - An oversized body, plus a body that has no Content-Length.
+  - A wrong `cid`.
+  - Each status mapping.
+  - A `dav_path` that escapes or changes the origin, and a bad username.
+
+**Out of scope:** the companion server, desktop UI, and iOS.
+
+## P4-2: `opennas-companion` service + container image (status: done 5eb583b + 9d85589, merged 56b70c6; Opus reviewed)
+
+**Files:** `crates/companion/` (new bin crate `opennas-companion`; workspace member **and** default member; depends only on `opennas-core`), `companion/Dockerfile`, `companion/httpd.conf`, `companion/compose.yaml`, `docs/development/companion.md`, and the root `Cargo.toml`. Unix-only code (process supervision, signals, file modes) goes behind `#[cfg(unix)]`. On Windows the crate must still compile, and its pure-logic unit tests must run, because the Windows CI job runs default members.
+
+**Runtime layout:**
+- One container. The companion binary is PID 1, running as a non-root user. It starts `httpd -DFOREGROUND -f /etc/opennas/httpd.conf` as the same user (httpd ignores `User`/`Group` when not root). It forwards SIGTERM and SIGINT to httpd, and exits non-zero if httpd exits.
+- Root filesystem is read-only. `/tmp` is a tmpfs for the httpd pid file, mutex and logs, which go to stderr and stdout.
+- Volumes:
+  - `/data` is the WebDAV share root.
+  - `/state` holds `companion.json`, `devices.htpasswd`, `tls/cert.pem`, `tls/key.pem` (0600) and `dav-locks/`.
+- Environment:
+  - `OPENNAS_NAME`, default `OpenNAS`.
+  - `OPENNAS_PUBLIC_URL`, optional https origin.
+  - `OPENNAS_STATE_DIR` (`/state`) and `OPENNAS_DATA_DIR` (`/data`).
+  - `OPENNAS_INTERNAL_LISTEN`, default `127.0.0.1:8081`.
+- At start, check that `/data` and `/state` are writable. If not, log one clear sanitized error naming the path and the `user:` compose setting, then exit 1.
+
+**httpd (`companion/httpd.conf`, derived from `tests/fixtures/webdav/httpd.conf`):**
+- `Listen 8443 https` only, TLS 1.2 and 1.3, using the cert and key from `/state/tls`.
+- `/dav/`:
+  - `DAV On` on `/data`.
+  - `AuthType Basic` with `AuthBasicProvider file` and `AuthUserFile /state/devices.htpasswd`, plus `Require valid-user`.
+  - `DAVLockDB /state/dav-locks/lockdb`.
+  - No `Options Indexes`.
+- `/admin/` and `/pair/`:
+  - Proxy them with `ProxyPass http://127.0.0.1:8081/...` and `ProxyPreserveHost On`.
+  - Send `RequestHeader set X-OpenNAS-Client-IP "%{REMOTE_ADDR}s"` and strip any client-supplied copy of that header.
+- `/` redirects to `/admin/`.
+- Everything else is denied.
+- Load only the modules that are needed.
+
+**State and crypto:**
+- `companion.json` is written atomically (temp file in the same dir, fsync, rename, fsync the dir) and is versioned. It holds:
+  - `cid` (UUID generated on first start).
+  - `admin_hash` (argon2id PHC string, optional).
+  - `setup_deadline` (first start + 15 min, fixed on first start).
+  - `devices` (`[{id, name, platform, created_at}]`, max 64).
+- The TLS leaf is generated on first start with `rcgen`: ECDSA P-256, valid for 825 days, CN `OpenNAS Companion`, SANs `localhost` plus the `OPENNAS_PUBLIC_URL` host if set. It's reused on every later start. Fingerprint is the SHA-256 of the DER, via the `ContentHash` hasher.
+- `devices.htpasswd` is fully regenerated from state on every change and at start. Lines are `device-<uuid>:<sha512-crypt hash>` (RustCrypto `sha-crypt`, default rounds). Written atomically with mode 0600 (httpd runs as the same user).
+- Pairing tokens live in memory only, as SHA-256 hashes, with expiry `now + 5 min`. At most 5 are active (issuing a sixth evicts the oldest). A restart invalidates them all.
+- `Clock` and the RNG are injected for tests.
+
+**HTTP API (axum or plain hyper on the internal listener):**
+- **Source filter:** take the client IP from `X-OpenNAS-Client-IP`. Only trust it because the listener is loopback-only, and reject a request that lacks it. Allow loopback, 10/8, 172.16/12, 192.168/16, 169.254/16, fc00::/7, fe80::/10 and IPv4-mapped equivalents. Anything else gets 403.
+- **Response headers on every response:**
+  - `Cache-Control: no-store`
+  - `X-Content-Type-Options: nosniff`
+  - `Referrer-Policy: no-referrer`
+  - `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'`
+- **Request size:** bodies are capped at 4 KiB.
+- `GET /pair/v1/info` returns `CompanionInfo`. `version` is `CARGO_PKG_VERSION` and `min_client_version` is a crate constant.
+- `POST /pair/v1/claim` takes `ClaimRequest` JSON:
+  - Responses: 201 with `ClaimResponse`; 400 for malformed input; one generic 401 for an invalid, expired or used token; 409 at the device limit; 429 when rate-limited; 503 if writing state fails.
+  - The token is consumed **before** any slow work and is never reusable, even if a later step fails.
+  - On success:
+    - Add the device and regenerate htpasswd.
+    - Return `username = device-<id>` and `dav_path = "/dav/"`.
+    - Mark the device "just paired" so the admin page can show it.
+  - Rate limit: more than 10 failed claims in 60 s (global) returns 429 for 60 s.
+- **Admin, server-rendered HTML (UTF-8, no external assets, one inline-free CSS file at `/admin/app.css`, no JS required except an optional small `/admin/app.js` for the countdown and paired-device polling):**
+  - `GET /admin/`:
+    - If no admin exists and the setup window is open, show the setup form.
+    - If no admin exists and the window has closed, show the "setup window closed, recreate the state volume" page.
+    - Otherwise show the login page, or the dashboard when there's a session.
+  - `POST /admin/setup` (password ≥ 12 chars, confirmation must match), `POST /admin/login` and `POST /admin/logout`.
+  - Session: 256-bit random ID stored as a hash in memory, 12 h idle expiry, cookie `opennas_session` with `Secure; HttpOnly; SameSite=Strict; Path=/admin/`. Every POST except setup and login needs a per-session CSRF token. Setup and login use a double-submit token.
+  - Login rate limit: 5 failures per 15 min per client IP, and 20 globally. Argon2 verification runs in `spawn_blocking`.
+  - Dashboard: NAS name, fingerprint grouped in blocks of 4, version, device list with a Revoke form (`POST /admin/devices/{id}/revoke`), and a "Link a device" form (`POST /admin/links`).
+  - `POST /admin/links` renders the link page. The link sits in `<code id="pair-link" data-link="…">` with a copy button and a 5-minute expiry notice.
+    - The link `url` is `OPENNAS_PUBLIC_URL` if set. Otherwise it's `https://{Host}/`, built from the request's `Host` header, which must parse as a host plus optional port. If it doesn't, the page shows an error explaining `OPENNAS_PUBLIC_URL`.
+  - `GET /admin/status` (session required) returns JSON with a device count and recent pairings, for polling.
+  - Styling: follow the **approved mockup** `design-mockups/opennas-pairing-v1.html` (NAS screens) and `design-mockups/APPLY-PLAN-pairing.md`. Copy the Blueprint dark tokens and component CSS into one `/admin/app.css`, use inline SVG symbols for icons, and load no external fonts or assets. Follow the word budget: icons with `aria-label` and `title`, and no helper paragraphs.
+- **CLI:**
+  - `opennas-companion` with no args runs the service.
+  - `opennas-companion healthcheck` does a GET on `http://127.0.0.1:8081/pair/v1/info` with `X-OpenNAS-Client-IP: 127.0.0.1` and exits 0 or 1. Use a plain loopback TCP request with no TLS; it's inside the container.
+
+**Image:**
+- `companion/Dockerfile` is multi-stage.
+  - Builder: `rust:1.100-<debian release matching httpd:2.4>`, pinned by digest, running `cargo build --locked --release -p opennas-companion`.
+  - Runtime: `httpd:2.4`, pinned by the same digest as `compose.yaml` at the repo root.
+- Copy in the binary and `httpd.conf`, create user `opennas` (uid 1000), and set `USER 1000:1000`.
+- Add `EXPOSE 8443`, a `HEALTHCHECK` that runs the healthcheck subcommand, and `ENTRYPOINT ["/usr/local/bin/opennas-companion"]`.
+- **`companion/compose.yaml` (UGOS example):**
+  - `build: {context: .., dockerfile: companion/Dockerfile}` and `image: opennas-companion:local`.
+  - `ports: ["8443:8443"]`.
+  - Volumes `./data:/data` and `./state:/state`.
+  - `read_only: true`, with a tmpfs at `/tmp`.
+  - `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`.
+  - `user: "${OPENNAS_UID:-1000}:${OPENNAS_GID:-1000}"`.
+  - `restart: unless-stopped`.
+
+**Tests (unit, in the crate):**
+- Token TTL, single use, eviction and constant-time lookup.
+- The claim rate limit, using `ManualClock`.
+- Device limit and revocation removing the htpasswd line.
+- Htpasswd rendering, checked against a `sha-crypt` verify.
+- Atomic state write and reload.
+- The setup window opens and closes at the 15 min boundary and survives a restart.
+- Login lockout, CSRF required, and cookie attributes.
+- The source filter matrix, and rejection when the header is missing.
+- Host header validation and the `OPENNAS_PUBLIC_URL` override.
+- No secret, token or password appears in rendered HTML (except the link on its own page) or in any `Debug` or log output.
+
+**Verification:**
+- `docker build -f companion/Dockerfile .`
+- Start it with `docker run` bound to `127.0.0.1:18443`. Check it with `curl --cacert <state>/tls/cert.pem --resolve localhost:18443:127.0.0.1 https://localhost:18443/pair/v1/info`. Never use `-k`/`--insecure`.
+  - Read the fingerprint with `openssl s_client` + `openssl x509 -fingerprint -sha256`, and confirm it matches the admin page.
+
+**Out of scope:** desktop, iOS, QR rendering, GHCR publishing, and update checks against the internet.
+
+## P4-3: Desktop "Add NAS" paste-link pairing (status: done 55ec8f0 + e76c6c2, merged 0a657f0; Opus reviewed; E2E smoke in P4-4)
+
+**Files:** `apps/desktop/src-tauri/src/{main.rs,profile.rs,session.rs,pairing.rs (new)}`, `apps/desktop/src/*` (Svelte), `docs/development/desktop.md`.
+
+- **Tauri command `inspect_pairing_link() -> LinkSummary`:**
+  - The Rust host reads and parses the native clipboard, calls `protocol::pair::fetch_info`, and retains the digest of the inspected text.
+  - Return `{name, host (origin host[:port]), fingerprint_prefix (first 16 hex chars in groups of 4), compatibility}` with no token.
+- **Tauri command `pair_with_link() -> PairedSummary`:**
+  - Read and parse the native clipboard again. Require a match with the inspected digest before confirming.
+  - Show a native `rfd` confirmation dialog: "Link this computer to *name* at *host*? Certificate begins *prefix*". The webview must not be able to skip it.
+  - On confirmation:
+    - Generate a `DeviceSecret` natively with the OS RNG. Use the hostname as `device_name` (sanitized, fallback `Desktop`), and `Platform::Linux` or `Windows`.
+    - Call `claim`. Save a `Profile` with `id = account_id(base, username)`, pinned trust, and the credentials, then set the collection selection exactly as `save_credentials` does (factor out the shared save-and-select helper).
+    - Return `{endpoint: <dav base URL string>, name, compatibility}`. The secret never reaches the webview.
+  - Map `PairError` to user text: "This link expired or was already used. Create a new link on the NAS." and so on.
+- **UI:** an "Add NAS" view with a paste field (the primary action), a Link button, a summary card after inspection, and progress and error states.
+  - On success, call `connect` with the returned endpoint. Remember the opened companion profile and check its account and saved pin on launch.
+  - Show compatibility notices: "Update the OpenNAS app on your NAS" or "Update this app".
+  - Follow the **approved mockup** `design-mockups/opennas-pairing-v1.html` (desktop screens) and `design-mockups/APPLY-PLAN-pairing.md`. It's the first-run screen and is also reachable from Settings → Connection.
+  - Keep `--save-credentials` working as the fallback for plain UGOS WebDAV.
+- **Tests (Rust):**
+  - The webview cannot supply a pin, secret or username (same pattern as `connect_rejects_webview_supplied_pin`).
+  - The link summary never contains the token.
+  - `PairError` to message mapping.
+  - Hostname sanitizing.
+  - The shared save-and-select helper produces the same `account_id` as `save_credentials`.
+- **Verification:** `npm ci && npm run check`, then `mise x rust@1.100.0 -- npm run tauri -- build --debug --no-bundle --ci -- --locked`, plus a manual Linux smoke against a local companion. Paste the link, back up, restore, revoke on the admin page, and confirm the next desktop request shows an auth error.
+
+## P4-4: Gate P integration suite + CI (status: done; Sol + Opus after Codex 429s; Gate P passed on PR #7 before review fixes)
+
+- **`scripts/companion-test-env.sh up|test|down`** builds `companion/Dockerfile` and runs it bound to `127.0.0.1:18443` only, with tmpfs data and state.
+  - `test` drives the real HTTPS admin flow with `reqwest` (cookie store, CSRF from the form) and a pinned client. Read the fingerprint from the admin dashboard's `data-fingerprint` attribute, then check it independently against the TLS handshake.
+  - Pass the needed values to the tests through `OPENNAS_TEST_COMPANION_*` env vars (synthetic admin password).
+- **`tests/integration/tests/gate_p_pairing.rs`:**
+  - Happy pair via `protocol::pair`, then `WebDavTransport` with the issued credentials: backup, verify and restore a file through the engine.
+  - Rejections:
+    - Expired token (use a test-only env var `OPENNAS_TOKEN_TTL_SECS` honoured only when built with a `test-ttl` cargo feature that is **off** in the release image; or wait-free alternatives if you find one).
+    - Reused token, wrong token, wrong pin and wrong `cid`.
+  - Revoke via admin, after which the next WebDAV request returns 401.
+  - Admin routes without a session give a redirect or 401. A POST without CSRF gives 403.
+  - A non-private `X-OpenNAS-Client-IP` sent from outside is stripped and has no effect.
+  - The existing `webdav_transport` tests also pass against the companion `/dav/`. Generalize the fixture env if it hardcodes `127.0.0.1:8443`, without weakening its assertions.
+- **`tests/integration/tests/gate_p_large_upload.rs`:** use authenticated `Expect: 100-continue` to verify the DAV server accepts a declared upload over 1 GiB.
+- **CI:** add a `companion` job (Docker build plus `scripts/companion-test-env.sh test`) to `.github/workflows/rust.yml`. Fleet check (2026-12-10): the repo is public, so GitHub-hosted `ubuntu-24.04` is free. Use it like the existing `integration` job and keep the workflow's `concurrency` block. Don't publish images.
+- **Gate P passes when:** two consecutive local runs and one hosted run are 100% green, with 0 ignored, and the existing suites are still green. Record the numbers in `PROGRESS.md`.
+
+---
+
 ## Upcoming (specs written by Opus after Gate A review)
 - **P1-1** `opennas-core`: `RemotePath`, `ContentHash` + `StreamingHasher`, `Secret<T>`, `ErrorKind`, `Clock`/`Rng`, config validation (https-only).
 - **P1-2** `opennas-storage`: schema v1, migrations, compare-and-set transitions, recovery query.

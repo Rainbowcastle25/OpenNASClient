@@ -93,6 +93,23 @@ dd { margin-top: 3px; font-weight: 650; font-size: .85rem; }
 .connect details { width: 100%; }
 .connect details label { margin-top: 7px; }
 .connect summary { color: var(--blue); cursor: pointer; }
+.add-nas { width: min(calc(100% - 40px), 600px); margin: 24px 20px; }
+.pair-paste { display: flex; gap: 12px; }
+.pair-paste input { min-width: 0; flex: 1; border: 1px solid var(--line); background: white; padding: 11px; }
+.pair-button { min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; flex: none; }
+.pair-icon { width: 20px; height: 20px; flex: none; }
+.pair-summary { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 12px 16px; padding: 20px; border: 1px solid var(--line); background: white; }
+.pair-summary dt { display: flex; }
+.pair-summary dd { margin: 0; overflow-wrap: anywhere; }
+.pair-summary .pair-name { font-size: 1.25rem; }
+.pair-summary .pair-number { font: .94rem ui-monospace, monospace; }
+.pair-ok { color: var(--good); }
+.pair-actions { margin-top: 16px; }
+.pair-row { min-height: 55px; margin-top: 20px; border-bottom: 1px solid var(--line); }
+.pair-other { margin-top: 36px; }
+.pair-grow { flex: 1; }
+.pair-notice { display: flex; align-items: center; gap: 12px; margin-top: 16px; padding: 12px; border: 1px solid var(--line); color: var(--muted); }
+.pair-error { color: #76251a; }
 .message { margin: 10px 12px 0; padding: 8px; background: #f8edd6; border-radius: 5px; }
 .message.error { color: #76251a; background: #f9e6e2; }
 .message.good { color: var(--good); background: #e3f2eb; }

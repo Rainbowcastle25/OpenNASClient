@@ -53,11 +53,12 @@ async fn connect_transport(
         .map_err(|error| error.message.to_string())?;
     // Check credentials and TLS before opening a session that can recover or write.
     let Err(error) = transport.list_base(1).await else {
-        return Ok((transport, matches!(profile.trust, TrustPolicy::Pinned(_))));
+        return Ok((transport, profile.trust != TrustPolicy::SystemRoots));
     };
     let Some(change) = error.certificate_change else {
         return Err(error.message.to_string());
     };
+    profile.trust.require_manual_pin_change()?;
     let confirm = rfd::AsyncMessageDialog::new()
         .set_level(rfd::MessageLevel::Warning)
         .set_title("NAS certificate changed")
@@ -93,6 +94,7 @@ pub struct Session {
     records: Arc<Mutex<Store>>,
     active_run: Mutex<Option<CancellationToken>>,
     pub connection: Connection,
+    pub companion_account: Option<ContentHash>,
 }
 
 #[derive(Clone, Serialize)]
@@ -184,7 +186,11 @@ pub struct VerifiedFile {
 }
 
 impl Session {
-    pub async fn open(app_dir: PathBuf, endpoint: String) -> AppResult<Self> {
+    pub async fn open(
+        app_dir: PathBuf,
+        endpoint: String,
+        paired_account: Option<ContentHash>,
+    ) -> AppResult<Self> {
         let config = server_config(&endpoint)?;
         let host = config
             .base_url
@@ -196,6 +202,11 @@ impl Session {
         let profile = tokio::task::spawn_blocking(move || Profile::load(&base))
             .await
             .map_err(|_| KEYRING_ERROR)??;
+        let companion_account =
+            matches!(profile.trust, TrustPolicy::CompanionPinned(_)).then_some(profile.id);
+        if paired_account.is_some() && paired_account != companion_account {
+            return Err("The selected NAS account changed after pairing.".into());
+        }
         let database_id = profile.id;
         let (transport, pinned) = connect_transport(config, profile).await?;
         let (store, records) =
@@ -221,6 +232,7 @@ impl Session {
             records: Arc::new(Mutex::new(records)),
             active_run: Mutex::default(),
             connection: Connection { host, pinned },
+            companion_account,
         })
     }
 

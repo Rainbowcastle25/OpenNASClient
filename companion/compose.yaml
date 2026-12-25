@@ -1,0 +1,15 @@
+services:
+  companion:
+    build: {context: .., dockerfile: companion/Dockerfile}
+    image: opennas-companion:local
+    ports: ["8443:8443"]
+    volumes:
+      - ./data:/data
+      - ./state:/state
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    user: "${OPENNAS_UID:-1000}:${OPENNAS_GID:-1000}"
+    restart: unless-stopped

@@ -15,13 +15,26 @@ npm run tauri -- build --no-bundle
 
 The binary is at `target/release/opennas-desktop` from the repo root, with an `.exe` extension on Windows. Use `npm run tauri -- build --debug --no-bundle` for an embedded debug build at `target/debug/opennas-desktop`.
 
-## Connect and use the workspace
+## Link a NAS running the OpenNAS companion
+
+1. Copy a pairing link from the companion admin page. In **Add NAS**, choose **Paste link** or press Ctrl+V in the pairing field. From the workspace, find **Add NAS** under **Settings → Connection**.
+2. Review the NAS name, address and certificate prefix. Choose **Link** and confirm the same details in the native dialog. Links expire after five minutes and can be used once.
+3. OpenNAS saves the device credentials and pin in the system credential store and connects to the WebDAV collection. Choose **Open** to browse files. OpenNAS reconnects to the same companion account on launch. If the device was revoked or the companion certificate changed, copy a new pairing link from the NAS. If OpenNAS asks for an update, update the named app and copy a fresh link.
+
+The Rust host reads the link from the system clipboard during inspection and claim. Leave the same link on the clipboard until you choose **Link**. The webview receives the certificate prefix and NAS details. Revoke a linked device from the companion admin page. The next authenticated WebDAV request will fail once the device is revoked.
+
+## Connect to other WebDAV collections
 
 1. Run `opennas-desktop --save-credentials <HTTPS WebDAV collection URL>`. Add `--pin <SHA-256 fingerprint>` after the URL to pin an independently verified, 64-character leaf fingerprint. Without `--pin`, the native profile uses the system certificate store. Enter the credentials at the terminal prompts. The host saves the profile directly to Secret Service or Windows Credential Manager.
-2. Launch the same binary normally. Enter the same collection URL and choose **Connect**. If a pinned certificate changes, the native dialog displays the new leaf fingerprint, subject and validity. Verify the fingerprint independently. OpenNAS saves it after you confirm in the dialog and the connection succeeds with that exact pin. If the certificate changes during an open session, restart OpenNAS and connect again.
-3. Select a folder in **Files** to browse it. Select a JPEG or PNG up to 4 MiB and 40 megapixels to preview it. Changing the selection cancels the previous transfer. Use **Back up files** to open the native file chooser and queue files.
-4. In **Task Manager**, choose **Run backup queue**. Item counts come from the engine. In **Backup & Restore**, pick a verified file and choose **Restore a copy** to restore it into a folder you select. Windows substitutes underscores for reserved characters and appends an underscore to reserved device names before the extension. If a name collides with a different file, the restore uses a numbered suffix. The result shows the original and restored names when they differ.
+2. In OpenNAS, choose **Other WebDAV**, enter the same collection URL and choose **Connect**. Once a manual connection opens, the app starts on **Add NAS** the next time you launch it.
 
-OpenNAS uses one connected collection and account per process. The native credential profile and SQLite filename use `sha256(normalized_url + "\n" + username)`, where the URL is the validated, serialized HTTPS collection URL with a trailing slash. The last profile saved for a collection is selected when you connect. For a password change, save the same URL and username again. To switch accounts, save the other account and restart OpenNAS. Earlier desktop builds used collection-only keys. Save your credentials again to use the account-scoped database. Old verified records stay in the original local database because their account cannot be determined safely.
+If a pinned certificate changes for a manual connection, the native dialog displays the new leaf fingerprint, subject and validity. Verify the fingerprint independently. OpenNAS saves it after you confirm in the dialog and the connection succeeds with that exact pin.
+
+## Back up and restore files
+
+1. Select a folder in **Files** to browse it. Select a JPEG or PNG up to 4 MiB and 40 megapixels to preview it. Changing the selection cancels the previous transfer. Use **Back up files** to open the native file chooser and queue files.
+2. In **Task Manager**, choose **Run backup queue**. Item counts come from the engine. In **Backup & Restore**, pick a verified file and choose **Restore a copy** to restore it into a folder you select. Windows substitutes underscores for reserved characters and appends an underscore to reserved device names before the extension. If a name collides with a different file, the restore uses a numbered suffix. The result shows the original and restored names when they differ.
+
+OpenNAS uses one active collection and account per process. You can open a different collection or account from **Settings → Connection** after current NAS operations finish. The native credential profile and SQLite filename use `sha256(normalized_url + "\n" + username)`, where the URL is the validated, serialized HTTPS collection URL with a trailing slash. A manual connection selects the last profile saved for that collection. For a password change, save the same URL and username again, then restart OpenNAS. Earlier desktop builds used collection-only keys. Save your credentials again to use the account-scoped database. Old verified records stay in the original local database because their account cannot be determined safely.
 
 NAS-wide health and capacity, playback, NAS app controls, and the NAS recycle bin require capabilities beyond the desktop client's current WebDAV workflows.

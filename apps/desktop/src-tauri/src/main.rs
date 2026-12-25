@@ -1,11 +1,15 @@
 #![forbid(unsafe_code)]
 
+mod pairing;
 mod preview;
 mod profile;
 mod session;
 
 use std::{ffi::OsString, sync::Arc};
 
+use opennas_core::ContentHash;
+use pairing::{LinkSummary, PairedSummary, PairingIssue};
+use profile::{KEYRING_ERROR, RememberedCompanion};
 use serde::Deserialize;
 use session::{Connection, Listing, Session, Status, VerifiedFile};
 use tauri::{
@@ -17,15 +21,43 @@ use uuid::Uuid;
 
 #[derive(Default)]
 struct Workspace {
-    session: Mutex<Option<Arc<Session>>>,
+    connection: Mutex<ConnectionSlot>,
+    clipboard_inspection: Mutex<Option<ContentHash>>,
     previews: preview::PreviewRequests,
 }
 
+#[derive(Default)]
+struct ConnectionSlot {
+    session: Option<Arc<Session>>,
+    paired: Option<(String, ContentHash)>,
+}
+
+impl ConnectionSlot {
+    fn ensure_idle(&self) -> Result<(), &'static str> {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| Arc::strong_count(session) > 1)
+        {
+            return Err("Wait for the current NAS operation to finish.");
+        }
+        Ok(())
+    }
+
+    fn account_for_connect(&self, endpoint: &str) -> Option<ContentHash> {
+        self.paired
+            .as_ref()
+            .filter(|(paired_endpoint, _)| paired_endpoint == endpoint)
+            .map(|(_, id)| *id)
+    }
+}
+
 impl Workspace {
-    async fn session(&self) -> Result<Arc<Session>, String> {
-        self.session
-            .lock()
-            .await
+    fn session(&self) -> Result<Arc<Session>, String> {
+        self.connection
+            .try_lock()
+            .map_err(|_| "A NAS connection is being set up.")?
+            .session
             .clone()
             .ok_or_else(|| "Connect a NAS first.".into())
     }
@@ -54,25 +86,109 @@ async fn connect(
 ) -> Result<Connection, String> {
     let ConnectRequest { endpoint } = ConnectRequest::parse(request.body())?;
     let mut workspace = state
-        .session
+        .connection
         .try_lock()
         .map_err(|_| "A connection is already being opened.")?;
-    if workspace.is_some() {
-        return Err("Restart OpenNAS to connect to a different collection.".into());
-    }
-    let directory = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|_| "The app data directory is unavailable.")?;
-    let session = Session::open(directory, endpoint).await?;
+    workspace.ensure_idle()?;
+    let paired_account = workspace.account_for_connect(&endpoint);
+    let session = open_session(&app, endpoint.clone(), paired_account).await?;
+    let companion_account = session.companion_account;
+    tokio::task::spawn_blocking(move || match companion_account {
+        Some(id) => RememberedCompanion::save(&endpoint, id),
+        None => RememberedCompanion::clear(),
+    })
+    .await
+    .map_err(|_| KEYRING_ERROR)??;
     let connection = session.connection.clone();
-    *workspace = Some(Arc::new(session));
+    workspace.session = Some(Arc::new(session));
+    workspace.paired = None;
     Ok(connection)
 }
 
 #[tauri::command]
+async fn reconnect(
+    app: AppHandle,
+    state: State<'_, Workspace>,
+) -> Result<Option<Connection>, String> {
+    let mut workspace = state
+        .connection
+        .try_lock()
+        .map_err(|_| "A connection is already being opened.")?;
+    if workspace.session.is_some() || workspace.paired.is_some() {
+        return Ok(None);
+    }
+    let Some(saved) = tokio::task::spawn_blocking(RememberedCompanion::load)
+        .await
+        .map_err(|_| KEYRING_ERROR)??
+    else {
+        return Ok(None);
+    };
+    let session = open_session(&app, saved.endpoint, Some(saved.account)).await?;
+    let connection = session.connection.clone();
+    workspace.session = Some(Arc::new(session));
+    Ok(Some(connection))
+}
+
+async fn open_session(
+    app: &AppHandle,
+    endpoint: String,
+    paired_account: Option<ContentHash>,
+) -> Result<Session, String> {
+    let directory = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| "The app data directory is unavailable.")?;
+    Session::open(directory, endpoint, paired_account).await
+}
+
+#[tauri::command]
+async fn inspect_pairing_link(
+    app: AppHandle,
+    state: State<'_, Workspace>,
+    request: Request<'_>,
+) -> Result<LinkSummary, PairingIssue> {
+    pairing::check_request(request.body())?;
+    let mut inspected = state
+        .clipboard_inspection
+        .try_lock()
+        .map_err(|_| "Pairing is already in progress.")?;
+    *inspected = None;
+    let (link, clipboard_digest) = pairing::read_clipboard(&app).await?;
+    let summary = pairing::inspect(&link).await?;
+    *inspected = Some(clipboard_digest);
+    Ok(summary)
+}
+
+#[tauri::command]
+async fn pair_with_link(
+    app: AppHandle,
+    state: State<'_, Workspace>,
+    request: Request<'_>,
+) -> Result<PairedSummary, PairingIssue> {
+    pairing::check_request(request.body())?;
+    let mut inspected = state
+        .clipboard_inspection
+        .try_lock()
+        .map_err(|_| "Pairing is already in progress.")?;
+    let (link, clipboard_digest) = pairing::read_clipboard(&app).await?;
+    pairing::require_inspection(*inspected, clipboard_digest)?;
+    // Keep the existing connection until the confirmed account can be opened.
+    // No workspace operations may start while the native confirmation is open.
+    let mut workspace = state
+        .connection
+        .try_lock()
+        .map_err(|_| "A connection is already being opened.")?;
+    workspace.ensure_idle()?;
+    let (summary, id) = pairing::confirm_and_claim(&link).await?;
+    drop(link);
+    *inspected = None;
+    workspace.paired = Some((summary.endpoint.clone(), id));
+    Ok(summary)
+}
+
+#[tauri::command]
 async fn browse(state: State<'_, Workspace>, href: Option<String>) -> Result<Listing, String> {
-    state.session().await?.list(href).await
+    state.session()?.list(href).await
 }
 
 #[tauri::command]
@@ -85,7 +201,7 @@ async fn preview_file(
         .previews
         .run(request_id, async {
             match href {
-                Some(href) => state.session().await?.preview(href).await,
+                Some(href) => state.session()?.preview(href).await,
                 None => Ok(Vec::new()),
             }
         })
@@ -95,7 +211,7 @@ async fn preview_file(
 
 #[tauri::command]
 async fn backup_status(state: State<'_, Workspace>) -> Result<Status, String> {
-    state.session().await?.status().await
+    state.session()?.status().await
 }
 
 #[tauri::command]
@@ -103,12 +219,12 @@ async fn verified_files(
     state: State<'_, Workspace>,
     offset: u32,
 ) -> Result<Vec<VerifiedFile>, String> {
-    state.session().await?.verified(offset).await
+    state.session()?.verified(offset).await
 }
 
 #[tauri::command]
 async fn choose_backup_files(state: State<'_, Workspace>) -> Result<usize, String> {
-    let session = state.session().await?;
+    let session = state.session()?;
     let Some(files) = rfd::AsyncFileDialog::new()
         .set_title("Choose files to back up")
         .pick_files()
@@ -129,17 +245,17 @@ async fn choose_backup_files(state: State<'_, Workspace>) -> Result<usize, Strin
 
 #[tauri::command]
 async fn run_backup(state: State<'_, Workspace>, resume: bool) -> Result<bool, String> {
-    state.session().await?.run(resume).await
+    state.session()?.run(resume).await
 }
 
 #[tauri::command]
 async fn pause_backup(state: State<'_, Workspace>) -> Result<(), String> {
-    state.session().await?.pause()
+    state.session()?.pause()
 }
 
 #[tauri::command]
 async fn restore_file(state: State<'_, Workspace>, id: Uuid) -> Result<Option<String>, String> {
-    let session = state.session().await?;
+    let session = state.session()?;
     let Some(folder) = rfd::AsyncFileDialog::new()
         .set_title("Choose a restore folder")
         .pick_folder()
@@ -179,6 +295,9 @@ fn main() {
             .manage(Workspace::default())
             .invoke_handler(tauri::generate_handler![
                 connect,
+                reconnect,
+                inspect_pairing_link,
+                pair_with_link,
                 browse,
                 preview_file,
                 backup_status,

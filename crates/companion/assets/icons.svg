@@ -1,0 +1,15 @@
+<svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+<symbol id="i-check" viewBox="0 0 24 24"><path d="M4 12L9 17L20 6"/></symbol>
+<symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3L22 20H2Z M12 10V14 M12 17V18"/></symbol>
+<symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12A8 8 0 1 1 17.7 6.3 M20 4V9H15"/></symbol>
+<symbol id="i-clock" viewBox="0 0 24 24"><path d="M12 21a9 9 0 1 0 0-18a9 9 0 0 0 0 18Z M12 7V12L15 14"/></symbol>
+<symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0L19 10.7a4 4 0 0 0-5.7-5.7L12 6.3 M14 10a4 4 0 0 0-5.7 0L5 13.3a4 4 0 0 0 5.7 5.7L12 17.7"/></symbol>
+<symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 9H20V20H9Z M15 9V4H4V15H9"/></symbol>
+<symbol id="i-server" viewBox="0 0 24 24"><path d="M3 4H21V10H3Z M3 14H21V20H3Z M7 7H7.01 M7 17H7.01"/></symbol>
+<symbol id="i-laptop" viewBox="0 0 24 24"><path d="M5 5H19V15H5Z M2 19H22"/></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6L18 18 M18 6L6 18"/></symbol>
+<symbol id="i-lock" viewBox="0 0 24 24"><path d="M5 11H19V21H5Z M8 11V7a4 4 0 0 1 8 0V11"/></symbol>
+<symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3L20 6V12C20 17 16 20 12 21C8 20 4 17 4 12V6Z M9 12L11 14L15 10"/></symbol>
+<symbol id="i-logout" viewBox="0 0 24 24"><path d="M10 4H4V20H10 M15 8L19 12L15 16 M9 12H19"/></symbol>
+<symbol id="i-phone" viewBox="0 0 24 24"><path d="M7 3H17V21H7Z M10 17H14"/></symbol>
+</svg>

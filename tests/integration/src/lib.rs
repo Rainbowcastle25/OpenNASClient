@@ -2,6 +2,9 @@
 
 #![allow(clippy::unwrap_used)]
 
+#[cfg(feature = "companion-tests")]
+pub mod companion;
+
 use std::{
     collections::BTreeMap,
     env, fmt, fs,
