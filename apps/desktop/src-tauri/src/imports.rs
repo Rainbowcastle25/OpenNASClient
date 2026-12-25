@@ -46,6 +46,40 @@ pub fn sweep(root: &Path, records: &Store) -> Result<(), &'static str> {
             delete_verified_copy(root, record).map_err(|_| CLEANUP_ERROR)?;
         }
         if page.len() < PAGE_SIZE as usize {
+            break;
+        }
+        offset += PAGE_SIZE;
+    }
+    sweep_superseded(root, records).map_err(|_| CLEANUP_ERROR)
+}
+
+/// Removes the private copy of a failed pick once another pick of the same file
+/// is verified on the NAS. The engine no longer retries the failed one.
+fn sweep_superseded(root: &Path, records: &Store) -> Result<(), StoreError> {
+    let mut offset = 0;
+    loop {
+        let page = records.list_by_state(
+            BackupState::Failed,
+            Page {
+                limit: PAGE_SIZE,
+                offset,
+            },
+        )?;
+        for record in &page {
+            let (Some((_, name)), Some(hash)) = (import_source(root, record), record.local_sha256)
+            else {
+                continue;
+            };
+            let verified = records.live_files_with_hash(hash)?.iter().any(|other| {
+                other.state == BackupState::Verified
+                    && import_source(root, other).is_some_and(|(_, twin)| twin == name)
+            });
+            // A copy that can't be removed now is tried again on the next sweep.
+            if verified && delete_verified_copy(root, record).is_err() {
+                return Ok(());
+            }
+        }
+        if page.len() < PAGE_SIZE as usize {
             return Ok(());
         }
         offset += PAGE_SIZE;
@@ -306,6 +340,39 @@ mod tests {
         assert!(original.exists());
         assert!(unmanaged.exists());
         assert!(waiting.exists());
+    }
+
+    #[test]
+    fn sweep_removes_a_failed_copy_only_when_the_same_file_is_verified() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(DIRECTORY);
+        let mut store = Store::open(temp.path().join("items.sqlite3")).unwrap();
+        store.acquire_engine_lease(Uuid::new_v4()).unwrap();
+        let mut add = |name: &str, state: BackupState| {
+            let directory = root.join(Uuid::new_v4().to_string());
+            let copy = private_copy(&directory, name);
+            let item = plan(&mut store, &directory, name);
+            let claim = store.claim_next(ClaimExecutor::Engine, NOW, 1).unwrap();
+            assert_eq!(claim[0].id, item.id);
+            let mut patch = TransitionPatch::new(NOW);
+            if state == BackupState::Verified {
+                let verifying = store.accept_duplicate(&claim[0], NOW, None).unwrap();
+                patch.verified_sha256 = Some(HASH);
+                store.transition_guarded(&verifying, state, patch).unwrap();
+            } else {
+                patch.last_error_kind = Some(opennas_core::ErrorKind::Permanent);
+                patch.last_error_message = Some(SanitizedErrorMessage::from_safe_text("Failed"));
+                store.transition_guarded(&claim[0], state, patch).unwrap();
+            }
+            copy
+        };
+        let superseded = add("video.mp4", BackupState::Failed);
+        add("video.mp4", BackupState::Verified);
+        let needed = add("other.mp4", BackupState::Failed);
+
+        sweep(&root, &store).unwrap();
+        assert!(!superseded.exists());
+        assert!(needed.exists());
     }
 
     #[test]

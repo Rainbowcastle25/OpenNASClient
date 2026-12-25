@@ -845,6 +845,16 @@ impl Store {
             .optional()?)
     }
 
+    /// Local files with this content that are queued, in progress or verified.
+    pub fn live_files_with_hash(&self, hash: ContentHash) -> Result<Vec<ItemRecord>, StoreError> {
+        select_items(
+            &self.conn,
+            "WHERE source_kind = 'file' AND local_sha256 = ?1
+             AND state NOT IN ('failed', 'cancelled')",
+            [hash.to_string()],
+        )
+    }
+
     pub fn pending_external(&self) -> Result<Vec<ItemRecord>, StoreError> {
         select_items(
             &self.conn,

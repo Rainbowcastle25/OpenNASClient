@@ -251,6 +251,7 @@
       const files = (count: number) => `${count} file${count === 1 ? '' : 's'}`;
       notice = [
         added.queued && `${files(added.queued)} added to the backup queue.`,
+        added.waiting && `${files(added.waiting)} not queued yet. Run the backup queue when your NAS is reachable.`,
         added.alreadyBackedUp && `${files(added.alreadyBackedUp)} already backed up.`,
         added.missingFromNas && `${files(added.missingFromNas)} backed up before, but no longer on the NAS. To back up again, add a renamed copy.`,
       ].filter(Boolean).join(' ');

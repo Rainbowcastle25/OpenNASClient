@@ -192,6 +192,7 @@ pub struct Status {
 #[serde(rename_all = "camelCase")]
 pub struct Added {
     queued: usize,
+    waiting: usize,
     already_backed_up: usize,
     missing_from_nas: usize,
 }
@@ -200,13 +201,14 @@ impl Added {
     pub fn count(&mut self, file: AddedFile) {
         *match file {
             AddedFile::Queued => &mut self.queued,
+            AddedFile::Waiting => &mut self.waiting,
             AddedFile::AlreadyBackedUp => &mut self.already_backed_up,
             AddedFile::MissingFromNas => &mut self.missing_from_nas,
         } += 1;
     }
 
     pub fn total(&self) -> usize {
-        self.queued + self.already_backed_up + self.missing_from_nas
+        self.queued + self.waiting + self.already_backed_up + self.missing_from_nas
     }
 }
 
@@ -448,7 +450,11 @@ impl Session {
                 self.engine.resume().await?;
             }
             // Starting a run is the user's request to try failed files again.
-            self.engine.retry_failed().await?;
+            #[cfg(target_os = "android")]
+            let copies = Some(self.app_dir.join(crate::imports::DIRECTORY));
+            #[cfg(not(target_os = "android"))]
+            let copies: Option<PathBuf> = None;
+            self.engine.retry_failed(copies.as_deref()).await?;
             self.engine.run_until_idle(token.clone()).await
         }
         .await;

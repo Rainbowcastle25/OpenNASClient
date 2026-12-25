@@ -48,6 +48,7 @@ export interface Status {
 
 export interface Added {
   queued: number;
+  waiting: number;
   alreadyBackedUp: number;
   missingFromNas: number;
 }
