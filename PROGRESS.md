@@ -509,3 +509,18 @@ The PR job checks the policy source, URL and bundle validation logic without sig
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo deny check` and `cargo test --locked` passed (183 unit tests and 1 doctest, 0 failed or ignored). `npm ci`, `npm run check` and `npm run build` passed in apps/desktop. `harness check` exited 0, UNWIRED.
 - No release workflow was run. Play upload and physical ARM64 testing remain pending.
 - Opus 5.5 approved the first change. The follow-up documents policy caching and reports missing bundle packaging settings as a validation error. `python3 -B scripts/test_play_verify.py` passed 7 tests, `actionlint` passed, and `python3 -B scripts/play_verify.py` passed again on the 0.1.0 AAB.
+
+## 2026-12-18 — Agent workflow documentation
+
+Use the owner's current model policy and keep project architecture, review,
+phase sign-off, push, merge and release permissions explicit. No runtime change.
+
+- `cargo fmt --all --check` passed with Rust 1.100.0 through mise.
+- The initial Clippy run needed the desktop bundle. In `apps/desktop`,
+  `npm ci --no-audit --no-fund`, `npm run check` (zero errors or warnings)
+  and `npm run build` passed. Then
+  `cargo clippy --workspace --all-targets --locked -- -D warnings` passed.
+- `cargo test --locked` passed 141 unit tests and one doctest.
+  `cargo test --locked -p opennas-desktop` passed eight tests.
+- `cargo deny check` passed advisories, bans, licenses and sources with
+  cargo-deny 0.22.3. No protocol, backup or integration fixture changes.
