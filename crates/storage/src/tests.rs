@@ -1393,6 +1393,10 @@ fn v7_migration_keeps_waiting_items_and_starts_without_a_companion() {
         store.record_earlier_link(OTHER_HASH, answer).unwrap();
         assert_eq!(store.earlier_link(OTHER_HASH).unwrap(), Some(answer));
     }
+    assert!(store.report_damage(OTHER_HASH).unwrap());
+    assert!(!store.report_damage(OTHER_HASH).unwrap());
+    // Reporting damage is not an answer.
+    assert_eq!(store.earlier_link(OTHER_HASH).unwrap(), Some(true));
 }
 
 #[test]

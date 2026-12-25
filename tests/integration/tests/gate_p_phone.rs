@@ -6,6 +6,7 @@
 
 use std::{fs, path::Path};
 
+use opennas_backup::EarlierAccounts;
 use opennas_core::{DeviceSecret, state::BackupState};
 use opennas_integration_tests::{
     TestClock,
@@ -158,10 +159,14 @@ async fn files_waiting_at_a_revoked_link_upload_after_linking_again() {
         "gate-p-relink",
     );
     second.start().await.unwrap();
-    let carried = second.carry_over(vec![first_db.clone()], None).await;
+    let earlier = EarlierAccounts {
+        from: vec![first_db],
+        ..EarlierAccounts::default()
+    };
+    let carried = second.carry_over(earlier.clone(), None).await;
     assert_eq!(carried.unwrap().queued, 2);
     assert_eq!(run(&second).await.verified, 2);
-    let again = second.carry_over(vec![first_db], None).await;
+    let again = second.carry_over(earlier, None).await;
     assert_eq!(again.unwrap().queued, 0);
     let records = Store::open(local.path().join("second.db")).unwrap();
     for id in ids {

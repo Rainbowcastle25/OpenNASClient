@@ -42,7 +42,7 @@ impl Store {
         Ok(())
     }
 
-    /// The user's answer about an earlier account, if they were asked.
+    /// The user's answer about an earlier account, if they gave one.
     pub fn earlier_link(&self, account: ContentHash) -> Result<Option<bool>, StoreError> {
         Ok(self
             .conn
@@ -65,5 +65,14 @@ impl Store {
             params![account.to_string(), same_companion],
         )?;
         Ok(())
+    }
+
+    /// Remembers that the user was told about a damaged earlier account. Returns
+    /// whether this is the first time.
+    pub fn report_damage(&self, account: ContentHash) -> Result<bool, StoreError> {
+        Ok(self.conn.execute(
+            "INSERT OR IGNORE INTO reported_damage (account) VALUES (?1)",
+            [account.to_string()],
+        )? == 1)
     }
 }
