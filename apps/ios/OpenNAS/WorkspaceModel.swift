@@ -244,6 +244,7 @@ final class WorkspaceModel {
             try storage.setQueueEnabled(true)
             queueEnabled = true
             try await engine.resume()
+            _ = try await engine.retryFailed()
             let scanner = PhotoLibraryScanner(library: PhotoKitLibrary(), makeHasher: engine.beginAssetHash)
             var scanned = 0
             unreadable = try await scanner.scan { resource, digest in

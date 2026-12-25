@@ -24,7 +24,7 @@ pub use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub use download::{download_entry, is_internal};
-pub use engine::{Engine, EngineConfig, PrehashedAsset};
+pub use engine::{AddedFile, Engine, EngineConfig, PrehashedAsset};
 pub use external::{ExternalReporter, TransferPlan};
 pub use restore::{
     RestoreOutcome, RestoreRename, RestoreRequest, RestoreSelection, RestoreSummary,

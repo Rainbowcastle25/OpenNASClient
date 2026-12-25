@@ -203,3 +203,21 @@ private final class FakeHasher: PhotoHashing, @unchecked Sendable {
     OpenedFiles.clear()
     #expect(!FileManager.default.fileExists(atPath: folder.path))
 }
+
+@Test func scanContinuesPastResourcesThatCannotBeQueued() async throws {
+    let names = ["first.jpg", "taken.plist", "invalid.jpg", "last.jpg"]
+    let scanner = PhotoLibraryScanner(
+        library: FakeLibrary(resources: names.map { resource(type: 1, filename: $0) }),
+        makeHasher: { FakeHasher() }
+    )
+    var queued: [String] = []
+    let skipped = try await scanner.scan { resource, _ in
+        switch resource.filename {
+        case "taken.plist": throw FfiError.Operation(kind: .conflict, message: "")
+        case "invalid.jpg": throw FfiError.Operation(kind: .invalidInput, message: "")
+        default: queued.append(resource.filename)
+        }
+    }
+    #expect(queued == ["first.jpg", "last.jpg"])
+    #expect(skipped == 2)
+}

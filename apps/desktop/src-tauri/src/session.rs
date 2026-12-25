@@ -6,8 +6,8 @@ use std::{
 use futures_util::TryStreamExt;
 use imagesize::ImageType;
 use opennas_backup::{
-    BackupError, CancellationToken, Engine, EngineConfig, RestoreRequest, RestoreSelection,
-    download_entry, is_internal,
+    AddedFile, BackupError, CancellationToken, Engine, EngineConfig, RestoreRequest,
+    RestoreSelection, download_entry, is_internal,
 };
 use opennas_core::{
     ContentHash, ErrorKind, RandomJitter, ServerConfig, SystemClock, state::BackupState,
@@ -185,6 +185,29 @@ pub struct Status {
     counts: Vec<(&'static str, u64)>,
     verified: u64,
     paused_reason: Option<String>,
+}
+
+/// What happened to the files the user picked.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Added {
+    queued: usize,
+    already_backed_up: usize,
+    missing_from_nas: usize,
+}
+
+impl Added {
+    pub fn count(&mut self, file: AddedFile) {
+        *match file {
+            AddedFile::Queued => &mut self.queued,
+            AddedFile::AlreadyBackedUp => &mut self.already_backed_up,
+            AddedFile::MissingFromNas => &mut self.missing_from_nas,
+        } += 1;
+    }
+
+    pub fn total(&self) -> usize {
+        self.queued + self.already_backed_up + self.missing_from_nas
+    }
 }
 
 #[derive(Serialize)]
@@ -397,14 +420,15 @@ impl Session {
         .map_err(|_| LOCAL_STORE_ERROR)?
     }
 
-    pub async fn enqueue(&self, path: &Path) -> AppResult<()> {
+    pub async fn enqueue(&self, path: &Path) -> AppResult<AddedFile> {
         let parent = path.parent().ok_or("Choose a regular local file.")?;
         let name = path.file_name().ok_or("Choose a regular local file.")?;
-        self.engine
+        let id = self
+            .engine
             .enqueue_file(parent, Path::new(name))
             .await
             .map_err(engine_error)?;
-        Ok(())
+        self.engine.added_file(id).await.map_err(engine_error)
     }
 
     pub async fn run(&self, resume: bool) -> AppResult<bool> {
@@ -423,6 +447,8 @@ impl Session {
             if resume {
                 self.engine.resume().await?;
             }
+            // Starting a run is the user's request to try failed files again.
+            self.engine.retry_failed().await?;
             self.engine.run_until_idle(token.clone()).await
         }
         .await;

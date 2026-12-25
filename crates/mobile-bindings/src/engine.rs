@@ -125,6 +125,14 @@ impl MobileEngine {
             .await
     }
 
+    /// Queues failed items again. Call it when the user starts a run.
+    pub async fn retry_failed(&self) -> Result<u64, FfiError> {
+        let session = self.session()?;
+        self.runtime
+            .dispatch(async move { Ok(session.engine.retry_failed().await? as u64) })
+            .await
+    }
+
     pub async fn cancel_item(&self, id: String) -> Result<(), FfiError> {
         let session = self.session()?;
         let id = parse_id(&id)?;

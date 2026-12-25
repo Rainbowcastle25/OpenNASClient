@@ -10,7 +10,10 @@ use tokio::sync::oneshot;
 use url::Url;
 use uuid::Uuid;
 
-use crate::{imports, session::Session};
+use crate::{
+    imports,
+    session::{Added, Session},
+};
 
 const IMPORT_ERROR: &str = "OpenNAS could not copy the selected document into app storage.";
 const RESTORE_ERROR: &str = "OpenNAS could not prepare the verified file for export.";
@@ -50,7 +53,7 @@ fn discard_import(copy: &Path) {
     }
 }
 
-pub async fn choose_backup_files(app: &AppHandle, session: &Session) -> Result<usize, String> {
+pub async fn choose_backup_files(app: &AppHandle, session: &Session) -> Result<Added, String> {
     let (send, receive) = oneshot::channel();
     app.dialog()
         .file()
@@ -62,23 +65,28 @@ pub async fn choose_backup_files(app: &AppHandle, session: &Session) -> Result<u
         .await
         .map_err(|_| "The Android file picker is unavailable.")?
     else {
-        return Ok(0);
+        return Ok(Added::default());
     };
-    let mut queued = 0;
+    let mut added = Added::default();
     for file in files {
         let app = app.clone();
         let root = session.app_dir.join(imports::DIRECTORY);
         let copy = tokio::task::spawn_blocking(move || import_copy(&app, &root, file))
             .await
             .unwrap_or(Err(IMPORT_ERROR))
-            .map_err(|error| format!("{queued} file(s) queued before an error. {error}"))?;
-        if let Err(error) = session.enqueue(&copy).await {
-            let _ = tokio::task::spawn_blocking(move || discard_import(&copy)).await;
-            return Err(format!("{queued} file(s) queued before an error. {error}"));
+            .map_err(|error| format!("{} file(s) added before an error. {error}", added.total()))?;
+        match session.enqueue(&copy).await {
+            Ok(file) => added.count(file),
+            Err(error) => {
+                let _ = tokio::task::spawn_blocking(move || discard_import(&copy)).await;
+                return Err(format!(
+                    "{} file(s) added before an error. {error}",
+                    added.total()
+                ));
+            }
         }
-        queued += 1;
     }
-    Ok(queued)
+    Ok(added)
 }
 
 async fn private_stage(session: &Session) -> Result<tempfile::TempDir, &'static str> {
