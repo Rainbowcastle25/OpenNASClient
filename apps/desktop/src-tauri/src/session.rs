@@ -210,7 +210,8 @@ pub struct Added {
     queued: usize,
     waiting: usize,
     already_backed_up: usize,
-    missing_from_nas: usize,
+    replaced_on_nas: usize,
+    unchecked: usize,
 }
 
 impl Added {
@@ -219,12 +220,13 @@ impl Added {
             AddedFile::Queued => &mut self.queued,
             AddedFile::Waiting => &mut self.waiting,
             AddedFile::AlreadyBackedUp => &mut self.already_backed_up,
-            AddedFile::MissingFromNas => &mut self.missing_from_nas,
+            AddedFile::ReplacedOnNas => &mut self.replaced_on_nas,
+            AddedFile::Unchecked => &mut self.unchecked,
         } += 1;
     }
 
     pub fn total(&self) -> usize {
-        self.queued + self.waiting + self.already_backed_up + self.missing_from_nas
+        self.queued + self.waiting + self.already_backed_up + self.replaced_on_nas + self.unchecked
     }
 }
 

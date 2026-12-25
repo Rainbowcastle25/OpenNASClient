@@ -50,7 +50,14 @@ A user retry is one of these, and each needs any leftover temp object deleted fi
 - `Engine::retry_failed`, which the apps call when the user starts a backup run. It queues every `Failed` item, except those with a pending source rescan and old versions a rescan has already replaced. Automatic and background passes never call it. On Android, where each pick of a file is its own private copy, it retries one copy and leaves the others while that one is in progress or once it is verified. A backup verified before a copy was picked never stands in for it, because the NAS file may have been deleted since. The comparison uses the phone's clock, so a clock that ran fast during the older backup can defeat it. The user's original file is never touched either way.
 - Adding the same file version again. A picked file also re-enables a `Cancelled` item. A photo library scan doesn't, because it passes over every photo.
 
-Every other transition is invalid and returns `StateError::InvalidTransition { from, to }`. `Verified` is terminal for that item. If the source changes later, the engine creates a new item and new version, and never rewrites a `Verified` record.
+Adding a file whose backup is `Verified` asks the NAS whether the copy is still there:
+
+- The NAS says "not found": someone deleted it, and the user wants it back. The engine records a **new item** for the same file version and queues it. The old item stays `Verified`. It also keeps its remote path, so the new copy gets a conflict suffix such as `photo (2).jpg`.
+- The copy is there, something else has its name, or the NAS can't be reached or refuses to answer: nothing is queued. The app says which of these it was.
+
+Only this explicit step does that. A rescan of a changed file, a photo library scan, `retry_failed` and a backup run never look for deleted backups, so a file someone deleted on purpose stays deleted.
+
+Every other transition is invalid and returns `StateError::InvalidTransition { from, to }`. `Verified` is terminal for that item. If the source changes later, or its backup was deleted and the user adds the file again, the engine creates a new item and never rewrites a `Verified` record.
 
 The transition table is exhaustive and tested. Every `(from, to)` pair among the 9×9 = 81 is asserted valid or invalid.
 

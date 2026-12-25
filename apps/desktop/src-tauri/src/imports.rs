@@ -6,7 +6,7 @@ use std::{
 };
 
 use opennas_core::{ContentHash, PathSegment, state::BackupState};
-use opennas_storage::{ItemRecord, Page, Store, StoreError};
+use opennas_storage::{ItemRecord, Page, Store, StoreError, split_file_source};
 use uuid::{Uuid, Version};
 
 pub const DIRECTORY: &str = "imports";
@@ -221,8 +221,7 @@ fn import_source<'a>(root: &Path, record: &'a ItemRecord) -> Option<(&'a Path, &
     if record.source_kind != "file" {
         return None;
     }
-    // A local engine source ID is the absolute source root and relative path, separated by NUL.
-    let (directory, name) = record.source_id.split_once('\0')?;
+    let (directory, name) = split_file_source(&record.source_id)?;
     let directory = Path::new(directory);
     (is_import_directory(root, directory)
         && sanitize_name(name).is_ok_and(|segment| segment.as_str() == name))

@@ -18,7 +18,9 @@ use opennas_core::{
     state::BackupState::{Cancelled, Failed, Verified},
 };
 use opennas_protocol::Transport;
-use opennas_storage::{Companion, ItemRecord, NewItem, Store, StoreError, TransitionPatch};
+use opennas_storage::{
+    Companion, ItemRecord, NewItem, Store, StoreError, TransitionPatch, split_file_source,
+};
 use time::OffsetDateTime;
 
 use crate::{
@@ -180,7 +182,7 @@ fn select(
 
 /// The app removes its own copy only after a verified backup or a cancelled one.
 fn private_copy_is_gone(item: &ItemRecord, copies: &Path) -> bool {
-    let Some((root, _)) = item.source_id.split_once('\0') else {
+    let Some((root, _)) = split_file_source(&item.source_id) else {
         return false;
     };
     Path::new(root).parent() == Some(copies)

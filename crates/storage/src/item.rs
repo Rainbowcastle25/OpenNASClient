@@ -115,7 +115,36 @@ pub struct ItemRecord {
     pub updated_at: OffsetDateTime,
 }
 
+/// A local file's source ID is its root and its relative path, separated by a
+/// NUL, which no path contains. A verified record is final, so when a file is
+/// deleted from the NAS and the user adds it again, the new record gets a further
+/// NUL and a number. Each version of a source keeps its own unique ID that way.
+pub fn split_file_source(source_id: &str) -> Option<(&str, &str)> {
+    let (root, rest) = source_id.split_once('\0')?;
+    Some((root, rest.split_once('\0').map_or(rest, |(path, _)| path)))
+}
+
+/// How often this source version was added after an earlier backup went missing.
+fn repeats(source_id: &str) -> u32 {
+    source_id
+        .splitn(3, '\0')
+        .nth(2)
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0)
+}
+
 impl ItemRecord {
+    /// The source ID for backing this same file version up once more.
+    pub fn next_source_id(&self) -> Option<String> {
+        let (root, path) = split_file_source(&self.source_id)?;
+        let next = repeats(&self.source_id).checked_add(1)?;
+        Some(format!("{root}\0{path}\0{next}"))
+    }
+
+    pub(crate) fn repeats(&self) -> u32 {
+        repeats(&self.source_id)
+    }
+
     /// Whether this item covers another copy of the same content: it is still on
     /// its way, or it was verified on the NAS after the other one was added. An
     /// older backup may have been deleted from the NAS since.

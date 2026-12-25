@@ -2050,25 +2050,180 @@ async fn adding_a_failed_file_again_uploads_it() {
 }
 
 #[tokio::test]
-async fn adding_a_backed_up_file_again_reports_whether_the_nas_still_has_it() {
+async fn adding_a_file_that_was_deleted_from_the_nas_backs_it_up_again() {
+    let f = Fixture::new().await;
+    let mut ids = vec![f.enqueue("photo.jpg", ORIGINAL).await];
+    f.run().await;
+    // Each time someone deletes it, adding it again makes a new record.
+    for _ in 0..3 {
+        let last = *ids.last().unwrap();
+        assert_eq!(f.enqueue("photo.jpg", ORIGINAL).await, last);
+        assert_eq!(
+            f.engine.added_file(last).await.unwrap(),
+            AddedFile::AlreadyBackedUp
+        );
+        f.dav.remove(&f.path(last).await);
+
+        let again = f.enqueue("photo.jpg", ORIGINAL).await;
+        assert!(!ids.contains(&again));
+        assert_eq!(f.engine.added_file(again).await.unwrap(), AddedFile::Queued);
+        // Adding it twice before the run changes nothing.
+        assert_eq!(f.enqueue("photo.jpg", ORIGINAL).await, again);
+        f.run().await;
+        assert_eq!(f.dav.bytes(&f.path(again).await).unwrap(), ORIGINAL);
+        ids.push(again);
+    }
+    // The verified records never change.
+    for id in &ids {
+        assert_eq!(f.engine.item(*id).await.unwrap().state, Verified);
+    }
+    assert_eq!(f.dav.files("/Files/").len(), 1);
+}
+
+#[tokio::test]
+async fn a_backed_up_file_is_never_added_again_without_a_clear_answer_from_the_nas() {
     let f = Fixture::new().await;
     let id = f.enqueue("photo.jpg", ORIGINAL).await;
-    assert_eq!(f.engine.added_file(id).await.unwrap(), AddedFile::Queued);
     f.run().await;
+    let path = f.path(id).await;
+    f.dav.remove(&path);
+    let puts = f.dav.calls(Operation::Put).len();
+    for kind in [
+        ErrorKind::Transient,
+        ErrorKind::AuthRequired,
+        ErrorKind::Forbidden,
+        ErrorKind::Permanent,
+        ErrorKind::StorageFull,
+    ] {
+        for call in 1..=2 {
+            let next = f.dav.calls(Operation::Stat).len() + call;
+            f.dav.inject(Operation::Stat, next, Fault::Error(kind));
+        }
+        assert_eq!(f.enqueue("photo.jpg", ORIGINAL).await, id, "{kind:?}");
+        assert_eq!(
+            f.engine.added_file(id).await.unwrap(),
+            AddedFile::Unchecked,
+            "{kind:?}"
+        );
+    }
+    // Something else now has the name. That isn't a missing file either.
+    f.dav.seed(&path, &b"another file"[..]);
     assert_eq!(f.enqueue("photo.jpg", ORIGINAL).await, id);
-    let report = || f.engine.added_file(id);
-    assert_eq!(report().await.unwrap(), AddedFile::AlreadyBackedUp);
-
-    f.dav.remove(&f.path(id).await);
-    assert_eq!(report().await.unwrap(), AddedFile::MissingFromNas);
-    f.dav.inject(
-        Operation::Stat,
-        f.dav.calls(Operation::Stat).len() + 1,
-        Fault::Error(ErrorKind::Transient),
+    assert_eq!(
+        f.engine.added_file(id).await.unwrap(),
+        AddedFile::ReplacedOnNas
     );
-    assert_eq!(report().await.unwrap(), AddedFile::AlreadyBackedUp);
-    // The verified record itself never changes.
-    assert_eq!(f.engine.item(id).await.unwrap().state, Verified);
+    f.run().await;
+    assert_eq!(f.dav.calls(Operation::Put).len(), puts);
+}
+
+#[tokio::test]
+async fn a_routine_rescan_leaves_a_deleted_backup_deleted() {
+    let f = Fixture::new().await;
+    let first = f.enqueue("notes.txt", ORIGINAL).await;
+    f.run().await;
+    f.dav.remove(&f.path(first).await);
+    // An edit is queued, then undone before it uploads.
+    let edited = f.enqueue("notes.txt", b"an edited version").await;
+    fs::write(f.source.path().join("notes.txt"), ORIGINAL).unwrap();
+    let puts = f.dav.calls(Operation::Put).len();
+    f.run().await;
+    let edited = f.engine.item(edited).await.unwrap();
+    assert_eq!((edited.state, edited.needs_rescan), (Failed, false));
+    assert_eq!(f.dav.calls(Operation::Put).len(), puts);
+
+    // A photo scan only passes over an asset, so it doesn't count as adding it.
+    let scan = || {
+        f.engine.enqueue_prehashed(
+            PrehashedAsset {
+                source_kind: "photokit".into(),
+                source_id: "asset".into(),
+                source_locator: None,
+                size: ORIGINAL.len() as u64,
+                mtime: f.engine.clock.now(),
+                hash: hash_reader(ORIGINAL, 256).unwrap().0,
+            },
+            "image.jpg",
+        )
+    };
+    let photo = scan().await.unwrap();
+    let plan = f.engine.plan_external(photo, "job").await.unwrap();
+    f.engine
+        .mark_submitted("job", plan.claim_generation)
+        .await
+        .unwrap();
+    f.dav.seed(&f.path(photo).await, ORIGINAL);
+    f.engine
+        .report_external_outcome("job", plan.claim_generation, 201, None)
+        .await
+        .unwrap();
+    f.run().await;
+    assert_eq!(f.engine.item(photo).await.unwrap().state, Verified);
+    f.dav.remove(&f.path(photo).await);
+    assert_eq!(scan().await.unwrap(), photo);
+}
+
+#[tokio::test]
+async fn a_re_added_file_that_changes_is_rescanned_like_any_other() {
+    let f = Fixture::new().await;
+    let first = f.enqueue("notes.txt", ORIGINAL).await;
+    f.run().await;
+    f.dav.remove(&f.path(first).await);
+    let again = f.enqueue("notes.txt", ORIGINAL).await;
+    let source = f.source.path().join("notes.txt");
+    // Only the modification time changes, then the contents.
+    fs::File::options()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    f.run().await;
+    assert_eq!(f.engine.item(again).await.unwrap().state, Verified);
+    assert_eq!(f.dav.files("/Files/"), [ORIGINAL]);
+
+    f.dav.remove(&f.path(again).await);
+    f.enqueue("notes.txt", ORIGINAL).await;
+    fs::write(&source, DIFFERENT).unwrap();
+    f.run().await;
+    assert_eq!(f.dav.files("/Files/"), [DIFFERENT]);
+    assert_eq!(
+        f.engine.unfinished(None).await.unwrap(),
+        Unfinished::default()
+    );
+}
+
+#[tokio::test]
+async fn adding_a_deleted_file_twice_at_once_makes_one_new_item() {
+    let f = Fixture::new().await;
+    let id = f.enqueue("photo.jpg", ORIGINAL).await;
+    f.run().await;
+    f.dav.remove(&f.path(id).await);
+    let gates = [Arc::new(Gate::default()), Arc::new(Gate::default())];
+    let stats = f.dav.calls(Operation::Stat).len();
+    let mut adding = Vec::new();
+    for (index, gate) in gates.iter().enumerate() {
+        f.dav.inject(
+            Operation::Stat,
+            stats + 1 + index,
+            Fault::BlockStatResponse(gate.clone()),
+        );
+        let engine = Arc::clone(&f.engine);
+        let root = f.source.path().to_owned();
+        adding.push(tokio::spawn(async move {
+            engine.enqueue_file(&root, Path::new("photo.jpg")).await
+        }));
+        gate.reached().await;
+    }
+    for gate in &gates {
+        gate.release();
+    }
+    let mut added = Vec::new();
+    for task in adding {
+        added.push(task.await.unwrap().unwrap());
+    }
+    assert_eq!(added[0], added[1]);
+    assert_ne!(added[0], id);
 }
 
 #[tokio::test]

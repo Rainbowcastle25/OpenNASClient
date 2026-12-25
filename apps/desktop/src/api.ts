@@ -57,7 +57,8 @@ export interface Added {
   queued: number;
   waiting: number;
   alreadyBackedUp: number;
-  missingFromNas: number;
+  replacedOnNas: number;
+  unchecked: number;
 }
 
 export interface VerifiedFile {
