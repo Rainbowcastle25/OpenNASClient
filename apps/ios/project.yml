@@ -1,4 +1,9 @@
 name: OpenNAS
+# The PhotoKit extension needs an App Group, a second App ID and one NAS address
+# fixed at build time, so only development builds include it (APPLE_SETUP.md).
+include:
+  - path: background-upload.yml
+    enable: ${OPENNAS_BACKGROUND_EXTENSION}
 options:
   deploymentTarget:
     iOS: "26.0"
@@ -10,14 +15,17 @@ configs:
 settings:
   base:
     SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.2.0"
+    # The release workflow sets the build number. Local builds use 1.
+    CURRENT_PROJECT_VERSION: "1"
     SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) ${OPENNAS_PHOTOKIT_CONDITION}"
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
   configs:
     Device:
       SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) OPENNAS_APP_GROUP ${OPENNAS_PHOTOKIT_CONDITION}"
-      OPENNAS_APP_GROUP_ID: group.com.example.opennas
-      OPENNAS_KEYCHAIN_GROUP: "$(AppIdentifierPrefix)com.example.opennas"
+      OPENNAS_APP_GROUP_ID: group.org.opennas.client
+      OPENNAS_KEYCHAIN_GROUP: "$(AppIdentifierPrefix)org.opennas.client"
       CODE_SIGN_STYLE: Automatic
 targetTemplates:
   RustClient:
@@ -37,50 +45,33 @@ targets:
     type: application
     sources:
       - OpenNAS
-    dependencies:
-      - target: BackgroundUpload
-        embed: true
-        link: false
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.opennas
-      configs:
-        Device:
-          CODE_SIGN_ENTITLEMENTS: OpenNAS.entitlements
+        PRODUCT_BUNDLE_IDENTIFIER: org.opennas.client
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
       path: Generated/OpenNAS-Info.plist
       properties:
         CFBundleDisplayName: OpenNAS
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        # Exempt: standard TLS and SHA-256 that only protect the user's own NAS connection.
+        ITSAppUsesNonExemptEncryption: false
         UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         UIBackgroundModes: [processing]
         BGTaskSchedulerPermittedIdentifiers: ["$(PRODUCT_BUNDLE_IDENTIFIER).verify"]
         NSLocalNetworkUsageDescription: OpenNAS connects to your NAS on your local network.
         NSPhotoLibraryUsageDescription: OpenNAS reads photo and video resources you choose to back up to your NAS.
         NSPhotoLibraryAddUsageDescription: OpenNAS saves verified restores into your photo library.
-        OpenNASAppGroup: "$(OPENNAS_APP_GROUP_ID)"
-        OpenNASKeychainGroup: "$(OPENNAS_KEYCHAIN_GROUP)"
-        BackgroundUploadURLBase: "${OPENNAS_PHOTOKIT_BASE}"
-  BackgroundUpload:
-    templates: [RustClient]
-    type: extensionkit-extension
-    sources:
-      - BackgroundUpload
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.opennas.background-upload
-        APPLICATION_EXTENSION_API_ONLY: YES
-      configs:
-        Device:
-          CODE_SIGN_ENTITLEMENTS: OpenNAS.entitlements
-    info:
-      path: Generated/BackgroundUpload-Info.plist
-      properties:
-        CFBundleDisplayName: OpenNAS Background Upload
-        EXAppExtensionAttributes:
-          EXExtensionPointIdentifier: com.apple.photos.background-upload
-        BackgroundUploadURLBase: "${OPENNAS_PHOTOKIT_BASE}"
-        OpenNASAppGroup: "$(OPENNAS_APP_GROUP_ID)"
-        OpenNASKeychainGroup: "$(OPENNAS_KEYCHAIN_GROUP)"
   OpenNASTests:
     type: bundle.unit-test
     platform: iOS
@@ -89,7 +80,7 @@ targets:
       - target: OpenNAS
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.opennas.tests
+        PRODUCT_BUNDLE_IDENTIFIER: org.opennas.client.tests
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/OpenNAS.app/OpenNAS"
         BUNDLE_LOADER: "$(TEST_HOST)"
@@ -102,6 +93,12 @@ schemes:
     test:
       config: Debug
       targets: [OpenNASTests]
+  OpenNAS-Release:
+    build:
+      targets:
+        OpenNAS: all
+    archive:
+      config: Release
   OpenNAS-Device:
     build:
       targets:

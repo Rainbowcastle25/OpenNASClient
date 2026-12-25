@@ -35,19 +35,21 @@ The GitHub Actions job selects an installed iPhone simulator and runs the same t
 
 ## Device signing and capabilities
 
-1. In Certificates, Identifiers & Profiles, register `com.example.opennas` for the app and `com.example.opennas.background-upload` for the extension. Use your own prefix and keep the extension ID under the app ID. Update their bundle identifiers in `apps/ios/project.yml`.
-2. Create the App Group `group.com.example.opennas` and enable it on both IDs. Update `OPENNAS_APP_GROUP_ID` in the `Device` build configuration. That configuration sets `OPENNAS_APP_GROUP` and gives both targets the same group entitlements.
-3. Enable Keychain Sharing for both targets. Set `OPENNAS_KEYCHAIN_GROUP` to your shared group, with the `$(AppIdentifierPrefix)` prefix. The default suffix is `com.example.opennas`. Neither the group ID nor the Keychain access group contains a credential.
+TestFlight builds need none of this. See [TestFlight release](docs/release/testflight.md). The steps below are for development builds with the background-upload extension. Generate the project with `OPENNAS_BACKGROUND_EXTENSION=YES`.
+
+1. In Certificates, Identifiers & Profiles, register `org.opennas.client` for the app and `org.opennas.client.background-upload` for the extension. Use your own prefix and keep the extension ID under the app ID. Update their bundle identifiers in `apps/ios/project.yml`.
+2. Create the App Group `group.org.opennas.client` and enable it on both IDs. Update `OPENNAS_APP_GROUP_ID` in the `Device` build configuration. That configuration sets `OPENNAS_APP_GROUP` and gives both targets the same group entitlements.
+3. Enable Keychain Sharing for both targets. Set `OPENNAS_KEYCHAIN_GROUP` to your shared group, with the `$(AppIdentifierPrefix)` prefix. The default suffix is `org.opennas.client`. Neither the group ID nor the Keychain access group contains a credential.
 4. Enable Background processing on the app. The generated Info.plist permits `$(PRODUCT_BUNDLE_IDENTIFIER).verify`.
 5. Select the `OpenNAS-Device` scheme and set your Apple development team on both targets. Use automatic development signing on the device.
 6. For PhotoKit uploads, use Xcode 27 or later and set `OPENNAS_PHOTOKIT_BASE` to the HTTPS NAS collection or a parent collection when generating the project. Apple's Generic Extension template uses `EXAppExtensionAttributes.EXExtensionPointIdentifier` and a top-level `BackgroundUploadURLBase` for network access validation. The app uses the URLSession fallback on iOS 26, with a limited Photos library, or when the configured destination is outside that base. [Apple PhotoKit documentation](https://developer.apple.com/documentation/photokit/uploading-asset-resources-in-the-background)
 
 ```bash
-OPENNAS_PHOTOKIT_BASE='https://nas.example.invalid/webdav/backup/' \
+OPENNAS_BACKGROUND_EXTENSION=YES OPENNAS_PHOTOKIT_BASE='https://nas.example.invalid/webdav/backup/' \
   apps/ios/generate-project.sh target/ios-bindings.YOUR_OUTPUT
 ```
 
-Keep development certificates and profiles in Xcode. CI signing stays disabled. Release signing belongs to a separate manual workflow.
+Keep development certificates and profiles in Xcode. Pull request CI never signs. The [release workflow](docs/release/testflight.md) signs with a cloud-managed certificate.
 
 ## Gate D checklist
 

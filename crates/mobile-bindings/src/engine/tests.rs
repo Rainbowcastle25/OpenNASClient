@@ -190,3 +190,57 @@ async fn browse_validates_folder_hrefs() {
     );
     assert!(session.browse(Some("/dav/outside/".into())).await.is_err());
 }
+
+#[tokio::test]
+async fn download_saves_a_listed_file_and_refuses_reserved_paths() {
+    let dav = FakeTransport::default();
+    dav.seed_href("/dav/test/Family/note.txt".into(), &b"abc"[..]);
+    let session = fake_session(dav).await;
+    let folder = tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let download = |href: &str| session.download(href.into(), folder.path().to_owned(), &cancel);
+    let saved = download("/dav/test/Family/note.txt").await.unwrap();
+    assert_eq!(std::fs::read(saved).unwrap(), b"abc");
+    for href in [
+        "/dav/test/.opennas/tmp/x",
+        "/dav/outside/x",
+        "/dav/test/Family",
+    ] {
+        assert!(download(href).await.is_err(), "{href}");
+    }
+    assert_eq!(session.status().await.unwrap().backed_up, 0);
+}
+
+#[tokio::test]
+async fn pinned_accounts_never_plan_or_submit_os_uploads() {
+    let db = tempdir().unwrap();
+    let db = db.path().join("mobile.sqlite").to_str().unwrap().to_owned();
+    let mut config = config();
+    config.trust = FfiTrustConfig::PinnedLeafSha256 {
+        sha256_hex: "3f".repeat(32),
+    };
+    let engine = MobileEngine::open(db.clone(), config.clone(), "iPhone".into()).unwrap();
+    Arc::clone(&engine)
+        .start_session("synthetic-user".into(), "synthetic-secret".into())
+        .await
+        .unwrap();
+    let refused = |error| {
+        assert!(matches!(
+            error,
+            FfiError::Operation {
+                kind: FfiErrorKind::InvalidInput,
+                ..
+            }
+        ));
+    };
+    let id = opennas_backup::ItemId::nil().to_string();
+    refused(engine.plan_external(id, "job".into()).await.unwrap_err());
+    refused(engine.mark_submitted("job".into(), 1).await.unwrap_err());
+    let reporter = crate::ExternalReporter::open(db, config.clone()).unwrap();
+    refused(reporter.mark_submitted("job".into(), 1).await.unwrap_err());
+
+    config.trust = FfiTrustConfig::PinnedLeafSha256 {
+        sha256_hex: "damaged".into(),
+    };
+    refused(MobileEngine::open("/unopened.db".into(), config, "iPhone".into()).unwrap_err());
+}

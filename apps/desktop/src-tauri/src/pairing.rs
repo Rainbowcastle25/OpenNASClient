@@ -1,10 +1,12 @@
 #[cfg(any(not(target_os = "android"), test))]
+use opennas_core::device_label;
+#[cfg(any(not(target_os = "android"), test))]
 use std::ffi::OsStr;
 
 use opennas_core::{
     ClaimRequest, CompanionInfo, Compatibility, ContentHash, Credentials, DeviceSecret,
     MIN_COMPANION_VERSION, PAIRING_PROTOCOL_VERSION, PairingLink, Platform, Secret,
-    StreamingHasher, TrustConfig, Version, compatibility,
+    StreamingHasher, TrustConfig, Version, compatibility, display_text,
 };
 use opennas_protocol::pair::{self, PairError};
 use rand::{
@@ -13,7 +15,6 @@ use rand::{
 };
 use serde::Serialize;
 use tauri::{AppHandle, ipc::InvokeBody};
-use url::Position;
 
 use crate::profile::{self, TrustPolicy};
 
@@ -113,28 +114,11 @@ impl From<&'static str> for PairingIssue {
 
 impl From<PairError> for PairingIssue {
     fn from(error: PairError) -> Self {
+        let message = error.user_message();
         match error {
-            PairError::CertificateMismatch => Self::Certificate(
-                "The NAS certificate does not match this link. Copy a new link from your NAS.",
-            ),
-            PairError::LinkRejected => Self::Expired(
-                "This link expired or was already used. Create a new link on the NAS.",
-            ),
-            PairError::Unreachable => {
-                "Could not reach the NAS. Check the address and your network.".into()
-            }
-            PairError::RateLimited => {
-                "Too many pairing requests. Wait a moment and try again.".into()
-            }
-            PairError::DeviceLimit => {
-                "The NAS has reached its device limit. Revoke a device on the NAS and try again."
-                    .into()
-            }
-            PairError::WrongCompanion => {
-                "This link does not match the NAS. Copy a new link from your NAS.".into()
-            }
-            PairError::Protocol => "The NAS sent an invalid pairing response.".into(),
-            PairError::Server => "The NAS could not complete pairing. Try again on the NAS.".into(),
+            PairError::CertificateMismatch => Self::Certificate(message),
+            PairError::LinkRejected => Self::Expired(message),
+            _ => Self::Message(message),
         }
     }
 }
@@ -173,27 +157,15 @@ pub struct LinkSummary {
 
 impl LinkSummary {
     fn new(link: &PairingLink, info: &CompanionInfo, client: &Version) -> Self {
-        let hex = link.leaf_sha256.to_string();
-        let fingerprint_prefix = format!(
-            "{} {} {} {}",
-            &hex[..4],
-            &hex[4..8],
-            &hex[8..12],
-            &hex[12..16]
-        );
-        let name: String = info
-            .name
-            .chars()
-            .filter(|&ch| display_character(ch))
-            .collect();
+        let name = display_text(&info.name);
         Self {
             name: if name.trim().is_empty() {
                 "NAS".into()
             } else {
                 name
             },
-            host: link.origin[Position::BeforeHost..Position::AfterPort].to_owned(),
-            fingerprint_prefix,
+            host: link.host().to_owned(),
+            fingerprint_prefix: link.fingerprint_prefix(),
             compatibility: VersionSummary::new(client, info),
         }
     }
@@ -217,27 +189,12 @@ pub async fn inspect(link: &PairingLink) -> Result<LinkSummary, PairingIssue> {
     Ok(LinkSummary::new(link, &info, &client_version()?))
 }
 
-// Exclude characters that can reorder the host or break the native dialog's lines.
-fn display_character(ch: char) -> bool {
-    !ch.is_control()
-        && !matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-}
-
 #[cfg(any(not(target_os = "android"), test))]
 fn device_name(hostname: Option<&OsStr>) -> String {
-    let name: String = hostname
-        .and_then(OsStr::to_str)
-        .unwrap_or_default()
-        .chars()
-        .filter(|&ch| display_character(ch))
-        .collect();
-    let sanitized: String = name.trim().chars().take(64).collect();
-    let sanitized = sanitized.trim_end();
-    if sanitized.is_empty() {
-        "Desktop".into()
-    } else {
-        sanitized.into()
-    }
+    device_label(
+        hostname.and_then(OsStr::to_str).unwrap_or_default(),
+        "Desktop",
+    )
 }
 
 pub async fn confirm_and_claim(

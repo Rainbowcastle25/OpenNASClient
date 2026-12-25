@@ -2,17 +2,19 @@
 
 mod asset;
 mod engine;
+mod pairing;
 mod types;
 
 use std::{future::Future, path::PathBuf, sync::Arc};
 
 use opennas_backup::{BackupError, ExternalReporter as BackupReporter};
-use opennas_core::StreamingHasher;
+use opennas_core::{StreamingHasher, TrustConfig};
 use opennas_storage::Store;
 use tokio::runtime::{Builder, Runtime};
 
 pub use asset::AssetHasher;
-pub use engine::MobileEngine;
+pub use engine::{DownloadCancellation, MobileEngine};
+pub use pairing::*;
 pub use types::*;
 
 uniffi::setup_scaffolding!();
@@ -38,6 +40,7 @@ pub fn identify_nas_account(
 #[derive(Debug, uniffi::Object)]
 pub struct ExternalReporter {
     reporter: Arc<BackupReporter>,
+    trust: TrustConfig,
     runtime: Arc<MobileRuntime>,
 }
 
@@ -46,9 +49,11 @@ impl ExternalReporter {
     #[uniffi::constructor]
     pub fn open(db_path: String, config: FfiServerConfig) -> Result<Arc<Self>, FfiError> {
         let config = config.into_server_config()?;
+        let trust = config.trust.clone();
         let store = Store::open(local_path(db_path)?).map_err(BackupError::from)?;
         Ok(Arc::new(Self {
             reporter: Arc::new(BackupReporter::new(store, config)?),
+            trust,
             runtime: MobileRuntime::new()?,
         }))
     }
@@ -80,10 +85,22 @@ impl ExternalReporter {
     }
 
     pub async fn mark_submitted(&self, job_id: String, generation: i64) -> Result<bool, FfiError> {
+        require_os_trust(&self.trust)?;
         let reporter = Arc::clone(&self.reporter);
         self.runtime
             .dispatch(async move { Ok(reporter.mark_submitted(&job_id, generation).await?) })
             .await
+    }
+}
+
+/// The OS runs background uploads with its own certificate checks, which can't
+/// apply a pin (ADR-0013), so a pinned account never gets one.
+fn require_os_trust(trust: &TrustConfig) -> Result<(), FfiError> {
+    match trust {
+        TrustConfig::PinnedLeafSha256(_) => Err(FfiError::invalid(
+            "Background uploads are unavailable with a pinned certificate",
+        )),
+        TrustConfig::SystemRoots | TrustConfig::CustomCaPem(_) => Ok(()),
     }
 }
 

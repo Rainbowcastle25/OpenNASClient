@@ -701,6 +701,17 @@ Scope: `.github/workflows/android.yml` (new) only, plus a line in `docs/developm
 
 ---
 
+## REL-1: Reach NAS files from phones, and signed test builds (status: done, PR #13 awaits the owner's merge)
+
+Design: [ADR-0013](docs/decisions/0013-mobile-file-access-and-ios-beta.md).
+
+- **Files:** `crates/backup/src/download.rs`, `crates/mobile-bindings/src/pairing.rs`, `apps/desktop` (host, plugin, UI), `apps/ios`, `.github/workflows/{ios,ios-release,android-release}.yml`, `scripts/{archive-ios,ios-privacy-check}.sh`.
+- **Invariants:** a download never overwrites a file or touches backup records. A pinned account never gets an OS-managed upload. Only the link the user confirmed can be claimed. Release keys exist only in protected environments.
+- **Verification:** the commands in `AGENTS.md`, `scripts/companion-test-env.sh test` twice, hosted CI including `release-archive`, and an emulator pass over Open and Save a copy.
+- **Out of scope:** QR pairing, built-in remote access, per-person permissions, streaming playback, iPhone photo backup to the companion.
+
+---
+
 ## Upcoming (specs written by Opus after Gate A review)
 - **P1-1** `opennas-core`: `RemotePath`, `ContentHash` + `StreamingHasher`, `Secret<T>`, `ErrorKind`, `Clock`/`Rng`, config validation (https-only).
 - **P1-2** `opennas-storage`: schema v1, migrations, compare-and-set transitions, recovery query.

@@ -1,0 +1,40 @@
+# Adds the PhotoKit background-upload extension. generate-project.sh includes this
+# file when OPENNAS_BACKGROUND_EXTENSION=YES.
+targets:
+  OpenNAS:
+    dependencies:
+      - target: BackgroundUpload
+        embed: true
+        link: false
+    settings:
+      configs:
+        Device:
+          CODE_SIGN_ENTITLEMENTS: OpenNAS.entitlements
+    info:
+      properties:
+        OpenNASAppGroup: "$(OPENNAS_APP_GROUP_ID)"
+        OpenNASKeychainGroup: "$(OPENNAS_KEYCHAIN_GROUP)"
+        BackgroundUploadURLBase: "${OPENNAS_PHOTOKIT_BASE}"
+  BackgroundUpload:
+    templates: [RustClient]
+    type: extensionkit-extension
+    sources:
+      - BackgroundUpload
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.opennas.client.background-upload
+        APPLICATION_EXTENSION_API_ONLY: YES
+      configs:
+        Device:
+          CODE_SIGN_ENTITLEMENTS: OpenNAS.entitlements
+    info:
+      path: Generated/BackgroundUpload-Info.plist
+      properties:
+        CFBundleDisplayName: OpenNAS Background Upload
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        EXAppExtensionAttributes:
+          EXExtensionPointIdentifier: com.apple.photos.background-upload
+        BackgroundUploadURLBase: "${OPENNAS_PHOTOKIT_BASE}"
+        OpenNASAppGroup: "$(OPENNAS_APP_GROUP_ID)"
+        OpenNASKeychainGroup: "$(OPENNAS_KEYCHAIN_GROUP)"

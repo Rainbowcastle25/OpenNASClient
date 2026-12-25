@@ -1,6 +1,6 @@
 # OpenNAS Client (provisional name)
 
-A privacy-first, open-source client for backing up photos, videos and files to a NAS you own, over standard **WebDAV/HTTPS**. The project has Linux, Windows, and Android apps (Tauri 2), an iOS/iPadOS app (SwiftUI), and an [OpenNAS companion](docs/development/companion.md) that serves WebDAV and handles device pairing.
+A privacy-first, open-source client for backing up photos, videos and files to a NAS you own, over standard **WebDAV/HTTPS**. The apps can also open and save copies of files that are already on the NAS. The project has Linux, Windows, and Android apps (Tauri 2), an iOS/iPadOS app (SwiftUI), and an [OpenNAS companion](docs/development/companion.md) that serves WebDAV and handles device pairing.
 
 - No cloud account, no telemetry, no ads, no subscription.
 - Backups are **verified**: an item counts as backed up only after its bytes are read back from the NAS and their SHA-256 matches the original.

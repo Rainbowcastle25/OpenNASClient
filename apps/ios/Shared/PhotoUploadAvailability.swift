@@ -15,6 +15,7 @@ enum PhotoUploadAvailability {
     }
 
     static func isEnabled(for destination: NASDestination) -> Bool {
+        guard destination.allowsBackgroundUploads else { return false }
         #if compiler(>=6.3) && OPENNAS_PHOTOKIT_SDK && OPENNAS_APP_GROUP && !targetEnvironment(simulator)
         if #available(iOS 27, *),
            PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized,
@@ -26,6 +27,7 @@ enum PhotoUploadAvailability {
     }
 
     static func enable(for destination: NASDestination) -> Bool {
+        guard destination.allowsBackgroundUploads else { return false }
         #if compiler(>=6.3) && OPENNAS_PHOTOKIT_SDK && OPENNAS_APP_GROUP && !targetEnvironment(simulator)
         if #available(iOS 27, *),
            PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized,

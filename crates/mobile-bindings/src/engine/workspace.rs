@@ -1,4 +1,5 @@
-use opennas_core::{RemotePath, state::BackupState};
+use opennas_backup::{download_entry, is_internal};
+use opennas_core::state::BackupState;
 use opennas_protocol::RemoteEntry;
 use opennas_storage::{ItemRecord, Page};
 
@@ -8,8 +9,38 @@ use crate::{FfiDirectoryEntry, FfiDirectoryListing, FfiWorkspaceItem};
 const PAGE_SIZE: u32 = 100;
 const LIST_LIMIT: usize = 1000;
 
+/// Stops a download. Dropping the Swift task alone leaves the Rust one running.
+#[derive(Debug, Default, uniffi::Object)]
+pub struct DownloadCancellation(CancellationToken);
+
+#[uniffi::export]
+impl DownloadCancellation {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.cancel();
+    }
+}
+
 #[uniffi::export]
 impl MobileEngine {
+    /// Saves one listed file into an existing private directory and returns its path.
+    pub async fn download_file(
+        &self,
+        href: String,
+        dest_dir: String,
+        cancellation: Arc<DownloadCancellation>,
+    ) -> Result<String, FfiError> {
+        let session = self.session()?;
+        let dest = local_path(dest_dir)?;
+        self.runtime
+            .dispatch(async move { session.download(href, dest, &cancellation.0).await })
+            .await
+    }
+
     pub async fn browse(&self, href: Option<String>) -> Result<FfiDirectoryListing, FfiError> {
         let session = self.session()?;
         self.runtime
@@ -78,6 +109,21 @@ impl MobileEngine {
 }
 
 impl<T: Transport + 'static> Session<T> {
+    pub(super) async fn download(
+        &self,
+        href: String,
+        dest: PathBuf,
+        cancel: &CancellationToken,
+    ) -> Result<String, FfiError> {
+        let entry =
+            RemoteEntry::from_href(self.transport.base_url(), href).map_err(BackupError::from)?;
+        download_entry(&self.transport, &entry, dest, cancel)
+            .await?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| FfiError::runtime())
+    }
+
     pub(super) async fn browse(
         &self,
         href: Option<String>,
@@ -129,10 +175,4 @@ fn workspace_item(item: ItemRecord) -> Result<FfiWorkspaceItem, FfiError> {
         bytes: item.source_size,
         verified_at: item.verified_at.map(OffsetDateTime::unix_timestamp),
     })
-}
-
-fn is_internal(path: &RemotePath) -> bool {
-    path.segments()
-        .first()
-        .is_some_and(|segment| segment.as_str().eq_ignore_ascii_case(".opennas"))
 }

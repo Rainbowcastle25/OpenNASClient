@@ -524,3 +524,28 @@ phase sign-off, push, merge and release permissions explicit. No runtime change.
   `cargo test --locked -p opennas-desktop` passed eight tests.
 - `cargo deny check` passed advisories, bans, licenses and sources with
   cargo-deny 0.22.3. No protocol, backup or integration fixture changes.
+
+## 2026-12-25 REL-1 phone access and signed test builds (PR #13, Opus)
+
+Design: ADR-0013. The usual reviewer model was unavailable, so with the owner's OK a separate Claude Opus 5.6 thread reviewed the design and the code. The design was approved after six changes. The first code review took two rounds. A separate read-only bug hunt then found three release blockers in the backup engine, and their fixes were approved after three more rounds.
+
+**Bugs reproduced with failing tests before the fix**
+- An upload over 60 seconds always failed. reqwest's read timeout covers the whole PUT.
+- A `Failed` file could never be retried, and adding it again claimed it was queued.
+- The 102nd resource with one filename in a month stopped the iOS library scan ("all 100 conflict suffixes are occupied" at asset 101).
+- From review: a failed item whose names were all taken stayed stuck, and a retry uploaded every private Android copy of one file.
+- From review round 2: a backup from before a repeated Android pick could remove that pick's only private copy, and two more ways to run out of names (a conflict below the last suffix, and a rescan).
+
+| Check (at ffbb699 unless noted) | Result |
+| --- | --- |
+| `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo deny check` | Passed. |
+| `cargo test --workspace --exclude opennas-integration-tests` | 233 passed, 0 failed, 0 ignored. |
+| `scripts/webdav-test-env.sh test` | 47 passed. |
+| `scripts/companion-test-env.sh test` | 15 passed. Includes `gate_p_phone`: link through the iOS bindings, browse a folder mounted read-only, save a copy, refuse PUT and DELETE there, and lose access after a revoke. |
+| `npm run check`, `npm run build` | 0 errors, 0 warnings. |
+| Hosted CI | 11 of 11 passed, including the Swift tests and the unsigned Release archive. |
+| Emulator, API 35 x86_64, debug build of 2b79266, local companion | Linked, browsed an existing folder, opened a PNG in Google Photos, saved a 6,000,000-byte file with the same SHA-256 (`cb5a478c…f1e2`), and left no staged copy behind. Opening an unknown file type did nothing, because Google Play services claims it. Fixed in 18a7018. |
+| Emulator again, debug build of ffbb699 installed over the earlier one | The app kept its data, reported the changed test certificate, and linked again. An unknown file type shows a message, and the file actions sit above the preview. A 6,000,000-byte backup through the picker was verified, matched by SHA-256 on the companion (`cb5a478c…f1e2`), and left no private copy. No crashes in the log. |
+| Signed Play bundle built from e9d8c34 | `scripts/play_verify.py`: `org.opennas.client` 0.2.0 (2000), four ABIs, 16 KB alignment. `jarsigner`: verified, signer matches the upload key. SHA-256 `acb69f02265281c112f4cfe3b8ce23a0ce0a70da0163a8bfa0a59b69a89d42d7`. Kept outside the repo in `~/.local/share/opennas/android/releases/opennas-0.2.0.aab`. |
+
+Not verified: a physical phone, a real NAS, a VPN, a signed iOS build, and how iOS names the extra files of edited photos.

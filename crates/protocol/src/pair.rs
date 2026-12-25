@@ -54,6 +54,28 @@ impl PairError {
         }
     }
 
+    /// What to tell the user. Contains nothing from the link or the server.
+    pub const fn user_message(self) -> &'static str {
+        match self {
+            Self::CertificateMismatch => {
+                "The NAS certificate does not match this link. Copy a new link from your NAS."
+            }
+            Self::LinkRejected => {
+                "This link expired or was already used. Create a new link on the NAS."
+            }
+            Self::Unreachable => "Could not reach the NAS. Check the address and your network.",
+            Self::RateLimited => "Too many pairing requests. Wait a moment and try again.",
+            Self::DeviceLimit => {
+                "The NAS has reached its device limit. Revoke a device on the NAS and try again."
+            }
+            Self::WrongCompanion => {
+                "This link does not match the NAS. Copy a new link from your NAS."
+            }
+            Self::Protocol => "The NAS sent an invalid pairing response.",
+            Self::Server => "The NAS could not complete pairing. Try again on the NAS.",
+        }
+    }
+
     fn request(error: reqwest::Error) -> Self {
         let error = TransportError::request(error);
         if error.certificate_change.is_some() {

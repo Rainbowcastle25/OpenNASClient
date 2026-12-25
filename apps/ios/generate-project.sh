@@ -22,4 +22,5 @@ if (( ${sdk%%.*} >= 27 )); then
     OPENNAS_PHOTOKIT_CONDITION=OPENNAS_PHOTOKIT_SDK
 fi
 export OPENNAS_PHOTOKIT_BASE="${OPENNAS_PHOTOKIT_BASE:-}"
+export OPENNAS_BACKGROUND_EXTENSION="${OPENNAS_BACKGROUND_EXTENSION:-NO}"
 xcodegen generate --spec "$project/project.yml" --project "$project"

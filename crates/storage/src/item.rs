@@ -116,6 +116,17 @@ pub struct ItemRecord {
 }
 
 impl ItemRecord {
+    /// Whether this item covers another copy of the same content: it is still on
+    /// its way, or it was verified on the NAS after the other one was added. An
+    /// older backup may have been deleted from the NAS since.
+    pub fn stands_in_for(&self, other: &Self) -> bool {
+        match self.state {
+            BackupState::Failed | BackupState::Cancelled => false,
+            BackupState::Verified => self.verified_at >= Some(other.created_at),
+            _ => true,
+        }
+    }
+
     pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: required(row, "id", |s| s.parse().ok())?,

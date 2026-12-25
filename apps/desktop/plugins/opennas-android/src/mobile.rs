@@ -57,6 +57,16 @@ impl<'a> DocumentTransfer<'a> {
     }
 }
 
+#[derive(Serialize)]
+struct OpenDocument<'a> {
+    path: &'a str,
+}
+
+#[derive(Deserialize)]
+struct OpenResult {
+    opened: bool,
+}
+
 #[derive(Deserialize)]
 struct ImportResult {
     bytes: u64,
@@ -105,6 +115,15 @@ impl<R: Runtime> OpennasAndroid<R> {
                 DocumentTransfer::new(uri, destination)?,
             )
             .map(|result| result.bytes)
+            .map_err(Error::unavailable)
+    }
+
+    /// Shows a file from `cache/opened` in another app. Returns false if no app can.
+    pub fn open_document(&self, source: &Path) -> Result<bool, Error> {
+        let path = source.to_str().ok_or(Error::Unavailable)?;
+        self.0
+            .run_mobile_plugin::<OpenResult>("openDocument", OpenDocument { path })
+            .map(|result| result.opened)
             .map_err(Error::unavailable)
     }
 
