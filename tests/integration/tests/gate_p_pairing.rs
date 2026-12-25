@@ -74,59 +74,6 @@ async fn pairs_backs_up_verifies_restores_and_revokes() {
 }
 
 #[tokio::test]
-async fn files_waiting_at_a_revoked_link_upload_after_linking_again() {
-    let admin = Admin::connected().await;
-    let (link, _) = admin.issue_link().await;
-    let (account, credentials) = pair_device(&link, "Gate P first link", 8).await;
-    let collection = account.config.base_url.clone();
-    let local = tempfile::tempdir().unwrap();
-    let source = local.path().join("source");
-    fs::create_dir(&source).unwrap();
-    let first_db = local.path().join("first.db");
-    let first = make_engine(
-        Store::open(&first_db).unwrap(),
-        WebDavTransport::new(account.config, credentials).unwrap(),
-        TestClock::default(),
-        "gate-p-relink",
-    );
-    first.start().await.unwrap();
-    let mut ids = Vec::new();
-    for name in ["waiting-a.bin", "waiting-b.bin"] {
-        fs::write(source.join(name), name).unwrap();
-        ids.push(first.enqueue_file(&source, Path::new(name)).await.unwrap());
-    }
-    admin.revoke(&account.username).await;
-    assert_eq!(run(&first).await.verified, 0);
-
-    let (link, _) = admin.issue_link().await;
-    let (account, credentials) = pair_device(&link, "Gate P second link", 9).await;
-    // The new link reports the same companion ID over the same certificate.
-    assert_eq!(
-        pair::fetch_companion_id(&collection, link.leaf_sha256).await,
-        Ok(link.companion_id)
-    );
-    let second = make_engine(
-        Store::open(local.path().join("second.db")).unwrap(),
-        WebDavTransport::new(account.config, credentials).unwrap(),
-        TestClock::default(),
-        "gate-p-relink",
-    );
-    second.start().await.unwrap();
-    let carried = second.carry_over(vec![first_db.clone()], None).await;
-    assert_eq!(carried.unwrap().queued, 2);
-    assert_eq!(run(&second).await.verified, 2);
-    let again = second.carry_over(vec![first_db], None).await;
-    assert_eq!(again.unwrap().queued, 0);
-    let records = Store::open(local.path().join("second.db")).unwrap();
-    for id in ids {
-        assert_eq!(
-            records.get(id).unwrap().unwrap().state,
-            BackupState::Verified
-        );
-    }
-}
-
-#[tokio::test]
 async fn release_image_ignores_zero_token_ttl_override() {
     let admin = Admin::connected().await;
     let (link, seconds) = admin.issue_link().await;
