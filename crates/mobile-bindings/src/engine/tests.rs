@@ -175,8 +175,10 @@ async fn cancel_run_settles_claim_and_the_next_run_gets_a_fresh_token() {
         session.status().await.unwrap().counts_by_state["interrupted"],
         1
     );
+    assert_eq!(session.status().await.unwrap().not_backed_up, 1);
     assert_eq!(session.run(&runtime, false).await.unwrap().verified, 1);
     assert_eq!(session.status().await.unwrap().backed_up, 1);
+    assert_eq!(session.status().await.unwrap().not_backed_up, 0);
 }
 
 #[tokio::test]

@@ -127,6 +127,16 @@ impl ItemRecord {
         }
     }
 
+    /// Whether the file changed on the device after this version was recorded, and
+    /// the rescan has since handed it over to a newer version. This one can never
+    /// upload again, because its bytes are gone.
+    pub fn is_replaced_version(&self) -> bool {
+        self.state == BackupState::Failed
+            && self.last_error_kind == Some(ErrorKind::SourceChanged)
+            && !self.needs_rescan
+            && self.source_kind == "file"
+    }
+
     pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: required(row, "id", |s| s.parse().ok())?,

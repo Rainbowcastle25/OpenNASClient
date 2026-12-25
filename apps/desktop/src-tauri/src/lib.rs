@@ -20,7 +20,7 @@ use pairing::{LinkSummary, PairedSummary, PairingIssue};
 use profile::RememberedCompanion;
 use secrets::KEYRING_ERROR;
 use serde::Deserialize;
-use session::{Added, Connection, Listing, Session, Status, VerifiedFile};
+use session::{Added, Connection, Listing, RunResult, Session, Status, VerifiedFile};
 use tauri::{
     AppHandle, Manager, State,
     ipc::{InvokeBody, Request, Response},
@@ -267,7 +267,7 @@ async fn choose_backup_files(app: AppHandle, state: State<'_, Workspace>) -> Res
 }
 
 #[tauri::command]
-async fn run_backup(state: State<'_, Workspace>, resume: bool) -> Result<bool, String> {
+async fn run_backup(state: State<'_, Workspace>, resume: bool) -> Result<RunResult, String> {
     state.session()?.run(resume).await
 }
 

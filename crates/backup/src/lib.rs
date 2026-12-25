@@ -56,6 +56,15 @@ impl StatusSnapshot {
     }
 }
 
+/// Files that have no verified backup yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unfinished {
+    /// Every one of them, including files still waiting for their first try.
+    pub total: u64,
+    /// The ones an error stopped.
+    pub alerts: u64,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum BackupError {
     #[error(transparent)]

@@ -779,6 +779,37 @@ impl Store {
         )
     }
 
+    /// Items an error stopped that a later run tries again by itself.
+    pub fn count_stopped(&self) -> Result<u64, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT count(*) FROM items WHERE state = 'interrupted'
+                OR (state IN ('uploaded', 'verifying') AND last_error_kind IS NOT NULL)",
+            [],
+            |row| row.get(0),
+        )?;
+        count.try_into().map_err(|_| StoreError::Corrupt)
+    }
+
+    /// Every failed item, oldest first.
+    pub fn failed_items(&self) -> Result<Vec<ItemRecord>, StoreError> {
+        select_items(
+            &self.conn,
+            "WHERE state = 'failed' ORDER BY created_at, id",
+            [],
+        )
+    }
+
+    /// Local files with the same content as a failed one that are queued, in
+    /// progress or verified.
+    pub fn live_twins_of_failed(&self) -> Result<Vec<ItemRecord>, StoreError> {
+        select_items(
+            &self.conn,
+            "WHERE source_kind = 'file' AND state NOT IN ('failed', 'cancelled')
+             AND local_sha256 IN (SELECT local_sha256 FROM items WHERE state = 'failed')",
+            [],
+        )
+    }
+
     pub fn ready_items(
         &self,
         state: BackupState,

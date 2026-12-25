@@ -185,6 +185,18 @@ pub struct Status {
     counts: Vec<(&'static str, u64)>,
     verified: u64,
     paused_reason: Option<String>,
+    /// Files an error stopped. They need another run, or the user's attention.
+    alerts: u64,
+}
+
+/// How a run the user started ended.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunResult {
+    /// The user paused it.
+    stopped: bool,
+    /// Files that still have no verified backup.
+    not_backed_up: u64,
 }
 
 /// What happened to the files the user picked.
@@ -378,6 +390,11 @@ impl Session {
 
     pub async fn status(&self) -> AppResult<Status> {
         let snapshot = self.engine.status().await.map_err(engine_error)?;
+        let unfinished = self
+            .engine
+            .unfinished(self.copies().as_deref())
+            .await
+            .map_err(engine_error)?;
         #[cfg(target_os = "android")]
         self.sweep_imports().await?;
         let mut counts: Vec<_> = snapshot
@@ -390,6 +407,7 @@ impl Session {
             counts,
             verified: snapshot.backed_up(),
             paused_reason: snapshot.paused_reason.map(|reason| format!("{reason:?}")),
+            alerts: unfinished.alerts,
         })
     }
 
@@ -433,7 +451,15 @@ impl Session {
         self.engine.added_file(id).await.map_err(engine_error)
     }
 
-    pub async fn run(&self, resume: bool) -> AppResult<bool> {
+    /// Where Android keeps its private copies of picked files. Desktop reads files in place.
+    fn copies(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "android")]
+        return Some(self.app_dir.join(crate::imports::DIRECTORY));
+        #[cfg(not(target_os = "android"))]
+        None
+    }
+
+    pub async fn run(&self, resume: bool) -> AppResult<RunResult> {
         let token = CancellationToken::new();
         {
             let mut active = self
@@ -445,17 +471,15 @@ impl Session {
             }
             *active = Some(token.clone());
         }
+        let copies = self.copies();
         let result = async {
             if resume {
                 self.engine.resume().await?;
             }
             // Starting a run is the user's request to try failed files again.
-            #[cfg(target_os = "android")]
-            let copies = Some(self.app_dir.join(crate::imports::DIRECTORY));
-            #[cfg(not(target_os = "android"))]
-            let copies: Option<PathBuf> = None;
             self.engine.retry_failed(copies.as_deref()).await?;
-            self.engine.run_until_idle(token.clone()).await
+            self.engine.run_until_idle(token.clone()).await?;
+            self.engine.unfinished(copies.as_deref()).await
         }
         .await;
         *self
@@ -464,10 +488,13 @@ impl Session {
             .map_err(|_| "The backup run state is unavailable.")? = None;
         #[cfg(target_os = "android")]
         let cleanup = self.sweep_imports().await;
-        result.map_err(engine_error)?;
+        let unfinished = result.map_err(engine_error)?;
         #[cfg(target_os = "android")]
         cleanup?;
-        Ok(token.is_cancelled())
+        Ok(RunResult {
+            stopped: token.is_cancelled(),
+            not_backed_up: unfinished.total,
+        })
     }
 
     #[cfg(target_os = "android")]

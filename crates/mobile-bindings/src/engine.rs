@@ -353,7 +353,10 @@ impl<T: Transport + 'static> Session<T> {
     }
 
     async fn status(&self) -> Result<FfiStatus, FfiError> {
-        Ok(self.engine.status().await?.into())
+        Ok(FfiStatus::new(
+            self.engine.status().await?,
+            self.engine.unfinished(None).await?,
+        ))
     }
 
     async fn run(

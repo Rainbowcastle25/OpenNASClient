@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     AddedFile, BackupError, CancellationToken, Engine, EngineConfig, ExternalReporter, ItemId,
-    PrehashedAsset, RestoreRequest, RestoreSelection,
+    PrehashedAsset, RestoreRequest, RestoreSelection, Unfinished,
     testing::{FakeTransport, Fault, Gate, Operation},
 };
 
@@ -2344,6 +2344,115 @@ async fn an_older_backup_never_stands_in_for_a_newer_failed_copy() {
     f.run().await;
     assert_eq!(f.engine.item(new).await.unwrap().state, Verified);
     assert_eq!(f.dav.bytes(&f.path(new).await).unwrap(), ORIGINAL);
+}
+
+#[tokio::test]
+async fn a_run_that_cannot_reach_the_nas_reports_every_file_it_left_behind() {
+    let f = Fixture::new().await;
+    f.enqueue("done.jpg", ORIGINAL).await;
+    f.run().await;
+    let unfinished = async || f.engine.unfinished(None).await.unwrap();
+    assert_eq!(unfinished().await, Unfinished::default());
+
+    // The NAS drops off the network.
+    let start = f.dav.calls(Operation::Put).len();
+    for call in 1..=3 {
+        f.dav.inject(
+            Operation::Put,
+            start + call,
+            Fault::Error(ErrorKind::Transient),
+        );
+    }
+    for name in ["a.jpg", "b.jpg", "c.jpg"] {
+        f.enqueue(name, name.as_bytes()).await;
+    }
+    assert_eq!(
+        unfinished().await,
+        Unfinished {
+            total: 3,
+            alerts: 0
+        }
+    );
+    f.run().await;
+    let left = Unfinished {
+        total: 3,
+        alerts: 3,
+    };
+    assert_eq!(unfinished().await, left);
+
+    f.engine.clock.advance(Duration::hours(1));
+    f.run().await;
+    assert_eq!(unfinished().await, Unfinished::default());
+}
+
+#[tokio::test]
+async fn an_upload_that_could_not_be_verified_counts_as_not_backed_up() {
+    let f = Fixture::new().await;
+    f.enqueue("photo.jpg", ORIGINAL).await;
+    f.dav
+        .inject(Operation::Get, 1, Fault::Error(ErrorKind::Transient));
+    f.run().await;
+    assert_eq!(
+        f.engine.unfinished(None).await.unwrap(),
+        Unfinished {
+            total: 1,
+            alerts: 1
+        }
+    );
+}
+
+#[tokio::test]
+async fn files_the_nas_refused_stay_counted_until_another_version_or_copy_covers_them() {
+    let f = Fixture::new().await;
+    let imports = f.source.path().join("imports");
+    let pick = async |name: &str| {
+        let root = imports.join(name);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("video.mp4"), ORIGINAL).unwrap();
+        f.engine
+            .enqueue_file(&root, Path::new("video.mp4"))
+            .await
+            .unwrap()
+    };
+    pick("a").await;
+    f.dav
+        .inject(Operation::Put, 1, Fault::Error(ErrorKind::Forbidden));
+    f.run().await;
+    let one = Unfinished {
+        total: 1,
+        alerts: 1,
+    };
+    assert_eq!(f.engine.unfinished(Some(&imports)).await.unwrap(), one);
+
+    pick("b").await;
+    f.run().await;
+    let done = Unfinished::default();
+    assert_eq!(f.engine.unfinished(Some(&imports)).await.unwrap(), done);
+    // Without private copies, two paths are two files.
+    assert_eq!(f.engine.unfinished(None).await.unwrap(), one);
+}
+
+#[tokio::test]
+async fn an_edited_file_stops_counting_once_its_new_version_is_backed_up() {
+    let f = Fixture::new().await;
+    let old = f.enqueue("notes.txt", ORIGINAL).await;
+    fs::write(
+        f.source.path().join("notes.txt"),
+        b"a longer second version",
+    )
+    .unwrap();
+    f.run().await;
+    assert_eq!(f.engine.item(old).await.unwrap().state, Failed);
+    assert_eq!(f.engine.status().await.unwrap().backed_up(), 1);
+    // The replaced version can never upload again, so later runs leave it alone.
+    for _ in 0..2 {
+        assert_eq!(
+            f.engine.unfinished(None).await.unwrap(),
+            Unfinished::default()
+        );
+        assert_eq!(f.engine.retry_failed(None).await.unwrap(), 0);
+        f.run().await;
+    }
 }
 
 /// Fills `Files/<name>` and suffixes `from..=100` with live items.

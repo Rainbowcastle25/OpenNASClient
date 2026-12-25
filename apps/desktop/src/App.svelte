@@ -60,6 +60,7 @@
   let recordsVersion = 0;
   let verifiedCount = $derived(status?.verified ?? 0);
   let verifiedLabel = $derived(`${verifiedCount} file${verifiedCount === 1 ? '' : 's'} verified`);
+  let alertCount = $derived((status?.alerts ?? 0) + (status?.pausedReason ? 1 : 0));
   let title = $derived(current === 'add' ? 'Add NAS' : current === 'manual' ? 'Other WebDAV' :
     allPages.find(page => page.id === current)?.label ?? 'Files');
   let query = $derived(search.trim().toLocaleLowerCase());
@@ -85,6 +86,9 @@
     }
     return '—';
   }
+
+  const files = (count: number) => `${count} file${count === 1 ? '' : 's'}`;
+  const notBackedUp = (count: number) => `${files(count)} ${count === 1 ? 'was' : 'were'} not backed up.`;
 
   function message(reason: unknown) {
     return typeof reason === 'string' ? reason : 'OpenNAS could not complete this request.';
@@ -248,7 +252,6 @@
   const addFiles = () => perform(async () => {
     try {
       const added = await api.chooseFiles();
-      const files = (count: number) => `${count} file${count === 1 ? '' : 's'}`;
       notice = [
         added.queued && `${files(added.queued)} added to the backup queue.`,
         added.waiting && `${files(added.waiting)} not queued yet. Run the backup queue when your NAS is reachable.`,
@@ -263,10 +266,17 @@
     running = true;
     const timer = setInterval(() => void refreshStatus(), 1000);
     try {
-      const stopped = await api.run(resume);
-      if (stopped) notice = 'Backup run paused. Run the queue again to continue.';
+      const result = await api.run(resume);
+      if (result.stopped) notice = 'Backup run paused. Run the queue again to continue.';
       if (current === 'backup') await loadVerified(0);
       if (current === 'files') await loadFolder(location);
+      await refreshStatus();
+      // Loading a folder clears the last error, so this comes last.
+      if (!result.stopped && result.notBackedUp) {
+        const next = status?.pausedReason ? `Backups are paused · ${status.pausedReason}` :
+          'Check that your NAS is on and reachable, then run the backup queue again.';
+        error = `${notBackedUp(result.notBackedUp)} ${next}`;
+      }
     } finally {
       clearInterval(timer);
       running = false;
@@ -322,7 +332,7 @@
     OpenNAS
   </div>
   <label class="search"><span aria-hidden="true">⌕</span><input type="search" aria-label="Search the open folder and workspace" placeholder="Search this folder and workspace" bind:value={search} disabled={!host || current === 'add' || current === 'manual'}></label>
-  <button class="button" disabled={!host || pairingBusy} onclick={() => navigate('notifications')}>Notifications{status?.pausedReason ? ' · 1' : ''}</button>
+  <button class="button" disabled={!host || pairingBusy} onclick={() => navigate('notifications')}>Notifications{alertCount ? ` · ${alertCount}` : ''}</button>
 </header>
 
 <div class="workspace">
@@ -435,11 +445,12 @@
           <div class="panel"><h2>{host}</h2><p class="online">Connected via HTTPS</p><div class="actions"><button class="button" onclick={() => navigate('files')}>Browse files</button><button class="button" onclick={() => navigate('storage')}>Storage</button></div></div>
         {/if}
         {#if current === 'notifications'}
-          <div class="panel"><h2>Backup alerts</h2><p>{status?.pausedReason ? `Backup paused · ${status.pausedReason}` : 'No backup alerts.'}</p>{#if status?.pausedReason}<button class="button" onclick={() => navigate('tasks')}>Open Task Manager</button>{/if}</div>
+          <div class="panel"><h2>Backup alerts</h2>{#if status?.pausedReason}<p>Backup paused · {status.pausedReason}</p>{/if}{#if status?.alerts}<p>{notBackedUp(status.alerts)} Run the backup queue to try again.</p>{/if}{#if !alertCount}<p>No backup alerts.</p>{:else}<button class="button" onclick={() => navigate('tasks')}>Open Task Manager</button>{/if}</div>
         {:else}
           <div class="panel">
             <div class="row"><h2>Backup activity</h2><button class="button" onclick={refreshStatus}>Refresh</button></div>
             {#if status?.pausedReason}<p class="message">Backup paused · {status.pausedReason}</p>{/if}
+            {#if status?.alerts && !running}<p class="message">{notBackedUp(status.alerts)}</p>{/if}
             {#if status?.counts.length}
               <dl class="counts">{#each status.counts as [state, count] (state)}<div><dt>{state}</dt><dd>{count}</dd></div>{/each}</dl>
             {:else}<p>No backup activity yet.</p>{/if}
