@@ -244,6 +244,7 @@ final class BackgroundUploadCoordinator {
         storage: SharedStorage, usePhotoKit: Bool, account: NASAccount, credentials: NASCredentials
     ) async throws -> Bool {
         try Task.checkCancellation()
+        guard account.destination.allowsBackgroundUploads else { return false }
         let jobID = UUID()
         let jobKey = jobID.uuidString.lowercased()
         let plan: FfiTransferPlan

@@ -14,7 +14,7 @@ use time::OffsetDateTime;
 
 use crate::{
     AssetHasher, FfiError, FfiExternalCandidate, FfiRestoreSummary, FfiRunSummary, FfiServerConfig,
-    FfiStatus, FfiTransferPlan, MobileRuntime, local_path,
+    FfiStatus, FfiTransferPlan, MobileRuntime, local_path, require_os_trust,
 };
 
 #[derive(Debug, uniffi::Object)]
@@ -206,6 +206,7 @@ impl MobileEngine {
         item_id: String,
         job_id: String,
     ) -> Result<FfiTransferPlan, FfiError> {
+        require_os_trust(&self.config.trust)?;
         let session = self.session()?;
         self.runtime
             .dispatch(async move { session.plan_external(item_id, job_id).await })
@@ -213,6 +214,7 @@ impl MobileEngine {
     }
 
     pub async fn mark_submitted(&self, job_id: String, generation: i64) -> Result<bool, FfiError> {
+        require_os_trust(&self.config.trust)?;
         let session = self.session()?;
         self.runtime
             .dispatch(async move { Ok(session.engine.mark_submitted(&job_id, generation).await?) })
@@ -431,3 +433,5 @@ impl<T> Drop for ActiveRun<T> {
 mod tests;
 
 mod workspace;
+
+pub use workspace::DownloadCancellation;

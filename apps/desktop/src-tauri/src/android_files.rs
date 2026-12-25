@@ -14,6 +14,7 @@ use crate::{imports, session::Session};
 
 const IMPORT_ERROR: &str = "OpenNAS could not copy the selected document into app storage.";
 const RESTORE_ERROR: &str = "OpenNAS could not prepare the verified file for export.";
+const OPEN_ERROR: &str = "OpenNAS could not open this file.";
 const EXPORT_ERROR: &str = "OpenNAS could not finish writing the file to the chosen location.";
 
 fn document_uri(picked: FilePath) -> Result<Url, &'static str> {
@@ -80,20 +81,24 @@ pub async fn choose_backup_files(app: &AppHandle, session: &Session) -> Result<u
     Ok(queued)
 }
 
-pub async fn restore_file(
-    app: &AppHandle,
-    session: &Session,
-    id: Uuid,
-) -> Result<Option<String>, String> {
+async fn private_stage(session: &Session) -> Result<tempfile::TempDir, &'static str> {
     let root = session.app_dir.join(imports::RESTORE_DIRECTORY);
-    let stage = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         fs::create_dir_all(&root)?;
         tempfile::tempdir_in(root)
     })
     .await
     .map_err(|_| RESTORE_ERROR)?
-    .map_err(|_| RESTORE_ERROR)?;
-    let copy = session.restore(id, stage.path().to_owned()).await?;
+    .map_err(|_| RESTORE_ERROR)
+}
+
+/// Asks where to save a staged file and writes it there. Returns false if the user cancels.
+async fn export(
+    app: &AppHandle,
+    title: &str,
+    stage: tempfile::TempDir,
+    copy: PathBuf,
+) -> Result<bool, String> {
     let name = copy
         .file_name()
         .and_then(|name| name.to_str())
@@ -101,7 +106,7 @@ pub async fn restore_file(
     let (send, receive) = oneshot::channel();
     app.dialog()
         .file()
-        .set_title("Save verified copy")
+        .set_title(title)
         .set_file_name(name)
         .save_file(move |file| {
             let _ = send.send(file);
@@ -110,7 +115,7 @@ pub async fn restore_file(
         .await
         .map_err(|_| "The Android save dialog is unavailable.")?
     else {
-        return Ok(None);
+        return Ok(false);
     };
     let uri = document_uri(picked)?;
     let app = app.clone();
@@ -122,5 +127,69 @@ pub async fn restore_file(
     })
     .await
     .map_err(|_| EXPORT_ERROR)??;
-    Ok(Some("Saved a verified copy.".into()))
+    Ok(true)
+}
+
+pub async fn restore_file(
+    app: &AppHandle,
+    session: &Session,
+    id: Uuid,
+) -> Result<Option<String>, String> {
+    let stage = private_stage(session).await?;
+    let copy = session.restore(id, stage.path().to_owned()).await?;
+    let saved = export(app, "Save verified copy", stage, copy).await?;
+    Ok(saved.then(|| "Saved a verified copy.".into()))
+}
+
+pub async fn save_remote_file(
+    app: &AppHandle,
+    session: &Session,
+    href: String,
+) -> Result<Option<String>, String> {
+    let stage = private_stage(session).await?;
+    let copy = session.download(href, stage.path().to_owned()).await?;
+    let saved = export(app, "Save a copy", stage, copy).await?;
+    Ok(saved.then(|| "Saved a copy.".into()))
+}
+
+/// The only directory the app's FileProvider can share (`opened_files.xml`).
+fn opened_root(app: &AppHandle) -> Result<PathBuf, &'static str> {
+    let cache = app.path().app_cache_dir().map_err(|_| OPEN_ERROR)?;
+    fs::create_dir_all(&cache).map_err(|_| OPEN_ERROR)?;
+    // Android may reach user data through /data/user/0. The engine requires a symlink-free root.
+    Ok(cache.canonicalize().map_err(|_| OPEN_ERROR)?.join("opened"))
+}
+
+/// Removes files left from earlier opens.
+pub fn clear_opened(app: &AppHandle) {
+    if let Ok(root) = opened_root(app) {
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+pub async fn open_remote_file(
+    app: &AppHandle,
+    session: &Session,
+    href: String,
+) -> Result<(), String> {
+    let handle = app.clone();
+    let folder = tokio::task::spawn_blocking(move || {
+        clear_opened(&handle);
+        let folder = opened_root(&handle)?.join(Uuid::new_v4().to_string());
+        fs::create_dir_all(&folder).map_err(|_| OPEN_ERROR)?;
+        Ok::<_, &'static str>(folder)
+    })
+    .await
+    .map_err(|_| OPEN_ERROR)??;
+    let copy = session.download(href, folder).await?;
+    let app = app.clone();
+    let opened = tokio::task::spawn_blocking(move || app.opennas_android().open_document(&copy))
+        .await
+        .map_err(|_| OPEN_ERROR)?
+        .map_err(|_| OPEN_ERROR)?;
+    if opened {
+        Ok(())
+    } else {
+        Err("No app on this device can open this file. Save a copy instead.".into())
+    }
 }

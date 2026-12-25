@@ -33,6 +33,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             }
             Task { @MainActor in Self.processVerification(processing) }
         }
+        OpenedFiles.clear()
         WorkspaceModel.shared.launchUploadSession()
         return true
     }

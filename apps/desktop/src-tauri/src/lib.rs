@@ -309,6 +309,62 @@ async fn restore_file(
 }
 
 #[cfg(not(target_os = "android"))]
+#[tauri::command]
+async fn save_remote_file(
+    state: State<'_, Workspace>,
+    href: String,
+) -> Result<Option<String>, String> {
+    let session = state.session()?;
+    let Some(folder) = rfd::AsyncFileDialog::new()
+        .set_title("Choose where to save the copy")
+        .pick_folder()
+        .await
+    else {
+        return Ok(None);
+    };
+    let saved = session.download(href, folder.path().to_owned()).await?;
+    let name = saved.file_name().unwrap_or_default().to_string_lossy();
+    Ok(Some(format!("Saved a copy as {name}.")))
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+async fn save_remote_file(
+    app: AppHandle,
+    state: State<'_, Workspace>,
+    href: String,
+) -> Result<Option<String>, String> {
+    let session = state.session()?;
+    let _picker = state
+        .file_picker
+        .try_lock()
+        .map_err(|_| "A file picker is already open.")?;
+    android_files::save_remote_file(&app, &session, href).await
+}
+
+/// Opens a NAS file in another Android app. Desktop saves a copy instead.
+#[tauri::command]
+async fn open_remote_file(
+    app: AppHandle,
+    state: State<'_, Workspace>,
+    href: String,
+) -> Result<(), String> {
+    let session = state.session()?;
+    #[cfg(target_os = "android")]
+    return android_files::open_remote_file(&app, &session, href).await;
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, session, href);
+        Err("Save a copy to open this file.".into())
+    }
+}
+
+#[tauri::command]
+async fn cancel_download(state: State<'_, Workspace>) -> Result<(), String> {
+    state.session()?.cancel_download()
+}
+
+#[cfg(not(target_os = "android"))]
 fn save_credentials_from_args(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
     const USAGE: &str =
         "Use --save-credentials <HTTPS WebDAV collection URL> [--pin <SHA-256 fingerprint>].";
@@ -347,6 +403,7 @@ pub fn run() {
         .plugin(tauri_plugin_opennas_android::init())
         .setup(|app| {
             secrets::install(app.handle().clone());
+            android_files::clear_opened(app.handle());
             Ok(())
         });
     if builder
@@ -363,7 +420,10 @@ pub fn run() {
             choose_backup_files,
             run_backup,
             pause_backup,
-            restore_file
+            restore_file,
+            save_remote_file,
+            open_remote_file,
+            cancel_download
         ])
         .run(tauri::generate_context!())
         .is_err()

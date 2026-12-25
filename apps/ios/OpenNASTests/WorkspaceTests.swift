@@ -156,3 +156,50 @@ private final class FakeHasher: PhotoHashing, @unchecked Sendable {
     )
     #expect(try PhotoResource.decodeLocator(item, legacyStorage: storage) == photo)
 }
+
+@Test func linkedAccountKeepsItsPinAndNeverAllowsBackgroundUploads() throws {
+    let (container, shared) = try testStorage()
+    defer { try? FileManager.default.removeItem(at: container) }
+    let pin = String(repeating: "3f", count: 32)
+    let linked = try NASAccount(address: "https://127.0.0.1:8443/dav/", username: "device-1", pinnedSHA256: pin)
+    try shared.select(linked)
+    let restored = try #require(try shared.selectedAccount())
+    #expect(restored == linked)
+    #expect(restored.destination.config.trust == .pinnedLeafSha256(sha256Hex: pin))
+    #expect(!restored.destination.allowsBackgroundUploads)
+    #expect(!PhotoUploadAvailability.isEnabled(for: restored.destination))
+    #expect(!PhotoUploadAvailability.enable(for: restored.destination))
+
+    let manual = try NASAccount(address: "https://127.0.0.1:8443/dav/", username: "fixture")
+    #expect(manual.destination.config.trust == .systemRoots)
+    #expect(manual.destination.allowsBackgroundUploads)
+    #expect(throws: (any Error).self) {
+        try NASAccount(address: "https://127.0.0.1:8443/dav/", username: "device-1", pinnedSHA256: "damaged")
+    }
+}
+
+@Test func accountSavedBeforePinsStillDecodesWithSystemTrust() throws {
+    let id = String(repeating: "a", count: 64)
+    let saved = #"{"id":"\#(id)","destination":{"endpoint":"https://127.0.0.1/dav/"}}"#
+    let account = try JSONDecoder().decode(NASAccount.self, from: Data(saved.utf8))
+    #expect(account.id == id)
+    #expect(account.destination.pinnedSHA256 == nil)
+}
+
+@Test func deviceSecretsAreFreshUnpaddedBase64URL() throws {
+    let first = try DeviceSecret.generate()
+    #expect(first.utf8.count == 43)
+    #expect(first.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") })
+    #expect(try DeviceSecret.generate() != first)
+}
+
+@Test func invalidPairingLinkIsRefusedBeforeAnyConnection() async {
+    await #expect(throws: FfiError.self) { _ = try await inspectPairingLink(link: "https://127.0.0.1/") }
+}
+
+@Test func openedFilesAreClearedTogether() throws {
+    let folder = try OpenedFiles.newFolder()
+    try Data([1]).write(to: folder.appendingPathComponent("note.txt"))
+    OpenedFiles.clear()
+    #expect(!FileManager.default.fileExists(atPath: folder.path))
+}

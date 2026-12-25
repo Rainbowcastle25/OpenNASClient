@@ -33,6 +33,10 @@ impl<R: Runtime> OpennasAndroid<R> {
         Err(Error::Unsupported)
     }
 
+    pub fn open_document(&self, _source: &Path) -> Result<bool, Error> {
+        Err(Error::Unsupported)
+    }
+
     pub fn export_document(&self, _source: &Path, _uri: &str) -> Result<(), Error> {
         Err(Error::Unsupported)
     }

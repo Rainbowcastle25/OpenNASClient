@@ -7,17 +7,16 @@ use std::{
 
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, DirBuilder, File, Metadata, OpenOptions};
-use futures_util::StreamExt;
 use opennas_core::{
-    Clock, ContentHash, JitterRng, RemotePath, StreamingHasher, hash_reader,
+    Clock, ContentHash, JitterRng, PathSegment, RemotePath, hash_reader,
     state::BackupState::Verified,
 };
 use opennas_protocol::{RemoteEntry, Transport};
-use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use crate::{
     BackupError, CancellationToken, Engine, ItemId, blocking,
+    download::fetch,
     engine::{LIST_LIMIT, MAX_CONFLICTS, conflict_path, required_path},
     local::{CHUNK_SIZE, open_regular, open_root, parent_and_name},
 };
@@ -185,26 +184,9 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         })
         .await?;
 
-        let mut file = tokio::fs::File::from_std(file);
-        let mut hasher = StreamingHasher::new();
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(BackupError::Cancelled),
-            result = async {
-                let (_, mut body) = self.transport.get_entry_stream(entry).await?;
-                while let Some(chunk) = body.next().await {
-                    let chunk = chunk?;
-                    file.write_all(&chunk).await?;
-                    hasher.update(&chunk);
-                }
-                Ok::<(), BackupError>(())
-            } => result?,
-        }
-        if hasher.finalize().0 != expected {
+        if fetch(&self.transport, entry, file, cancel).await? != expected {
             return Err(BackupError::Integrity);
         }
-        file.sync_all().await?;
-        drop(file);
         let name = local
             .file_name()
             .and_then(|name| name.to_str())
@@ -219,19 +201,18 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
 }
 
 fn restore_path(path: &RemotePath) -> PathBuf {
+    path.segments().iter().map(local_name).collect()
+}
+
+/// The name a remote segment gets on this platform.
+pub(crate) fn local_name(segment: &PathSegment) -> String {
     #[cfg(windows)]
     {
-        path.segments()
-            .iter()
-            .map(opennas_core::PathSegment::portable_restore_name)
-            .collect()
+        segment.portable_restore_name()
     }
     #[cfg(not(windows))]
     {
-        path.segments()
-            .iter()
-            .map(opennas_core::PathSegment::as_str)
-            .collect()
+        segment.as_str().to_owned()
     }
 }
 
@@ -255,7 +236,7 @@ impl RestoreSummary {
     }
 }
 
-struct RestoreTemp {
+pub(crate) struct RestoreTemp {
     destination: Dir,
     staging: Option<Dir>,
     staging_name: PathBuf,
@@ -265,7 +246,7 @@ struct RestoreTemp {
 const STAGED_FILE: &str = "content";
 
 impl RestoreTemp {
-    fn new(destination: Dir) -> Result<(Self, std::fs::File), BackupError> {
+    pub(crate) fn new(destination: Dir) -> Result<(Self, std::fs::File), BackupError> {
         let staging_name = PathBuf::from(format!(".opennas-restore-{}", Uuid::new_v4()));
         let builder = DirBuilder::new();
         #[cfg(unix)]
@@ -314,7 +295,7 @@ impl RestoreTemp {
         Ok(())
     }
 
-    fn persist_noclobber(
+    pub(crate) fn persist_noclobber(
         self,
         path: &RemotePath,
         expected: ContentHash,

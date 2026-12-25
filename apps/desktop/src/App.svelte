@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import privacyPolicy from '../../../PRIVACY.md?raw';
   import AddNas from './AddNas.svelte';
   import androidLogo from '../src-tauri/gen/android/app/src/main/res/mipmap-xhdpi/ic_launcher.png';
@@ -47,6 +47,10 @@
   let selected = $state<Entry | null>(null);
   let preview = $state('');
   let previewError = $state('');
+  let inspector = $state<HTMLElement>();
+  let downloading = $state(false);
+  let downloadNote = $state('');
+  let downloadFailed = $state(false);
   let status = $state<Status | null>(null);
   let verified = $state<VerifiedFile[]>([]);
   let offset = $state(0);
@@ -96,6 +100,8 @@
   function clearSelection() {
     if (!selected) return;
     selected = null;
+    downloadNote = '';
+    if (downloading) cancelDownload();
     // The cancellation only invalidates older Rust requests.
     void api.preview(null, resetPreview()).catch(() => {});
   }
@@ -166,8 +172,11 @@
       await loadFolder([...location, entry]);
       return;
     }
+    clearSelection();
     selected = entry;
     const version = resetPreview();
+    // On a phone the details sit below the whole list.
+    void tick().then(() => inspector?.scrollIntoView({ block: 'nearest' }));
     if (!previewable.test(entry.name)) {
       void api.preview(null, version).catch(() => {});
       return;
@@ -268,6 +277,25 @@
       stopping = false;
     }
   }
+  async function download(entry: Entry, work: (href: string) => Promise<string | null | void>) {
+    if (downloading) return;
+    downloading = true;
+    downloadNote = '';
+    downloadFailed = false;
+    let note = '';
+    try {
+      note = await work(entry.href) ?? '';
+    } catch (reason) {
+      note = message(reason);
+      downloadFailed = true;
+    } finally {
+      downloading = false;
+      if (selected?.href === entry.href) downloadNote = note;
+    }
+  }
+  function cancelDownload() {
+    void api.cancelDownload().catch(() => {});
+  }
   const restore = (id: string) => perform(async () => {
     notice = await api.restore(id) ?? '';
   });
@@ -358,14 +386,24 @@
           {/if}
         </section>
 
-        <aside class="inspector">
+        <aside class="inspector" bind:this={inspector}>
           {#if selected && (!query || visibleEntries.some(entry => entry.href === selected?.href))}
             <p class="eyebrow">File details</p>
             <h2>{selected.name}</h2>
             {#if preview}<img src={preview} alt={`Preview of ${selected.name}`} />
             {:else if previewError}<p class="muted">{previewError}</p>{/if}
             <dl><div><dt>Path</dt><dd>{selected.path}</dd></div><div><dt>Size</dt><dd>{size(selected.bytes)}</dd></div><div><dt>Modified</dt><dd>{date(selected.modifiedAt)}</dd></div></dl>
-            <button class="button" onclick={() => navigate('backup')}>Find verified backups</button>
+            <div class="actions">
+              {#if downloading}
+                <span role="status">Downloading {size(selected.bytes)}…</span>
+                <button class="button" onclick={cancelDownload}>Cancel</button>
+              {:else}
+                {#if android}<button class="button primary" onclick={() => selected && download(selected, api.open)}>Open</button>{/if}
+                <button class="button" class:primary={!android} onclick={() => selected && download(selected, api.save)}>Save a copy</button>
+                <button class="button" onclick={() => navigate('backup')}>Find verified backups</button>
+              {/if}
+            </div>
+            {#if downloadNote}<p class="message" class:error={downloadFailed} class:good={!downloadFailed} role={downloadFailed ? 'alert' : 'status'}>{downloadNote}</p>{/if}
           {:else}
             <p class="eyebrow">File details</p>
             <p class="muted">Select a file to inspect it.</p>

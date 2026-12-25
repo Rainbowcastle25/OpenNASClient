@@ -71,6 +71,16 @@ class OpennasAndroidPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve()
     }
 
+    @Command
+    fun openDocument(invoke: Invoke) {
+        activity.runOnUiThread {
+            complete(invoke) {
+                val opened = openFile(activity, invoke.getArgs().getString("path"))
+                invoke.resolve(JSObject().put("opened", opened))
+            }
+        }
+    }
+
     private fun runStoreCommand(invoke: Invoke, action: () -> Unit) {
         secretExecutor.execute { complete(invoke, action) }
     }

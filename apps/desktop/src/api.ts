@@ -66,5 +66,8 @@ export const api = {
   chooseFiles: () => invoke<number>('choose_backup_files'),
   run: (resume: boolean) => invoke<boolean>('run_backup', { resume }),
   pause: () => invoke<void>('pause_backup'),
+  save: (href: string) => invoke<string | null>('save_remote_file', { href }),
+  open: (href: string) => invoke<void>('open_remote_file', { href }),
+  cancelDownload: () => invoke<void>('cancel_download'),
   restore: (id: string) => invoke<string | null>('restore_file', { id }),
 };
