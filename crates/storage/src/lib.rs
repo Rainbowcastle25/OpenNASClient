@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+mod companion;
 mod error;
 mod item;
 mod lease;
@@ -24,6 +25,7 @@ use rusqlite::{
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+pub use companion::Companion;
 pub use error::StoreError;
 pub use item::{
     ClaimExecutor, Executor, ExternalOutcome, ItemRecord, NewItem, Page, RecoveryReport,
@@ -883,6 +885,17 @@ impl Store {
             "WHERE source_kind = 'file' AND local_sha256 = ?1
              AND state NOT IN ('failed', 'cancelled')",
             [hash.to_string()],
+        )
+    }
+
+    /// Local files without a verified backup that the user hasn't cancelled.
+    pub fn waiting_files(&self) -> Result<Vec<ItemRecord>, StoreError> {
+        select_items(
+            &self.conn,
+            "WHERE source_kind = 'file' AND state NOT IN ('verified', 'cancelled')
+             AND local_sha256 IS NOT NULL AND remote_path IS NOT NULL
+             ORDER BY created_at, id",
+            [],
         )
     }
 

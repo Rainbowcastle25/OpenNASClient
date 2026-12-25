@@ -1334,3 +1334,63 @@ fn ios_v6_migration_preserves_legacy_submissions_and_allows_absent_locators() {
         vec![("legacy-job".into(), 4)]
     );
 }
+
+#[test]
+fn v7_migration_keeps_waiting_items_and_starts_without_a_companion() {
+    let db = TestDb::new();
+    let raw = Connection::open(db.path()).unwrap();
+    for schema in [
+        include_str!("schema_v1.sql"),
+        include_str!("schema_v2.sql"),
+        include_str!("schema_v3.sql"),
+        include_str!("schema_v4.sql"),
+        include_str!("schema_v5.sql"),
+        include_str!("schema_v6.sql"),
+        include_str!("schema_v7.sql"),
+    ] {
+        raw.execute_batch(schema).unwrap();
+    }
+    raw.execute("INSERT INTO schema_version VALUES (7)", [])
+        .unwrap();
+    raw.execute(
+        "INSERT INTO store_identity (id, device_id) VALUES (1, ?1)",
+        [Uuid::from_u128(7).to_string()],
+    )
+    .unwrap();
+    raw.execute(
+        "INSERT INTO items (id, source_kind, source_id, source_size, source_mtime, local_sha256,
+            remote_path, state, created_at, updated_at)
+         VALUES (?1, 'file', 'root', 1, ?2, ?3, 'Files/a', 'queued', ?2, ?2)",
+        params![
+            Uuid::from_u128(1).to_string(),
+            timestamp(NOW).unwrap(),
+            HASH.to_string()
+        ],
+    )
+    .unwrap();
+    drop(raw);
+
+    let store = open(db.path());
+    assert_eq!(store.device_id(), Uuid::from_u128(7));
+    assert_eq!(store.waiting_files().unwrap().len(), 1);
+    assert_eq!(store.companion().unwrap(), None);
+
+    let known = Companion {
+        id: Some(Uuid::from_u128(9)),
+        pin: HASH,
+    };
+    store.record_companion(known).unwrap();
+    // The NAS didn't answer the second time. That never erases the ID.
+    store
+        .record_companion(Companion {
+            id: None,
+            pin: HASH,
+        })
+        .unwrap();
+    assert_eq!(store.companion().unwrap(), Some(known));
+    assert_eq!(store.earlier_link(OTHER_HASH).unwrap(), None);
+    for answer in [false, true] {
+        store.record_earlier_link(OTHER_HASH, answer).unwrap();
+        assert_eq!(store.earlier_link(OTHER_HASH).unwrap(), Some(answer));
+    }
+}

@@ -8,14 +8,14 @@ use opennas_core::{
     hash_reader, state::BackupState::*,
 };
 use opennas_protocol::{OwnedRemoteObject, Transport};
-use opennas_storage::{ClaimExecutor, Executor, Store, StoreError};
+use opennas_storage::{ClaimExecutor, Companion, Executor, Store, StoreError};
 use tempfile::{TempDir, tempdir};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::{
     AddedFile, BackupError, CancellationToken, Engine, EngineConfig, ExternalReporter, ItemId,
-    PrehashedAsset, RestoreRequest, RestoreSelection, Unfinished,
+    PrehashedAsset, RestoreRequest, RestoreSelection, SameCompanion, Unfinished, same_companion,
     testing::{FakeTransport, Fault, Gate, Operation},
 };
 
@@ -2452,6 +2452,234 @@ async fn an_edited_file_stops_counting_once_its_new_version_is_backed_up() {
         );
         assert_eq!(f.engine.retry_failed(None).await.unwrap(), 0);
         f.run().await;
+    }
+}
+
+/// Another account on the same NAS and device, like a second link makes.
+fn relinked(f: &Fixture, database: &Path) -> TestEngine {
+    Engine::new(
+        Store::open(database).unwrap(),
+        f.dav.clone(),
+        ManualClock::new(f.engine.clock.now()),
+        ZeroJitter,
+        EngineConfig {
+            device_id: Uuid::from_u128(database.to_str().unwrap().len() as u128 + 1),
+            device_label: "relinked".into(),
+            concurrency: 2,
+        },
+    )
+}
+
+async fn finish(engine: &TestEngine) {
+    engine
+        .run_until_idle(CancellationToken::new())
+        .await
+        .unwrap();
+}
+
+/// The bytes of every backed-up file on the NAS, sorted.
+fn stored(f: &Fixture) -> Vec<Bytes> {
+    let mut files = f.dav.files("/Files/");
+    files.sort();
+    files
+}
+
+#[tokio::test]
+async fn relinking_uploads_the_files_the_old_link_left_waiting_exactly_once() {
+    let f = Fixture::new().await;
+    f.enqueue("done.jpg", b"done").await;
+    f.run().await;
+    let gone = f.enqueue("cancelled.jpg", b"cancelled").await;
+    f.engine.cancel_item(gone).await.unwrap();
+    // One upload reaches the NAS but can't be verified, one is refused, one is
+    // interrupted and one never starts.
+    let get = f.dav.calls(Operation::Get).len() + 1;
+    f.dav
+        .inject(Operation::Get, get, Fault::Error(ErrorKind::Transient));
+    let uploaded = f.enqueue("uploaded.jpg", b"uploaded").await;
+    f.run().await;
+    for (name, kind) in [
+        ("refused.jpg", ErrorKind::Forbidden),
+        ("interrupted.jpg", ErrorKind::Transient),
+    ] {
+        let put = f.dav.calls(Operation::Put).len() + 1;
+        f.dav.inject(Operation::Put, put, Fault::Error(kind));
+        f.enqueue(name, name.as_bytes()).await;
+        f.run().await;
+    }
+    let queued = f.enqueue("queued.jpg", b"queued").await;
+    assert_eq!(f.engine.item(uploaded).await.unwrap().state, Uploaded);
+
+    // The device was revoked and linked again: a new database, the old one stays.
+    let old = f.database.path().join("state.sqlite");
+    let new = relinked(&f, &f.database.path().join("new.sqlite"));
+    new.start().await.unwrap();
+    assert_eq!(
+        new.count_carry_over(vec![old.clone()], None).await.unwrap(),
+        4
+    );
+    let puts = f.dav.calls(Operation::Put).len();
+    assert_eq!(
+        new.carry_over(vec![old.clone()], None)
+            .await
+            .unwrap()
+            .queued,
+        4
+    );
+    finish(&new).await;
+    assert_eq!(new.status().await.unwrap().backed_up(), 4);
+    // The one that was already on the NAS was only verified.
+    assert_eq!(f.dav.calls(Operation::Put).len() - puts, 3);
+    let expected: [&[u8]; 5] = [
+        b"done",
+        b"interrupted.jpg",
+        b"queued",
+        b"refused.jpg",
+        b"uploaded",
+    ];
+    assert_eq!(stored(&f), expected);
+
+    // The old account's records are exactly as they were.
+    for (id, state) in [(uploaded, Uploaded), (queued, Queued), (gone, Cancelled)] {
+        assert_eq!(f.engine.item(id).await.unwrap().state, state);
+    }
+    // Opening the app again finds nothing more to do.
+    let again = new.carry_over(vec![old], None).await.unwrap();
+    assert_eq!(again.queued, 0);
+    finish(&new).await;
+    assert_eq!(stored(&f), expected);
+}
+
+#[tokio::test]
+async fn an_interrupted_carry_over_continues_where_it_stopped() {
+    let f = Fixture::new().await;
+    let old = f.database.path().join("state.sqlite");
+    let path = f.database.path().join("new.sqlite");
+    let first = f.enqueue("first.jpg", b"first").await;
+    let new = relinked(&f, &path);
+    new.start().await.unwrap();
+    assert_eq!(
+        new.carry_over(vec![old.clone()], None)
+            .await
+            .unwrap()
+            .queued,
+        1
+    );
+    // The app dies here. Only part of the queue has moved.
+    drop(new);
+    let second = f.enqueue("second.jpg", b"second").await;
+    let new = relinked(&f, &path);
+    new.start().await.unwrap();
+    assert_eq!(
+        new.carry_over(vec![old], None).await.unwrap().queued,
+        1,
+        "only the file that hadn't moved"
+    );
+    for id in [first, second] {
+        assert_eq!(new.item(id).await.unwrap().state, Queued);
+    }
+    finish(&new).await;
+    assert_eq!(stored(&f), [&b"first"[..], b"second"]);
+}
+
+#[tokio::test]
+async fn a_third_link_uploads_nothing_twice_even_if_the_second_is_damaged() {
+    for damaged in [false, true] {
+        let f = Fixture::new().await;
+        f.enqueue("moved.jpg", b"moved").await;
+        let first = f.database.path().join("state.sqlite");
+        let second = f.database.path().join("second.sqlite");
+        let engine = relinked(&f, &second);
+        engine.start().await.unwrap();
+        engine.carry_over(vec![first.clone()], None).await.unwrap();
+        finish(&engine).await;
+        let waiting = f.source.path().join("waiting.jpg");
+        fs::write(&waiting, b"waiting").unwrap();
+        engine
+            .enqueue_file(f.source.path(), Path::new("waiting.jpg"))
+            .await
+            .unwrap();
+        drop(engine);
+        if damaged {
+            for suffix in ["-wal", "-shm"] {
+                let _ = fs::remove_file(format!("{}{suffix}", second.display()));
+            }
+            fs::write(&second, b"not a database").unwrap();
+        }
+
+        let puts = f.dav.calls(Operation::Put).len();
+        let third = relinked(&f, &f.database.path().join("third.sqlite"));
+        third.start().await.unwrap();
+        // The damaged account comes first and must not hide the readable one.
+        third.carry_over(vec![second, first], None).await.unwrap();
+        finish(&third).await;
+        let new_uploads = f.dav.calls(Operation::Put).len() - puts;
+        if damaged {
+            assert_eq!(new_uploads, 0);
+            assert_eq!(stored(&f), [&b"moved"[..]]);
+        } else {
+            assert_eq!(new_uploads, 1);
+            assert_eq!(stored(&f), [&b"moved"[..], b"waiting"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn private_copies_move_once_and_are_only_given_up_after_a_verified_backup() {
+    let f = Fixture::new().await;
+    let imports = f.source.path().join("imports");
+    let pick = async |engine: &TestEngine, copy: &str, name: &str, bytes: &[u8]| {
+        let root = imports.join(copy);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(name), bytes).unwrap();
+        engine.enqueue_file(&root, Path::new(name)).await.unwrap()
+    };
+    let video = pick(&f.engine, "a", "video.mp4", ORIGINAL).await;
+    let photo = pick(&f.engine, "b", "photo.jpg", DIFFERENT).await;
+    let lost = pick(&f.engine, "c", "lost.jpg", b"lost").await;
+    fs::remove_dir_all(imports.join("c")).unwrap();
+
+    // Before anything moved, the user picked the video again on the new link.
+    let new = relinked(&f, &f.database.path().join("new.sqlite"));
+    new.start().await.unwrap();
+    pick(&new, "d", "video.mp4", ORIGINAL).await;
+    finish(&new).await;
+
+    let old = vec![f.database.path().join("state.sqlite")];
+    let carried = new.carry_over(old.clone(), Some(&imports)).await.unwrap();
+    assert_eq!(carried.queued, 1);
+    let covered: Vec<_> = carried.covered.iter().map(|item| item.id).collect();
+    assert_eq!(covered, [video]);
+    assert!(new.item(photo).await.is_ok());
+    // A copy that no longer exists has nothing to upload.
+    assert!(new.item(lost).await.is_err());
+    finish(&new).await;
+    assert_eq!(stored(&f), [DIFFERENT, ORIGINAL]);
+    // This never deletes anything itself.
+    assert!(imports.join("a/video.mp4").exists());
+}
+
+#[test]
+fn only_a_shared_certificate_proves_the_same_companion() {
+    use opennas_core::ContentHash;
+    let companion = |id: Option<u128>, pin: u8| Companion {
+        id: id.map(Uuid::from_u128),
+        pin: ContentHash::from_bytes([pin; 32]),
+    };
+    let new = companion(Some(1), 1);
+    for (old, expected) in [
+        (companion(Some(1), 1), SameCompanion::Proven),
+        // Linked before the app recorded companion IDs.
+        (companion(None, 1), SameCompanion::Proven),
+        // The certificate was replaced, or another server repeats a public ID.
+        (companion(Some(1), 2), SameCompanion::Claimed),
+        (companion(None, 2), SameCompanion::No),
+        (companion(Some(2), 2), SameCompanion::No),
+        // Two companions that were given one copied certificate.
+        (companion(Some(2), 1), SameCompanion::No),
+    ] {
+        assert_eq!(same_companion(new, old), expected, "{old:?}");
+        assert_eq!(same_companion(old, new), expected, "{old:?}");
     }
 }
 

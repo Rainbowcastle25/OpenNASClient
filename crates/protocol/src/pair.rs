@@ -3,12 +3,13 @@
 use std::time::Duration;
 
 use opennas_core::{
-    ClaimRequest, ClaimResponse, CompanionInfo, ErrorKind, PAIRING_PROTOCOL_VERSION, PairingLink,
-    ServerConfig, TrustConfig, Version,
+    ClaimRequest, ClaimResponse, CompanionInfo, ContentHash, ErrorKind, PAIRING_PROTOCOL_VERSION,
+    PairingLink, ServerConfig, TrustConfig, Version,
 };
 use reqwest::{Client, Response, StatusCode, header, redirect, retry};
 use serde::de::DeserializeOwned;
 use url::Url;
+use uuid::Uuid;
 
 use crate::{TransportError, tls};
 
@@ -99,13 +100,7 @@ impl PairError {
 }
 
 pub async fn fetch_info(link: &PairingLink) -> Result<CompanionInfo, PairError> {
-    let url = endpoint(link, "pair/v1/info")?;
-    let response = pinned_client(link)?
-        .get(url)
-        .send()
-        .await
-        .map_err(PairError::request)?;
-    let info: CompanionInfo = read_json(response).await?;
+    let info = read_info(endpoint(link, "pair/v1/info")?, link.leaf_sha256).await?;
     if info.cid != link.companion_id || info.v != PAIRING_PROTOCOL_VERSION {
         return Err(PairError::WrongCompanion);
     }
@@ -113,11 +108,28 @@ pub async fn fetch_info(link: &PairingLink) -> Result<CompanionInfo, PairError> 
     Ok(info)
 }
 
+/// The ID that the companion behind an already linked collection reports.
+pub async fn fetch_companion_id(collection: &Url, pin: ContentHash) -> Result<Uuid, PairError> {
+    let url = collection
+        .join("/pair/v1/info")
+        .map_err(|_| PairError::Protocol)?;
+    Ok(read_info(url, pin).await?.cid)
+}
+
+async fn read_info(url: Url, pin: ContentHash) -> Result<CompanionInfo, PairError> {
+    let response = pinned_client(pin)?
+        .get(url)
+        .send()
+        .await
+        .map_err(PairError::request)?;
+    read_json(response).await
+}
+
 /// Submit a claim after checking the companion with [`fetch_info`].
 pub async fn claim(link: &PairingLink, request: &ClaimRequest) -> Result<PairedAccount, PairError> {
     let url = endpoint(link, "pair/v1/claim")?;
     request.validate().map_err(|_| PairError::Protocol)?;
-    let response = pinned_client(link)?
+    let response = pinned_client(link.leaf_sha256)?
         .post(url)
         .json(request)
         .send()
@@ -151,9 +163,9 @@ fn endpoint(link: &PairingLink, path: &str) -> Result<Url, PairError> {
     link.origin.join(path).map_err(|_| PairError::Protocol)
 }
 
-fn pinned_client(link: &PairingLink) -> Result<Client, PairError> {
-    let tls = tls::client_config(TrustConfig::PinnedLeafSha256(link.leaf_sha256))
-        .map_err(|_| PairError::Protocol)?;
+fn pinned_client(pin: ContentHash) -> Result<Client, PairError> {
+    let tls =
+        tls::client_config(TrustConfig::PinnedLeafSha256(pin)).map_err(|_| PairError::Protocol)?;
     Client::builder()
         .use_preconfigured_tls(tls)
         .https_only(true)

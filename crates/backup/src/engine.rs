@@ -1005,7 +1005,7 @@ pub(crate) fn temp_object(device_id: Uuid, path: &RemotePath) -> Option<OwnedRem
 }
 
 /// A remote name to try for an item, with the facts to record if it is free.
-struct Name {
+pub(crate) struct Name {
     path: RemotePath,
     index: u32,
     /// Set when suffixes must count from a new original name.
@@ -1013,7 +1013,7 @@ struct Name {
 }
 
 impl Name {
-    fn apply(self, patch: &mut TransitionPatch) {
+    pub(crate) fn apply(self, patch: &mut TransitionPatch) {
         patch.remote_path = Some(self.path);
         patch.conflict_index = Some(self.index);
         patch.original_remote_path = self.original;
@@ -1035,7 +1035,7 @@ fn suffixed_names(original: &RemotePath, first: u32, renamed: bool) -> Vec<Name>
 /// Names for a failed or cancelled item: its own and the suffixes after it, then
 /// one no other source shares. An item that failed because it ran out of names
 /// goes straight to that one, since the free-looking names hold other files.
-fn retry_names(item: &ItemRecord) -> Vec<Name> {
+pub(crate) fn retry_names(item: &ItemRecord) -> Vec<Name> {
     let Some(original) = item
         .original_remote_path
         .as_ref()
@@ -1064,7 +1064,7 @@ fn copied_name<'a>(source_id: &'a str, copies: &Path) -> Option<&'a str> {
 }
 
 /// Whether one of `others` is another private copy of the same file that covers `item`.
-fn has_twin(item: &ItemRecord, others: &[ItemRecord], copies: &Path) -> bool {
+pub(crate) fn has_twin(item: &ItemRecord, others: &[ItemRecord], copies: &Path) -> bool {
     let Some(name) = copied_name(&item.source_id, copies) else {
         return false;
     };

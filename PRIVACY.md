@@ -6,7 +6,7 @@ The OpenNAS developer does not collect or share your data. The app has no develo
 
 When you open a file from your NAS, the app downloads a private copy to show it. It keeps only the most recently opened file and removes it when you open another or restart the app. On Android, the file opens in another app you have installed, and that app's own policy applies to it. When you save a copy, it goes to the location you choose.
 
-On Android, the app makes private copies of the files you select in the file picker and sends them to your linked NAS. It reads each backup back from the NAS and verifies its SHA-256 hash. The app removes its import copies after verification. Pending or failed backups may keep their copies on the device for retry. A restored copy goes to the save location you choose.
+On Android, the app makes private copies of the files you select in the file picker and sends them to your linked NAS. It reads each backup back from the NAS and verifies its SHA-256 hash. The app removes its import copies after verification. Pending or failed backups may keep their copies on the device for retry. If you link the same NAS again, files that were still waiting move to the new link and upload there. The app recognizes the NAS by its certificate, and asks you first if the certificate has changed. A restored copy goes to the save location you choose.
 
 On iPhone and iPad, photo backup is optional and works only when you connect with your own WebDAV address and allow access to Photos. The app then sends the photos and videos it can access to your NAS. Restoring saves them back to your photo library. iOS handles these uploads in the background.
 

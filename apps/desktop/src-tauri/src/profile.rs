@@ -88,6 +88,14 @@ impl Profile {
         Self::decode(id, stored.expose())
     }
 
+    /// The certificate a companion account's saved login is pinned to.
+    pub fn companion_pin(id: ContentHash) -> Option<ContentHash> {
+        match Self::load_id(id).ok()?.trust {
+            TrustPolicy::CompanionPinned(pin) => Some(pin),
+            TrustPolicy::SystemRoots | TrustPolicy::Pinned(_) => None,
+        }
+    }
+
     fn decode(id: ContentHash, stored: &str) -> ProfileResult<Self> {
         let mut fields = stored.splitn(3, '\n');
         let (Some(policy), Some(username), Some(password)) =

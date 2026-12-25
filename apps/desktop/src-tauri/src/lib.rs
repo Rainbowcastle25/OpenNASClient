@@ -8,6 +8,7 @@ mod imports;
 mod pairing;
 mod preview;
 mod profile;
+mod relink;
 mod secrets;
 mod session;
 
