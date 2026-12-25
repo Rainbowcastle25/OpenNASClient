@@ -42,9 +42,15 @@ struct Fixture {
 
 impl Fixture {
     async fn start(reply: impl Fn(&str) -> TestResponse + Send + Sync + 'static) -> Self {
+        Self::start_with_tls(test_tls(-1), reply).await
+    }
+
+    async fn start_with_tls(
+        (tls, leaf_sha256): (TlsAcceptor, ContentHash),
+        reply: impl Fn(&str) -> TestResponse + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (tls, leaf_sha256) = test_tls();
         let (observe, events) = mpsc::unbounded_channel();
         let reply = Arc::new(reply);
         let task = tokio::spawn(async move {
@@ -114,10 +120,14 @@ impl Drop for Fixture {
     }
 }
 
-fn test_tls() -> (TlsAcceptor, ContentHash) {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let der = cert.cert.der().clone();
-    let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+/// A certificate that becomes valid this many days from now.
+fn test_tls(valid_in_days: i64) -> (TlsAcceptor, ContentHash) {
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+    params.not_before = time::OffsetDateTime::now_utc() + time::Duration::days(valid_in_days);
+    params.not_after = params.not_before + time::Duration::days(30);
+    let key = rcgen::KeyPair::generate().unwrap();
+    let der = params.self_signed(&key).unwrap().der().clone();
+    let key = PrivatePkcs8KeyDer::from(key.serialize_der());
     let mut hash = StreamingHasher::new();
     hash.update(der.as_ref());
     #[allow(deprecated)]
@@ -231,6 +241,20 @@ async fn a_linked_collection_reports_its_companion_id_only_over_its_pin() {
         fetch_companion_id(&collection, ContentHash::from_bytes([0; 32])).await,
         Err(PairError::CertificateMismatch)
     );
+}
+
+#[tokio::test]
+async fn a_certificate_from_the_future_is_refused_and_blamed_on_the_clock() {
+    let mut server = Fixture::start_with_tls(test_tls(2), |_| {
+        json_response(StatusCode::CREATED, claim_response())
+    })
+    .await;
+    let error = claim(&server.link, &claim_request(&server.link))
+        .await
+        .unwrap_err();
+    assert!(error.user_message().contains("clock"), "{error:?}");
+    assert!(matches!(server.event().await, Observed::TlsRejected));
+    assert!(server.events.try_recv().is_err());
 }
 
 #[tokio::test]
