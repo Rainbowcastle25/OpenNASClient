@@ -363,6 +363,147 @@ async fn login_lockout_expires_and_logout_requires_csrf() {
     );
 }
 
+/// Every cookie a browser would keep from a response.
+fn kept_cookies(response: &Response) -> String {
+    let cookies: Vec<_> = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|cookie| cookie.to_str().unwrap())
+        .filter(|cookie| !cookie.ends_with("; Max-Age=0"))
+        .map(cookie_pair)
+        .collect();
+    cookies.join("; ")
+}
+
+/// Signs in from the one address that everybody seems to have behind Docker NAT.
+async fn sign_in(router: &Router, browser: &str, password: &str) -> Response {
+    let send = |request| router.clone().oneshot(request);
+    let page = send(
+        request(Method::GET, ADMIN_HOME)
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let (form, csrf) = password_challenge(page.await.unwrap()).await;
+    send(
+        request(Method::POST, "/admin/login")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::COOKIE, format!("{form}; {browser}"))
+            .body(Body::from(format!("csrf={csrf}&password={password}")))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
+/// Sets the password and returns what that browser keeps, without its session.
+async fn owners_browser(fixture: &Fixture) -> String {
+    let (preauth, csrf) = password_challenge(fixture.page(None).await).await;
+    let form = format!("csrf={csrf}&password={PASSWORD}&confirmation={PASSWORD}");
+    let response = fixture.form("/admin/setup", Some(&preauth), form).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let kept = kept_cookies(&response);
+    let kept: Vec<_> = kept
+        .split("; ")
+        .filter(|cookie| !cookie.starts_with(SESSION))
+        .collect();
+    kept.join("; ")
+}
+
+#[tokio::test]
+async fn wrong_passwords_from_the_network_never_lock_out_the_owners_browser() {
+    let fixture = Fixture::new();
+    let owner = owners_browser(&fixture).await;
+    let mut refused = 0;
+    for _ in 0..30 {
+        let response = sign_in(&fixture.router, "", "guess-from-the-network").await;
+        refused += usize::from(response.status() == StatusCode::TOO_MANY_REQUESTS);
+    }
+    // The attacker still gets five guesses.
+    assert_eq!(refused, 25);
+    let response = sign_in(&fixture.router, &owner, PASSWORD).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+
+    // So does the owner's browser, on its own budget. Its cookie isn't a login.
+    let mut statuses = Vec::new();
+    for _ in 0..6 {
+        let response = sign_in(&fixture.router, &owner, "typo").await;
+        statuses.push(response.status());
+    }
+    assert_eq!(statuses[..5], [StatusCode::UNAUTHORIZED; 5]);
+    assert_eq!(statuses[5], StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        !read_body(fixture.page(Some(&owner)).await)
+            .await
+            .contains("data-fingerprint")
+    );
+}
+
+#[tokio::test]
+async fn a_made_up_browser_cookie_gets_no_extra_guesses() {
+    let fixture = Fixture::new();
+    owners_browser(&fixture).await;
+    let mut checked = 0;
+    for guess in 0..20 {
+        let forged = format!("opennas_browser={guess:064x}");
+        let response = sign_in(&fixture.router, &forged, "guess").await;
+        checked += usize::from(response.status() == StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(checked, 5);
+}
+
+#[tokio::test]
+async fn the_owners_browser_is_still_known_after_a_restart() {
+    let fixture = Fixture::new();
+    let owner = owners_browser(&fixture).await;
+    let restarted = router(Arc::new(
+        App::new(
+            Identity::new("OpenNAS".into(), None).unwrap(),
+            digest(b"synthetic leaf"),
+            fixture.clock.clone(),
+            StdRng::seed_from_u64(9),
+            Store::new(fixture.directory.path().into()),
+        )
+        .unwrap(),
+    ));
+    for _ in 0..6 {
+        sign_in(&restarted, "", "guess").await;
+    }
+    let blocked = sign_in(&restarted, "", PASSWORD).await;
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    let response = sign_in(&restarted, &owner, PASSWORD).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    for entry in fs::read_dir(fixture.directory.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let secret = owner.split_once('=').unwrap().1;
+            assert!(!fs::read_to_string(path).unwrap().contains(secret));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_valid_link_pairs_while_someone_floods_the_claim_api() {
+    let fixture = Fixture::new();
+    let (session, csrf) = fixture.establish_admin().await;
+    let link = fixture.issue_link(&session, &csrf).await;
+    let mut rng = StdRng::seed_from_u64(30);
+    let mut statuses = Vec::new();
+    for _ in 0..30 {
+        let guess = claim_with(PairingToken::generate(&mut rng));
+        statuses.push(fixture.claim(&guess).await.status());
+    }
+    assert_eq!(statuses[..10], [StatusCode::UNAUTHORIZED; 10]);
+    assert_eq!(statuses[10..], [StatusCode::TOO_MANY_REQUESTS; 20]);
+    let claim = claim_with(link.token);
+    assert_eq!(fixture.claim(&claim).await.status(), StatusCode::CREATED);
+    // Used once, it is as worthless as a guess.
+    assert_eq!(
+        fixture.claim(&claim).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
 #[tokio::test]
 async fn claim_is_single_use_and_revoke_removes_the_credential_without_leaking_it() {
     let fixture = Fixture::new();

@@ -14,12 +14,14 @@ use zeroize::Zeroizing;
 
 use crate::{
     config::valid_name,
-    security::{PasswordHash, SETUP_TTL, random_bytes},
+    security::{KnownBrowsers, PasswordHash, SETUP_TTL, random_bytes},
 };
 
 pub(crate) const MAX_DEVICES: usize = 64;
 const STATE_VERSION: u32 = 1;
 const STATE_FILE: &str = "companion.json";
+/// Separate from the state file, so an older companion can still read that one.
+const BROWSERS_FILE: &str = "browsers.json";
 const HTPASSWD: &str = "devices.htpasswd";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,6 +188,23 @@ impl Store {
         sync_directory(&self.0).map_err(|_| StoreError::Uncertain)
     }
 
+    /// Losing this file only means that browsers count as unknown until they sign in again.
+    pub(crate) fn load_browsers(&self) -> KnownBrowsers {
+        const MAX_BYTES: u64 = 16 * 1024;
+        let mut bytes = Vec::new();
+        File::open(self.0.join(BROWSERS_FILE))
+            .and_then(|file| file.take(MAX_BYTES).read_to_end(&mut bytes))
+            .ok()
+            .and_then(|_| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn save_browsers(&self, browsers: &KnownBrowsers) -> Result<(), StoreError> {
+        let json = serde_json::to_vec(browsers).map_err(|_| StoreError::InvalidState)?;
+        publish(stage(&self.0, &json)?, &self.0.join(BROWSERS_FILE))?;
+        Ok(sync_directory(&self.0)?)
+    }
+
     fn stage_state(&self, state: &PersistentState) -> Result<NamedTempFile, StoreError> {
         let json = Secret::new(serde_json::to_vec(state).map_err(|_| StoreError::InvalidState)?);
         Ok(stage(&self.0, json.expose())?)
@@ -251,6 +270,31 @@ mod tests {
         assert_eq!(restarted.cid, first.cid);
         assert_eq!(restarted.setup_deadline, boundary);
         assert!(!restarted.setup_open(boundary));
+    }
+
+    #[test]
+    fn a_damaged_browser_list_is_empty_and_never_stops_the_companion() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into());
+        let mut rng = StdRng::seed_from_u64(1);
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut browsers = store.load_browsers();
+        let cookie = browsers.remember(None, now, &mut rng);
+        store.save_browsers(&browsers).unwrap();
+        assert!(
+            store
+                .load_browsers()
+                .recognize(Some(&cookie), now)
+                .is_some()
+        );
+        fs::write(dir.path().join(BROWSERS_FILE), b"{").unwrap();
+        assert!(
+            store
+                .load_browsers()
+                .recognize(Some(&cookie), now)
+                .is_none()
+        );
+        store.load(now, &mut rng).unwrap();
     }
 
     #[test]
