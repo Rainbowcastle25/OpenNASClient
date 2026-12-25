@@ -65,6 +65,7 @@ struct WorkspaceView: View {
                 Section("Library") {
                     Destination.files.label.tag(Destination.files)
                     Destination.photos.label.tag(Destination.photos)
+                        .badge(Int(clamping: model.status?.snapshot.notBackedUp ?? 0))
                 }
                 Section("Manage NAS") {
                     Destination.backup.label.tag(Destination.backup)
@@ -120,6 +121,7 @@ struct WorkspaceView: View {
                 Section("Library") {
                     link(.files)
                     link(.photos)
+                        .badge(Int(clamping: model.status?.snapshot.notBackedUp ?? 0))
                 }
                 Section("Manage NAS") {
                     link(.backup)
@@ -451,6 +453,9 @@ private struct PhotosBackupView: View {
             }
             Section("Backup activity") {
                 if let status = model.status {
+                    if let failure = status.failureMessage {
+                        Label(failure, systemImage: "exclamationmark.triangle")
+                    }
                     ForEach(BackupStatus.State.allCases) { state in
                         let count = state == .verified ? status.backedUp : status.count(state)
                         LabeledContent(state.label, value: count.formatted())

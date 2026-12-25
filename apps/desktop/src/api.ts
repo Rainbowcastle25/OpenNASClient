@@ -44,6 +44,12 @@ export interface Status {
   counts: [string, number][];
   verified: number;
   pausedReason: string | null;
+  alerts: number;
+}
+
+export interface RunResult {
+  stopped: boolean;
+  notBackedUp: number;
 }
 
 export interface Added {
@@ -71,7 +77,7 @@ export const api = {
   status: () => invoke<Status>('backup_status'),
   verified: (offset: number) => invoke<VerifiedFile[]>('verified_files', { offset }),
   chooseFiles: () => invoke<Added>('choose_backup_files'),
-  run: (resume: boolean) => invoke<boolean>('run_backup', { resume }),
+  run: (resume: boolean) => invoke<RunResult>('run_backup', { resume }),
   pause: () => invoke<void>('pause_backup'),
   save: (href: string) => invoke<string | null>('save_remote_file', { href }),
   open: (href: string) => invoke<void>('open_remote_file', { href }),

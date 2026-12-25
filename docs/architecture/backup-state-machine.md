@@ -18,6 +18,8 @@ The state machine is the contract for every backup item, meaning one local resou
 
 UI rule: only `Verified` may be shown as "Backed up". `Uploaded` and `Verifying` are shown as "Verifying".
 
+After a run, the app says how many files have no verified backup (`Engine::unfinished`). `Failed` and `Interrupted` items, and uploads whose verification hit an error, also count as alerts. Two kinds of `Failed` item don't count, because something newer covers them: a version the user has since edited, and an Android private copy that another copy of the same file stands in for.
+
 ## Valid transitions
 
 ```text
@@ -45,7 +47,7 @@ Cancelled    -> Queued         (explicit user re-enable only; attempt reset)
 
 A user retry is one of these, and each needs any leftover temp object deleted first:
 
-- `Engine::retry_failed`, which the apps call when the user starts a backup run. It queues every `Failed` item, except those with a pending source rescan. Automatic and background passes never call it. On Android, where each pick of a file is its own private copy, it retries one copy and leaves the others while that one is in progress or once it is verified. A backup verified before a copy was picked never stands in for it, because the NAS file may have been deleted since. The comparison uses the phone's clock, so a clock that ran fast during the older backup can defeat it. The user's original file is never touched either way.
+- `Engine::retry_failed`, which the apps call when the user starts a backup run. It queues every `Failed` item, except those with a pending source rescan and old versions a rescan has already replaced. Automatic and background passes never call it. On Android, where each pick of a file is its own private copy, it retries one copy and leaves the others while that one is in progress or once it is verified. A backup verified before a copy was picked never stands in for it, because the NAS file may have been deleted since. The comparison uses the phone's clock, so a clock that ran fast during the older backup can defeat it. The user's original file is never touched either way.
 - Adding the same file version again. A picked file also re-enables a `Cancelled` item. A photo library scan doesn't, because it passes over every photo.
 
 Every other transition is invalid and returns `StateError::InvalidTransition { from, to }`. `Verified` is terminal for that item. If the source changes later, the engine creates a new item and new version, and never rewrites a `Verified` record.

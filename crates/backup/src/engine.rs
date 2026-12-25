@@ -19,7 +19,8 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::{
-    BackupError, CancellationToken, ItemId, RecoveryReport, RunSummary, StatusSnapshot, blocking,
+    BackupError, CancellationToken, ItemId, RecoveryReport, RunSummary, StatusSnapshot, Unfinished,
+    blocking,
     local::{CHUNK_SIZE, LocalSource, SourceFacts},
     transfer::Destination,
 };
@@ -431,15 +432,10 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         let (Some(copies), Some(hash)) = (copies, item.local_sha256) else {
             return Ok(false);
         };
-        let Some(name) = copied_name(&item.source_id, copies) else {
-            return Ok(false);
-        };
         let live = self
             .db(move |store| store.live_files_with_hash(hash))
             .await?;
-        Ok(live.iter().any(|other| {
-            other.stands_in_for(item) && copied_name(&other.source_id, copies) == Some(name)
-        }))
+        Ok(has_twin(item, &live, copies))
     }
 
     /// Queues every failed item again with a fresh set of attempts. Call it only
@@ -469,8 +465,11 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         let mut queued = 0;
         let mut reachable = true;
         for item in failed {
-            // A changed source already has its own rescan.
-            if item.needs_rescan || self.has_live_copy(&item, copies).await? {
+            // A changed source has its own rescan, before or after its newer version.
+            if item.needs_rescan
+                || item.is_replaced_version()
+                || self.has_live_copy(&item, copies).await?
+            {
                 continue;
             }
             if item.temp_path.is_some() {
@@ -535,6 +534,43 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             Ok(StatusSnapshot {
                 counts_by_state: store.counts_by_state()?,
                 paused_reason: store.paused_reason()?,
+            })
+        })
+        .await
+    }
+
+    /// Counts the files without a verified backup, so a run that left some behind
+    /// can say so. `copies` is where the app keeps its private copies, as in
+    /// [`Self::retry_failed`]: a copy that another one stands in for isn't counted.
+    pub async fn unfinished(&self, copies: Option<&Path>) -> Result<Unfinished, BackupError> {
+        self.ensure_lease().await?;
+        let copies = copies.map(Path::to_owned);
+        self.db(move |store| {
+            let counts = store.counts_by_state()?;
+            let count = |state| counts.get(&state).copied().unwrap_or(0);
+            let twins = if copies.is_some() && count(Failed) > 0 {
+                store.live_twins_of_failed()?
+            } else {
+                Vec::new()
+            };
+            let failed = store
+                .failed_items()?
+                .iter()
+                .filter(|item| {
+                    !item.is_replaced_version()
+                        && !copies
+                            .as_deref()
+                            .is_some_and(|copies| has_twin(item, &twins, copies))
+                })
+                .count() as u64;
+            let waiting: u64 = BackupState::ALL
+                .into_iter()
+                .filter(|state| !matches!(state, Verified | Failed | Cancelled))
+                .map(count)
+                .sum();
+            Ok(Unfinished {
+                total: waiting + failed,
+                alerts: store.count_stopped()? + failed,
             })
         })
         .await
@@ -1026,6 +1062,18 @@ fn retry_names(item: &ItemRecord) -> Vec<Name> {
 fn copied_name<'a>(source_id: &'a str, copies: &Path) -> Option<&'a str> {
     let (root, name) = source_id.split_once('\0')?;
     (Path::new(root).parent() == Some(copies)).then_some(name)
+}
+
+/// Whether one of `others` is another private copy of the same file that covers `item`.
+fn has_twin(item: &ItemRecord, others: &[ItemRecord], copies: &Path) -> bool {
+    let Some(name) = copied_name(&item.source_id, copies) else {
+        return false;
+    };
+    others.iter().any(|other| {
+        other.local_sha256 == item.local_sha256
+            && other.stands_in_for(item)
+            && copied_name(&other.source_id, copies) == Some(name)
+    })
 }
 
 /// A name no other source or version shares: the original stem plus a short
