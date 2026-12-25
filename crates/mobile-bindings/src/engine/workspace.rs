@@ -1,13 +1,12 @@
 use opennas_backup::{download_entry, is_internal};
 use opennas_core::state::BackupState;
-use opennas_protocol::RemoteEntry;
+use opennas_protocol::{MAX_LISTED_ENTRIES, RemoteEntry};
 use opennas_storage::{ItemRecord, Page};
 
 use super::*;
 use crate::{FfiDirectoryEntry, FfiDirectoryListing, FfiWorkspaceItem};
 
 const PAGE_SIZE: u32 = 100;
-const LIST_LIMIT: usize = 1000;
 
 /// Stops a download. Dropping the Swift task alone leaves the Rust one running.
 #[derive(Debug, Default, uniffi::Object)]
@@ -134,9 +133,9 @@ impl<T: Transport + 'static> Session<T> {
             if is_internal(&entry.path) {
                 return Err(FfiError::invalid("This collection is reserved for OpenNAS"));
             }
-            self.transport.list_entry(&entry, LIST_LIMIT).await
+            self.transport.list_entry(&entry, MAX_LISTED_ENTRIES).await
         } else {
-            self.transport.list_base(LIST_LIMIT).await
+            self.transport.list_base(MAX_LISTED_ENTRIES).await
         }
         .map_err(BackupError::from)?;
         let mut entries = listing

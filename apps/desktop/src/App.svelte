@@ -22,6 +22,8 @@
   type View = (typeof library | typeof management)[number]['id'] | 'notifications' | 'add' | 'manual';
   const allPages = [...library, ...management, { id: 'notifications', label: 'Notifications' } as const];
   const pageSize = 100;
+  // A phone can't draw tens of thousands of rows at once.
+  const rowStep = 500;
   const images = /\.(jpe?g|png|heic|gif|webp|avif|tiff?)$/i;
   const videos = /\.(mp4|m4v|mov|mkv|webm|avi)$/i;
   const audio = /\.(mp3|m4a|wav|flac|ogg|aac)$/i;
@@ -44,6 +46,7 @@
   let loading = $state(false);
   let location = $state<Entry[]>([]);
   let listing = $state<Listing | null>(null);
+  let rows = $state(rowStep);
   let selected = $state<Entry | null>(null);
   let preview = $state('');
   let previewError = $state('');
@@ -73,6 +76,12 @@
     if (current === 'music') return audio.test(entry.name);
     return true;
   }));
+
+  // A new folder, search or filter starts from the top again.
+  $effect.pre(() => {
+    void visibleEntries;
+    rows = rowStep;
+  });
 
   const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   const quantity = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
@@ -379,8 +388,11 @@
             {/each}
             <button class="refresh" onclick={() => loadFolder(location)} disabled={loading}>Refresh</button>
           </div>
-          {#if listing?.truncated || listing?.skippedInvalid}
-            <p class="message">The server returned an incomplete listing. {listing.skippedInvalid || ''} {listing.skippedInvalid ? 'invalid entries omitted.' : ''}</p>
+          {#if listing?.truncated}
+            <p class="message">This folder is too big to list in full. Showing {quantity.format(entries.length)} of its items, folders first. Search covers only these. To reach the rest, move some items into subfolders on your NAS.</p>
+          {/if}
+          {#if listing?.skippedInvalid}
+            <p class="message">{quantity.format(listing.skippedInvalid)} {listing.skippedInvalid === 1 ? 'item has a name' : 'items have names'} OpenNAS can’t use and {listing.skippedInvalid === 1 ? 'isn’t' : 'aren’t'} shown.</p>
           {/if}
           {#if listing?.duplicates}
             <p class="message">Conflicting server entries omitted: {listing.duplicates}</p>
@@ -389,7 +401,7 @@
             <table aria-label="Files in the current folder">
               <thead><tr><th scope="col">Name</th><th scope="col">Size</th><th scope="col">Modified</th></tr></thead>
               <tbody>
-                {#each visibleEntries as entry (entry.href)}
+                {#each visibleEntries.slice(0, rows) as entry (entry.href)}
                   <tr class:active={selected?.href === entry.href}>
                     <td><button class="file" aria-pressed={entry.directory ? undefined : selected?.href === entry.href} onclick={() => openEntry(entry)}><span class:folder={entry.directory} class="file-icon" aria-hidden="true"></span>{entry.name}</button></td>
                     <td>{size(entry.bytes)}</td><td>{date(entry.modifiedAt)}</td>
@@ -397,6 +409,9 @@
                 {/each}
               </tbody>
             </table>
+            {#if visibleEntries.length > rows}
+              <div class="actions more"><button class="button" onclick={() => { rows += rowStep; }}>Show more</button><span class="muted">{quantity.format(rows)} of {quantity.format(visibleEntries.length)} shown. Search looks through all of them.</span></div>
+            {/if}
           {:else}
             <p class="empty">{loading ? 'Loading files…' : query ? 'No matching files in this folder.' : 'No files to show in this folder.'}</p>
           {/if}

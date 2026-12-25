@@ -1,5 +1,6 @@
-//! Bounded, event-based parser for PROPFIND metadata.
+//! Bounded, streaming parser for PROPFIND metadata.
 
+use opennas_core::ErrorKind;
 use quick_xml::{
     NsReader,
     escape::resolve_xml_entity,
@@ -7,14 +8,32 @@ use quick_xml::{
     name::ResolveResult,
 };
 use reqwest::StatusCode;
+use tokio::io::{AsyncBufRead, AsyncReadExt};
 
 use crate::{
     TransportError,
     metadata::{Metadata, parse_etag, parse_length, parse_modified},
 };
 
-pub(crate) const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
-const MAX_RESPONSES: usize = 10_000;
+/// How much of a response is read before the rest is ignored.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Bounds {
+    pub(crate) bytes: u64,
+    pub(crate) responses: usize,
+}
+
+/// One object. Servers answer in well under a kilobyte.
+pub(crate) const STAT: Bounds = Bounds {
+    bytes: 8 * 1024 * 1024,
+    responses: 10_000,
+};
+
+/// One folder. Apache needs about 450 bytes per entry, so the size decides first.
+pub(crate) const LISTING: Bounds = Bounds {
+    bytes: 32 * 1024 * 1024,
+    responses: 100_000,
+};
+
 const MAX_DEPTH: usize = 32;
 
 #[derive(Debug, Default)]
@@ -72,38 +91,57 @@ impl Tag {
     }
 }
 
-pub(crate) fn body_limit_error() -> TransportError {
+pub(crate) fn limit_error() -> TransportError {
     TransportError::new(
-        opennas_core::ErrorKind::Permanent,
-        "WebDAV multistatus exceeds 8 MiB",
+        ErrorKind::Permanent,
+        "WebDAV multistatus exceeds the size limit",
     )
 }
 
-pub(crate) fn response_limit_error() -> TransportError {
-    TransportError::new(
-        opennas_core::ErrorKind::Permanent,
-        "WebDAV multistatus exceeds 10000 responses",
-    )
-}
-
-pub(crate) fn parse(
-    body: &[u8],
-    mut consume: impl FnMut(DavResponse) -> Result<(), TransportError>,
-) -> Result<(), TransportError> {
-    if body.len() > MAX_BODY_BYTES {
-        return Err(body_limit_error());
+fn read_error(error: &quick_xml::Error) -> TransportError {
+    match error {
+        // The transport wraps its own error to pass it through the reader.
+        quick_xml::Error::Io(error) => error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<TransportError>())
+            .cloned()
+            .unwrap_or_else(|| {
+                TransportError::new(ErrorKind::Transient, "WebDAV network or transfer failed")
+            }),
+        _ => TransportError::malformed(),
     }
-    let xml = str::from_utf8(body).map_err(|_| TransportError::malformed())?;
-    let mut reader = NsReader::from_str(xml);
+}
+
+/// Reads responses as they arrive, without holding the body in memory. Returns
+/// false when a bound stopped it early: `consume` then saw every complete
+/// response before that point. Anything malformed up to there is still an error.
+pub(crate) async fn parse(
+    body: impl AsyncBufRead + Unpin,
+    bounds: Bounds,
+    mut consume: impl FnMut(DavResponse) -> Result<(), TransportError>,
+) -> Result<bool, TransportError> {
+    let mut reader = NsReader::from_reader(body.take(bounds.bytes));
     reader.config_mut().expand_empty_elements = true;
     let mut parser = Parser::default();
+    let mut buffer = Vec::new();
 
     loop {
-        let (namespace, event) = reader
-            .read_resolved_event()
-            .map_err(|_| TransportError::malformed())?;
+        buffer.clear();
+        let (namespace, event) = match reader.read_event_into_async(&mut buffer).await {
+            Ok(event) => reader.resolver().resolve_event(event),
+            // The reader consumes one token at a time, so with nothing left to
+            // read, the token it rejected is the one the bound cut in half.
+            Err(_) if reader.get_ref().limit() == 0 => return Ok(false),
+            Err(error) => return Err(read_error(&error)),
+        };
         match event {
-            Event::Start(element) => parser.start(namespace, &element)?,
+            Event::Start(element) => {
+                if parser.count == bounds.responses && parser.begins_response(&namespace, &element)
+                {
+                    return Ok(false);
+                }
+                parser.start(namespace, &element)?;
+            }
             Event::End(_) => {
                 if let Some(response) = parser.end()? {
                     consume(response)?;
@@ -135,7 +173,8 @@ pub(crate) fn parse(
                 parser.declaration_seen = true;
             }
             Event::Comment(_) | Event::PI(_) => {}
-            Event::Eof if parser.root_seen && parser.stack.is_empty() => return Ok(()),
+            Event::Eof if parser.root_seen && parser.stack.is_empty() => return Ok(true),
+            Event::Eof if reader.get_ref().limit() == 0 => return Ok(false),
             _ => return Err(TransportError::malformed()),
         }
     }
@@ -154,6 +193,12 @@ struct Parser {
 }
 
 impl Parser {
+    fn begins_response(&self, namespace: &ResolveResult<'_>, element: &BytesStart<'_>) -> bool {
+        self.stack == [Tag::MultiStatus]
+            && matches!(namespace, ResolveResult::Bound(ns) if ns.as_ref() == "DAV:")
+            && element.local_name().as_ref() == "response"
+    }
+
     fn start(
         &mut self,
         namespace: ResolveResult<'_>,
@@ -181,12 +226,7 @@ impl Parser {
         };
 
         match tag {
-            Tag::Response => {
-                self.count += 1;
-                if self.count > MAX_RESPONSES {
-                    return Err(response_limit_error());
-                }
-            }
+            Tag::Response => self.count += 1,
             Tag::ResourceType => self.propstat.is_dir = Some(false),
             Tag::Collection => self.propstat.is_dir = Some(true),
             _ => {}
@@ -255,14 +295,30 @@ fn parse_status(text: &str) -> Result<StatusCode, TransportError> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use futures_util::FutureExt;
+
     use super::*;
 
-    fn responses(xml: &str) -> Result<Vec<DavResponse>, TransportError> {
+    const BOUNDS: Bounds = Bounds {
+        bytes: 64 * 1024,
+        responses: 100,
+    };
+
+    /// The parsed responses, and whether the whole document was read.
+    fn read(xml: &str) -> Result<(Vec<DavResponse>, bool), TransportError> {
         let mut responses = Vec::new();
-        parse(xml.as_bytes(), |response| {
+        let complete = parse(xml.as_bytes(), BOUNDS, |response| {
             responses.push(response);
             Ok(())
-        })?;
+        })
+        .now_or_never()
+        .unwrap()?;
+        Ok((responses, complete))
+    }
+
+    fn responses(xml: &str) -> Result<Vec<DavResponse>, TransportError> {
+        let (responses, complete) = read(xml)?;
+        assert!(complete);
         Ok(responses)
     }
 
@@ -334,26 +390,44 @@ mod tests {
     }
 
     #[test]
-    fn caps_body_size_xml_depth_and_response_count() {
+    fn reads_up_to_a_bound_and_reports_the_rest_as_missing() {
         let prefix = r#"<multistatus xmlns="DAV:">"#;
         let suffix = "</multistatus>";
+        let limit = BOUNDS.bytes as usize;
 
-        let padding = " ".repeat(MAX_BODY_BYTES - prefix.len() - suffix.len());
-        assert!(responses(&format!("{prefix}{padding}{suffix}")).is_ok());
-        assert!(responses(&format!("{prefix}{padding} {suffix}")).is_err());
+        let padding = " ".repeat(limit - prefix.len() - suffix.len());
+        assert!(read(&format!("{prefix}{padding}{suffix}")).unwrap().1);
+        assert!(!read(&format!("{prefix}{padding} {suffix}")).unwrap().1);
 
+        // The cut can land anywhere: in a tag, an attribute, text, an entity, a
+        // comment or a multi-byte character. Only whole responses come out.
+        let entry =
+            r#"<response a="b>c"><href>/dav/é&amp;x</href><!-- x --><![CDATA[ ]]></response>"#;
+        let first = "<response><href>/dav/first</href></response>";
+        for shift in 0..=entry.len() {
+            let padding = " ".repeat(limit - prefix.len() - first.len() - shift);
+            let xml = format!("{prefix}{first}{padding}{entry}{suffix}");
+            let (found, complete) = read(&xml).unwrap();
+            assert!(!complete, "{shift}");
+            assert_eq!(found.len(), 1 + usize::from(shift == entry.len()));
+        }
+        let broken = format!("{prefix}{first}</other>{}", " ".repeat(limit));
+        assert!(read(&broken).is_err());
+
+        let max = "<response/>".repeat(BOUNDS.responses);
+        let (found, complete) = read(&format!("{prefix}{max}{suffix}")).unwrap();
+        assert!(complete && found.len() == BOUNDS.responses);
+        let (found, complete) = read(&format!("{prefix}{max}<response/>{suffix}")).unwrap();
+        assert!(!complete && found.len() == BOUNDS.responses);
+    }
+
+    #[test]
+    fn caps_xml_depth() {
         let depth = format!(
-            "{prefix}{}{}{suffix}",
+            r#"<multistatus xmlns="DAV:">{}{}</multistatus>"#,
             "<x>".repeat(MAX_DEPTH),
             "</x>".repeat(MAX_DEPTH)
         );
         assert!(responses(&depth).is_err());
-
-        let max = "<response/>".repeat(MAX_RESPONSES);
-        assert_eq!(
-            responses(&format!("{prefix}{max}{suffix}")).unwrap().len(),
-            MAX_RESPONSES
-        );
-        assert!(responses(&format!("{prefix}{max}<response/>{suffix}")).is_err());
     }
 }

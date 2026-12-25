@@ -10,7 +10,7 @@ use opennas_core::{
     StreamingHasher, TrustConfig, hash_reader,
     state::BackupState::{self, *},
 };
-use opennas_protocol::{OwnedRemoteObject, Transport};
+use opennas_protocol::{MAX_LISTED_ENTRIES, OwnedRemoteObject, Transport};
 use opennas_storage::{
     ItemRecord, NewItem, Page, SanitizedErrorMessage, Store, StoreError, TransitionPatch,
 };
@@ -28,7 +28,6 @@ use crate::{
 pub(crate) const MAX_CONFLICTS: u32 = 100;
 pub(crate) const MAX_ATTEMPTS: u32 = 8;
 const RETRY_PAGE: u32 = 500;
-pub(crate) const LIST_LIMIT: usize = 10_000;
 
 #[derive(Debug)]
 pub struct PrehashedAsset {
@@ -668,7 +667,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             return Ok(0);
         }
         let mut removed = 0;
-        for entry in self.transport.list(&dir, LIST_LIMIT).await?.entries {
+        for entry in self.transport.list(&dir, MAX_LISTED_ENTRIES).await?.entries {
             if entry.is_dir
                 || entry.path.parent().as_ref() != Some(&dir)
                 || temp_object(self.device_id, &entry.path).is_none()

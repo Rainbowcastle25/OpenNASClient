@@ -193,8 +193,12 @@ private struct FolderList: View {
 
     var body: some View {
         List {
-            if let listing, listing.truncated || listing.skippedInvalid > 0 {
-                Label("Some entries could not be listed", systemImage: "exclamationmark.triangle")
+            if let listing, listing.truncated {
+                Label("This folder is too big to list in full. Showing \(listing.entries.count.formatted()) of its items, folders first.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.secondary)
+            }
+            if let listing, listing.skippedInvalid > 0 {
+                Label("Items with names OpenNAS can’t use aren’t shown", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.secondary)
             }
             ForEach(entries, id: \.href) { entry in

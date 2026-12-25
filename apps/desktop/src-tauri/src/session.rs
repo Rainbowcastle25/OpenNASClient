@@ -12,7 +12,7 @@ use opennas_backup::{
 use opennas_core::{
     ContentHash, ErrorKind, RandomJitter, ServerConfig, SystemClock, state::BackupState,
 };
-use opennas_protocol::{ListOutcome, RemoteEntry, Transport, WebDavTransport};
+use opennas_protocol::{ListOutcome, MAX_LISTED_ENTRIES, RemoteEntry, Transport, WebDavTransport};
 use opennas_storage::{Page, Store};
 use serde::Serialize;
 use tauri::AppHandle;
@@ -23,7 +23,6 @@ use crate::{
     secrets::KEYRING_ERROR,
 };
 
-const LIST_LIMIT: usize = 10_000;
 const BACKUP_PAGE_SIZE: u32 = 100;
 type AppResult<T> = Result<T, String>;
 type DesktopEngine = Engine<WebDavTransport, SystemClock, RandomJitter>;
@@ -310,9 +309,9 @@ impl Session {
             if is_internal(&entry.path) {
                 return Err("That collection is reserved for OpenNAS.".into());
             }
-            self.transport.list_entry(&entry, LIST_LIMIT).await
+            self.transport.list_entry(&entry, MAX_LISTED_ENTRIES).await
         } else {
-            self.transport.list_base(LIST_LIMIT).await
+            self.transport.list_base(MAX_LISTED_ENTRIES).await
         };
         outcome
             .map(Listing::from)
