@@ -14,8 +14,9 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::{
-    AddedFile, BackupError, CancellationToken, Engine, EngineConfig, ExternalReporter, ItemId,
-    PrehashedAsset, RestoreRequest, RestoreSelection, SameCompanion, Unfinished, same_companion,
+    AddedFile, BackupError, CancellationToken, EarlierAccounts, Engine, EngineConfig,
+    ExternalReporter, ItemId, PrehashedAsset, RestoreRequest, RestoreSelection, SameCompanion,
+    Unfinished, same_companion,
     testing::{FakeTransport, Fault, Gate, Operation},
 };
 
@@ -2625,6 +2626,14 @@ fn relinked(f: &Fixture, database: &Path) -> TestEngine {
     )
 }
 
+/// Accounts that are known to be on this companion.
+fn from<const N: usize>(paths: [&Path; N]) -> EarlierAccounts {
+    EarlierAccounts {
+        from: paths.map(Path::to_owned).into(),
+        evidence: Vec::new(),
+    }
+}
+
 async fn finish(engine: &TestEngine) {
     engine
         .run_until_idle(CancellationToken::new())
@@ -2670,17 +2679,14 @@ async fn relinking_uploads_the_files_the_old_link_left_waiting_exactly_once() {
     let new = relinked(&f, &f.database.path().join("new.sqlite"));
     new.start().await.unwrap();
     assert_eq!(
-        new.count_carry_over(vec![old.clone()], None).await.unwrap(),
+        new.count_carry_over(from([&old]), None)
+            .await
+            .unwrap()
+            .files,
         4
     );
     let puts = f.dav.calls(Operation::Put).len();
-    assert_eq!(
-        new.carry_over(vec![old.clone()], None)
-            .await
-            .unwrap()
-            .queued,
-        4
-    );
+    assert_eq!(new.carry_over(from([&old]), None).await.unwrap().queued, 4);
     finish(&new).await;
     assert_eq!(new.status().await.unwrap().backed_up(), 4);
     // The one that was already on the NAS was only verified.
@@ -2699,7 +2705,7 @@ async fn relinking_uploads_the_files_the_old_link_left_waiting_exactly_once() {
         assert_eq!(f.engine.item(id).await.unwrap().state, state);
     }
     // Opening the app again finds nothing more to do.
-    let again = new.carry_over(vec![old], None).await.unwrap();
+    let again = new.carry_over(from([&old]), None).await.unwrap();
     assert_eq!(again.queued, 0);
     finish(&new).await;
     assert_eq!(stored(&f), expected);
@@ -2713,20 +2719,14 @@ async fn an_interrupted_carry_over_continues_where_it_stopped() {
     let first = f.enqueue("first.jpg", b"first").await;
     let new = relinked(&f, &path);
     new.start().await.unwrap();
-    assert_eq!(
-        new.carry_over(vec![old.clone()], None)
-            .await
-            .unwrap()
-            .queued,
-        1
-    );
+    assert_eq!(new.carry_over(from([&old]), None).await.unwrap().queued, 1);
     // The app dies here. Only part of the queue has moved.
     drop(new);
     let second = f.enqueue("second.jpg", b"second").await;
     let new = relinked(&f, &path);
     new.start().await.unwrap();
     assert_eq!(
-        new.carry_over(vec![old], None).await.unwrap().queued,
+        new.carry_over(from([&old]), None).await.unwrap().queued,
         1,
         "only the file that hadn't moved"
     );
@@ -2746,7 +2746,7 @@ async fn a_third_link_uploads_nothing_twice_even_if_the_second_is_damaged() {
         let second = f.database.path().join("second.sqlite");
         let engine = relinked(&f, &second);
         engine.start().await.unwrap();
-        engine.carry_over(vec![first.clone()], None).await.unwrap();
+        engine.carry_over(from([&first]), None).await.unwrap();
         finish(&engine).await;
         let waiting = f.source.path().join("waiting.jpg");
         fs::write(&waiting, b"waiting").unwrap();
@@ -2766,7 +2766,10 @@ async fn a_third_link_uploads_nothing_twice_even_if_the_second_is_damaged() {
         let third = relinked(&f, &f.database.path().join("third.sqlite"));
         third.start().await.unwrap();
         // The damaged account comes first and must not hide the readable one.
-        third.carry_over(vec![second, first], None).await.unwrap();
+        third
+            .carry_over(from([&second, &first]), None)
+            .await
+            .unwrap();
         finish(&third).await;
         let new_uploads = f.dav.calls(Operation::Put).len() - puts;
         if damaged {
@@ -2800,7 +2803,7 @@ async fn private_copies_move_once_and_are_only_given_up_after_a_verified_backup(
     pick(&new, "d", "video.mp4", ORIGINAL).await;
     finish(&new).await;
 
-    let old = vec![f.database.path().join("state.sqlite")];
+    let old = from([&f.database.path().join("state.sqlite")]);
     let carried = new.carry_over(old.clone(), Some(&imports)).await.unwrap();
     assert_eq!(carried.queued, 1);
     let covered: Vec<_> = carried.covered.iter().map(|item| item.id).collect();
@@ -2845,7 +2848,7 @@ async fn two_failed_copies_of_one_file_move_as_one() {
         if relink {
             let new = relinked(&f, &f.database.path().join("new.sqlite"));
             new.start().await.unwrap();
-            let old = vec![f.database.path().join("state.sqlite")];
+            let old = from([&f.database.path().join("state.sqlite")]);
             let carried = new.carry_over(old.clone(), Some(&imports)).await.unwrap();
             assert_eq!(carried.queued, 2);
             // The next connection comes before the upload, and then after it.
@@ -2881,7 +2884,7 @@ async fn a_waiting_copy_moves_before_a_failed_one() {
     f.run().await;
     f.engine.clock.advance(Duration::minutes(1));
     let waiting = pick("b").await;
-    let old = vec![f.database.path().join("state.sqlite")];
+    let old = from([&f.database.path().join("state.sqlite")]);
     // If the waiting copy can't move, the failed one must not be left behind for it.
     for gone in [false, true] {
         if gone {
@@ -2893,6 +2896,107 @@ async fn a_waiting_copy_moves_before_a_failed_one() {
         assert_eq!(carried.queued, 1);
         let moved = if gone { failed } else { waiting };
         assert_eq!(new.item(moved).await.unwrap().state, Queued);
+    }
+}
+
+#[tokio::test]
+async fn evidence_stops_moves_but_never_causes_one_or_gives_up_a_private_copy() {
+    let f = Fixture::new().await;
+    let imports = f.source.path().join("imports");
+    let pick = async |engine: &TestEngine, copy: &str, name: &str| {
+        let root = imports.join(copy);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(name), name).unwrap();
+        engine.enqueue_file(&root, Path::new(name)).await.unwrap()
+    };
+    pick(&f.engine, "a", "sent.mp4").await;
+    let shared = pick(&f.engine, "b", "shared.mp4").await;
+    let needed = pick(&f.engine, "c", "needed.mp4").await;
+    let mine = f.database.path().join("state.sqlite");
+
+    // An account on a server that only repeats the companion ID. The user picked
+    // the first file again there, and two more that never uploaded.
+    let named = f.database.path().join("named.sqlite");
+    let other = relinked(&f, &named);
+    other.start().await.unwrap();
+    pick(&other, "d", "sent.mp4").await;
+    finish(&other).await;
+    let theirs = pick(&other, "e", "theirs.mp4").await;
+    pick(&other, "f", "needed.mp4").await;
+
+    let earlier = EarlierAccounts {
+        from: vec![mine.clone()],
+        // Listing an account twice changes nothing.
+        evidence: vec![named.clone(), mine.clone()],
+    };
+    let new = relinked(&f, &f.database.path().join("new.sqlite"));
+    new.start().await.unwrap();
+    let count = new.count_carry_over(earlier.clone(), Some(&imports)).await;
+    assert_eq!(count.unwrap().files, 2);
+    let carried = new.carry_over(earlier, Some(&imports)).await.unwrap();
+    assert_eq!(carried.queued, 2);
+    assert!(carried.covered.is_empty());
+    assert!(carried.unreadable.is_empty());
+    for id in [shared, needed] {
+        assert_eq!(new.item(id).await.unwrap().state, Queued);
+    }
+    assert!(new.item(theirs).await.is_err());
+
+    // Once the user confirms that account, its backup covers the other copy.
+    let confirmed = from([&mine, &named]);
+    let carried = new.carry_over(confirmed, Some(&imports)).await.unwrap();
+    assert_eq!(carried.covered.len(), 1);
+    assert!(new.item(theirs).await.is_ok());
+}
+
+#[tokio::test]
+async fn accounts_that_cannot_be_read_are_reported_and_hold_nothing_up() {
+    let f = Fixture::new().await;
+    let id = f.enqueue("readable.jpg", b"readable").await;
+    let old = f.database.path().join("state.sqlite");
+    let garbage = f.database.path().join("garbage.sqlite");
+    fs::write(&garbage, b"not a database").unwrap();
+    // These open, but one record in each has a value that makes no sense.
+    let mut damaged = Vec::new();
+    for state in ["queued", "verified"] {
+        let path = f.database.path().join(format!("{state}.sqlite"));
+        let account = relinked(&f, &path);
+        account.start().await.unwrap();
+        account
+            .enqueue_file(f.source.path(), Path::new("readable.jpg"))
+            .await
+            .unwrap();
+        if state == "verified" {
+            finish(&account).await;
+        }
+        drop(account);
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute("UPDATE items SET source_mtime = 'damaged'", [])
+            .unwrap();
+        damaged.push(path);
+    }
+    let unreadable = [vec![garbage], damaged].concat();
+    for evidence in [false, true] {
+        let new = relinked(
+            &f,
+            &f.database.path().join(format!("new-{evidence}.sqlite")),
+        );
+        new.start().await.unwrap();
+        let mut earlier = EarlierAccounts {
+            from: vec![old.clone()],
+            evidence: unreadable.clone(),
+        };
+        if !evidence {
+            earlier.from.append(&mut earlier.evidence);
+        }
+        let count = new.count_carry_over(earlier.clone(), None).await.unwrap();
+        assert_eq!((count.files, count.unreadable), (1, unreadable.clone()));
+        let carried = new.carry_over(earlier, None).await.unwrap();
+        assert_eq!(
+            (carried.queued, carried.unreadable),
+            (1, unreadable.clone())
+        );
+        assert_eq!(new.item(id).await.unwrap().state, Queued);
     }
 }
 

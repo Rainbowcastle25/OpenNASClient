@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use opennas_backup::{Engine, SameCompanion, same_companion};
+use opennas_backup::{CarriedOver, EarlierAccounts, Engine, SameCompanion, same_companion};
 use opennas_core::{Clock, ContentHash, JitterRng};
 use opennas_protocol::Transport;
 use opennas_storage::{Companion, ItemRecord, Store, StoreError};
@@ -25,7 +25,10 @@ struct EarlierLinks {
     /// Accounts that name this companion but were pinned to another certificate.
     /// Only the user can say whether it is the same NAS.
     unconfirmed: Vec<Account>,
-    /// Accounts on this companion whose database can't be read.
+    /// The same, but the user said it isn't, or wasn't sure.
+    declined: Vec<Account>,
+    /// Accounts on this companion whose database can't be opened. Only the
+    /// certificate saved with their login can still identify them.
     damaged: Vec<ContentHash>,
 }
 
@@ -41,6 +44,15 @@ pub struct Relinked {
     pub damaged: bool,
     /// Something went wrong. The next connection tries again.
     pub failed: bool,
+}
+
+impl Relinked {
+    /// Adds what one move did and returns the databases it couldn't read.
+    fn add(&mut self, carried: CarriedOver) -> Vec<PathBuf> {
+        self.queued += carried.queued;
+        self.covered.extend(carried.covered);
+        carried.unreadable
+    }
 }
 
 /// This account and the others on the device.
@@ -65,7 +77,8 @@ impl Device<'_> {
     }
 
     /// Queues the files that earlier links to `companion` left waiting. `ask` gets
-    /// the number of files that depend on the user's answer.
+    /// the number of files that depend on the user's answer, and returns nothing if
+    /// the user dismissed the question.
     pub async fn carry_over<T, C, J, F>(
         &self,
         engine: &Engine<T, C, J>,
@@ -105,7 +118,7 @@ impl Device<'_> {
         F: Future<Output = Option<bool>>,
     {
         let (app_dir, account) = (self.app_dir.to_owned(), self.account);
-        let mut links = self
+        let links = self
             .read(move |records| {
                 records.record_companion(companion)?;
                 Ok(find(&app_dir, account, records, companion, saved_pin))
@@ -113,36 +126,49 @@ impl Device<'_> {
             .await?
             .ok()?;
         let copies = self.copies.as_deref();
+        let accounts: Vec<_> = [&links.same, &links.unconfirmed, &links.declined]
+            .into_iter()
+            .flatten()
+            .map(|account| (account.database.clone(), account.id))
+            .collect();
+        // What any of them settled stays settled, even if the user never confirmed it.
+        let evidence: Vec<_> = accounts.iter().map(|(path, _)| path.clone()).collect();
+        let from = |from| EarlierAccounts {
+            from,
+            evidence: evidence.clone(),
+        };
+        let same = links.same.into_iter().map(|link| link.database).collect();
+        let mut unreadable = relinked.add(engine.carry_over(from(same), copies).await.ok()?);
         for account in links.unconfirmed {
-            let count = engine
-                .count_carry_over(vec![account.database.clone()], copies)
+            let source = vec![account.database];
+            let waiting = engine
+                .count_carry_over(from(source.clone()), copies)
                 .await
                 .ok()?;
-            if count == 0 {
+            unreadable.extend(waiting.unreadable);
+            if waiting.files == 0 {
                 continue;
             }
-            let same = ask(count).await.unwrap_or(false);
-            let id = account.id;
-            self.read(move |records| records.record_earlier_link(id, same))
-                .await;
+            // A dismissed question isn't an answer. Ask again at the next connection,
+            // and don't follow it with another question now.
+            let Some(same) = ask(waiting.files).await else {
+                break;
+            };
+            self.read(move |records| records.record_earlier_link(account.id, same))
+                .await?;
             if same {
-                links.same.push(account);
+                unreadable
+                    .extend(relinked.add(engine.carry_over(from(source), copies).await.ok()?));
             }
         }
-        let databases = links.same.into_iter().map(|link| link.database).collect();
-        let carried = engine.carry_over(databases, copies).await.ok()?;
-        relinked.queued += carried.queued;
-        relinked.covered.extend(carried.covered);
-        for id in links.damaged {
+        let damaged = accounts
+            .into_iter()
+            .filter(|(path, _)| unreadable.contains(path))
+            .map(|(_, id)| id)
+            .chain(links.damaged);
+        for id in damaged {
             // Say it once. There is nothing more the app can do about it.
-            let told = self
-                .read(move |records| {
-                    let told = records.earlier_link(id)?.is_some();
-                    records.record_earlier_link(id, false)?;
-                    Ok(told)
-                })
-                .await;
-            relinked.damaged |= told == Some(false);
+            relinked.damaged |= self.read(move |records| records.report_damage(id)).await?;
         }
         Some(())
     }
@@ -185,7 +211,7 @@ fn find(
             SameCompanion::Proven => found.same.push(earlier_account),
             SameCompanion::Claimed => match records.earlier_link(id) {
                 Ok(Some(true)) => found.same.push(earlier_account),
-                Ok(Some(false)) => {}
+                Ok(Some(false)) => found.declined.push(earlier_account),
                 _ => found.unconfirmed.push(earlier_account),
             },
         }
@@ -196,6 +222,10 @@ fn find(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::cell::RefCell;
+
+    use opennas_backup::{CancellationToken, EngineConfig, ItemId, testing::FakeTransport};
+    use opennas_core::{RandomJitter, SystemClock, state::BackupState};
     use uuid::Uuid;
 
     use super::*;
@@ -278,5 +308,269 @@ mod tests {
         let found = find();
         assert_eq!(ids(&found.same), [account(11), account(12)]);
         assert!(found.unconfirmed.is_empty());
+        assert_eq!(ids(&found.declined), [account(13)]);
+    }
+
+    type TestEngine = Engine<FakeTransport, SystemClock, RandomJitter>;
+
+    /// The same companion after its certificate was replaced.
+    const RENEWED: Companion = Companion {
+        pin: OTHER_PIN,
+        ..HERE
+    };
+
+    /// One device and its NAS.
+    struct World {
+        dir: tempfile::TempDir,
+        files: tempfile::TempDir,
+        dav: FakeTransport,
+    }
+
+    /// An open link and what its last connection did.
+    struct Link {
+        engine: TestEngine,
+        records: Arc<Mutex<Store>>,
+        relinked: Relinked,
+        /// The file counts the user was asked about.
+        asked: Vec<usize>,
+    }
+
+    impl Link {
+        async fn run(&self) {
+            self.engine
+                .run_until_idle(CancellationToken::new())
+                .await
+                .unwrap();
+        }
+
+        fn state(&self, id: ItemId) -> Option<BackupState> {
+            let records = self.records.lock().unwrap();
+            records.get(id).unwrap().map(|item| item.state)
+        }
+
+        fn answer(&self, index: u8) -> Option<bool> {
+            let records = self.records.lock().unwrap();
+            records.earlier_link(account(index)).unwrap()
+        }
+    }
+
+    impl World {
+        fn new() -> Self {
+            Self {
+                dir: tempfile::tempdir().unwrap(),
+                files: tempfile::tempdir().unwrap(),
+                dav: FakeTransport::default(),
+            }
+        }
+
+        /// Connects like the session does. `answer` gets the number of files.
+        async fn connect(
+            &self,
+            index: u8,
+            companion: Companion,
+            copies: Option<PathBuf>,
+            answer: impl Fn(usize) -> Option<bool>,
+        ) -> Link {
+            let store = Store::open(database(self.dir.path(), index)).unwrap();
+            let config = EngineConfig {
+                device_id: store.device_id(),
+                ..EngineConfig::default()
+            };
+            let engine = Engine::new(store, self.dav.clone(), SystemClock, RandomJitter, config);
+            engine.start().await.unwrap();
+            let records = Store::open(database(self.dir.path(), index)).unwrap();
+            let records = Arc::new(Mutex::new(records));
+            let asked = RefCell::new(Vec::new());
+            let device = Device {
+                app_dir: self.dir.path(),
+                account: account(index),
+                records: &records,
+                copies,
+            };
+            let relinked = device
+                .carry_over(
+                    &engine,
+                    companion,
+                    |_| None,
+                    |count| {
+                        RefCell::borrow_mut(&asked).push(count);
+                        std::future::ready(answer(count))
+                    },
+                )
+                .await;
+            assert!(!relinked.failed);
+            Link {
+                engine,
+                records,
+                relinked,
+                asked: asked.into_inner(),
+            }
+        }
+
+        async fn add(&self, link: &Link, folder: &str, name: &str) -> ItemId {
+            let root = self.files.path().join(folder);
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join(name), name).unwrap();
+            link.engine
+                .enqueue_file(&root, Path::new(name))
+                .await
+                .unwrap()
+        }
+
+        fn remove_from_nas(&self, link: &Link, id: ItemId) {
+            let records = link.records.lock().unwrap();
+            let path = records.get(id).unwrap().unwrap().remote_path.unwrap();
+            assert!(self.dav.bytes(&path).is_some());
+            self.dav.remove(&path);
+        }
+
+        fn stored(&self) -> Vec<Vec<u8>> {
+            let mut files: Vec<_> = self.dav.files("/Files/");
+            files.sort();
+            files.into_iter().map(Vec::from).collect()
+        }
+    }
+
+    fn never(count: usize) -> Option<bool> {
+        panic!("asked about {count} files")
+    }
+
+    /// A file waits under link 1. Link 2 takes it over and settles it. Then the
+    /// certificate is replaced, and link 3 finds both accounts unconfirmed.
+    async fn settled_file_stays_settled(cancelled: bool, declined: bool) {
+        let case = format!("cancelled: {cancelled}, declined: {declined}");
+        let world = World::new();
+        let first = world.connect(1, HERE, None, never).await;
+        let id = world.add(&first, "docs", "x.txt").await;
+        drop(first);
+
+        // The second link takes the file over and settles it.
+        let second = world.connect(2, HERE, None, never).await;
+        assert_eq!(second.relinked.queued, 1);
+        if cancelled {
+            second.engine.cancel_item(id).await.unwrap();
+        } else {
+            second.run().await;
+            assert_eq!(second.state(id), Some(BackupState::Verified));
+            world.remove_from_nas(&second, id);
+        }
+        if declined {
+            world.add(&second, "docs", "y.txt").await;
+            world.add(&second, "docs", "z.txt").await;
+        }
+        drop(second);
+
+        // The certificate is replaced. Only the second link's two new files are
+        // still open, and the user keeps those on the device.
+        let answer = |count| Some(count == 1);
+        for _ in 0..2 {
+            let third = world.connect(3, RENEWED, None, answer).await;
+            assert_eq!(third.relinked.queued, 0, "{case}");
+            assert_eq!(third.state(id), None, "{case}");
+            third.run().await;
+        }
+        let third = world.connect(3, RENEWED, None, never).await;
+        assert_eq!(third.answer(1), None, "{case}");
+        assert_eq!(third.answer(2), declined.then_some(false), "{case}");
+        assert!(world.stored().is_empty(), "{case}");
+    }
+
+    #[tokio::test]
+    async fn a_backup_deleted_from_the_nas_stays_deleted_after_a_new_certificate() {
+        settled_file_stays_settled(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_file_stays_cancelled_after_a_new_certificate() {
+        settled_file_stays_settled(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_deleted_backup_stays_deleted_when_its_account_is_declined() {
+        settled_file_stays_settled(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_file_stays_cancelled_when_its_account_is_declined() {
+        settled_file_stays_settled(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn a_dismissed_question_is_asked_again_at_the_next_connection_only() {
+        let world = World::new();
+        for index in [1, 2] {
+            let link = world.connect(index, HERE, None, never).await;
+            world.add(&link, "docs", &format!("{index}.txt")).await;
+        }
+        let dismiss = |_| None;
+        for _ in 0..2 {
+            let third = world.connect(3, RENEWED, None, dismiss).await;
+            assert_eq!(third.asked.len(), 1);
+            assert_eq!(third.relinked.queued, 0);
+            assert_eq!((third.answer(1), third.answer(2)), (None, None));
+        }
+        let third = world.connect(3, RENEWED, None, |_| Some(true)).await;
+        assert_eq!(third.relinked.queued, 2);
+        third.run().await;
+        assert_eq!(world.stored(), [b"1.txt", b"2.txt"]);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_repeats_the_companion_id_causes_no_upload_or_deletion() {
+        let world = World::new();
+        let copies = || Some(world.files.path().to_owned());
+        let genuine = world.connect(1, HERE, copies(), never).await;
+        let sent = world.add(&genuine, "copy-1", "sent.mp4").await;
+        drop(genuine);
+        // The other server got the same video, and has a file of its own waiting.
+        let impostor = Companion {
+            pin: OTHER_PIN,
+            ..HERE
+        };
+        let link = world.connect(2, impostor, copies(), |_| Some(false)).await;
+        world.add(&link, "copy-2", "sent.mp4").await;
+        link.run().await;
+        let theirs = world.add(&link, "copy-3", "theirs.mp4").await;
+        drop(link);
+
+        for answer in [None, Some(false), None] {
+            let back = world.connect(3, HERE, copies(), |_| answer).await;
+            assert_eq!(back.relinked.queued, 0);
+            assert!(back.relinked.covered.is_empty());
+            assert_eq!((back.state(sent), back.state(theirs)), (None, None));
+        }
+        assert!(world.files.path().join("copy-1/sent.mp4").exists());
+        // The user can still pick the file again and back it up here.
+        let back = world.connect(3, HERE, copies(), never).await;
+        let again = world.add(&back, "copy-4", "sent.mp4").await;
+        back.run().await;
+        assert_eq!(back.state(again), Some(BackupState::Verified));
+    }
+
+    #[tokio::test]
+    async fn a_damaged_account_is_reported_once_and_keeps_its_answer() {
+        let world = World::new();
+        for index in [1, 2] {
+            let link = world.connect(index, HERE, None, never).await;
+            world.add(&link, "docs", &format!("{index}.txt")).await;
+        }
+        let third = world.connect(3, RENEWED, None, |_| Some(true)).await;
+        assert!(!third.relinked.damaged);
+        drop(third);
+        let damage = |index| {
+            let raw = rusqlite::Connection::open(database(world.dir.path(), index)).unwrap();
+            raw.execute("UPDATE items SET source_mtime = 'damaged'", [])
+                .unwrap();
+        };
+        // Its certificate differs from this link's, and it still opens.
+        damage(1);
+        for reported in [true, false] {
+            let third = world.connect(3, RENEWED, None, never).await;
+            assert_eq!(third.relinked.damaged, reported);
+            assert_eq!(third.answer(1), Some(true));
+        }
+        damage(2);
+        let third = world.connect(3, RENEWED, None, never).await;
+        assert!(third.relinked.damaged);
     }
 }

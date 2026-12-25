@@ -14,7 +14,7 @@ use std::{
 };
 
 use opennas_core::{
-    Clock, ContentHash, JitterRng,
+    Clock, ContentHash, ErrorKind, JitterRng,
     state::BackupState::{Cancelled, Failed, Verified},
 };
 use opennas_protocol::Transport;
@@ -50,6 +50,19 @@ pub fn same_companion(new: Companion, old: Companion) -> SameCompanion {
     }
 }
 
+/// The databases of earlier accounts.
+#[derive(Debug, Clone, Default)]
+pub struct EarlierAccounts {
+    /// Accounts on this same companion, by proof or by the user's answer. Files
+    /// move only from these, and only these can show that a private copy is
+    /// no longer needed.
+    pub from: Vec<PathBuf>,
+    /// Every account that names this companion, whether or not the user has said
+    /// it is the same. What was settled there stays settled. This can only stop a
+    /// move. Accounts from `from` may be repeated here.
+    pub evidence: Vec<PathBuf>,
+}
+
 /// What [`Engine::carry_over`] did.
 #[derive(Debug, Default)]
 pub struct CarriedOver {
@@ -58,41 +71,60 @@ pub struct CarriedOver {
     /// Waiting private copies of a file that another copy has since backed up.
     /// The app can remove them.
     pub covered: Vec<ItemRecord>,
+    /// Databases that can't be read, in full or in part. Files may still be waiting there.
+    pub unreadable: Vec<PathBuf>,
+}
+
+/// What [`Engine::count_carry_over`] found.
+#[derive(Debug, Default)]
+pub struct Waiting {
+    /// Files that [`Engine::carry_over`] would queue.
+    pub files: usize,
+    pub unreadable: Vec<PathBuf>,
 }
 
 impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
-    /// How many files [`Self::carry_over`] would queue.
+    /// Looks at what [`Self::carry_over`] would do, without doing it.
     pub async fn count_carry_over(
         &self,
-        earlier: Vec<PathBuf>,
+        earlier: EarlierAccounts,
         copies: Option<&Path>,
-    ) -> Result<usize, BackupError> {
+    ) -> Result<Waiting, BackupError> {
         self.ensure_lease().await?;
         let copies = copies.map(Path::to_owned);
-        self.db(move |store| Ok(select(store, &earlier, copies.as_deref())?.waiting.len()))
-            .await
+        self.db(move |store| {
+            let selection = select(store, earlier, copies.as_deref())?;
+            Ok(Waiting {
+                files: selection.waiting.len(),
+                unreadable: selection.unreadable,
+            })
+        })
+        .await
     }
 
-    /// Queues the files that earlier accounts still had waiting. The caller must
-    /// have established that `earlier` lists only databases of accounts on this
-    /// same companion. One that can't be read is skipped. `copies` is where the
-    /// app keeps its private copies, as in [`Self::retry_failed`].
+    /// Queues the files that `earlier.from` still had waiting. The caller must
+    /// have established that those accounts are on this same companion. `copies`
+    /// is where the app keeps its private copies, as in [`Self::retry_failed`].
     pub async fn carry_over(
         &self,
-        earlier: Vec<PathBuf>,
+        earlier: EarlierAccounts,
         copies: Option<&Path>,
     ) -> Result<CarriedOver, BackupError> {
         self.ensure_lease().await?;
         let copies = copies.map(Path::to_owned);
         let now = self.clock.now();
         self.db(move |store| {
-            let Selection { waiting, covered } = select(store, &earlier, copies.as_deref())?;
+            let selection = select(store, earlier, copies.as_deref())?;
             let mut queued = 0;
-            for item in waiting {
+            for item in selection.waiting {
                 // Each item moves in its own transaction, under its own ID.
                 queued += usize::from(queue(store, item, now)?);
             }
-            Ok(CarriedOver { queued, covered })
+            Ok(CarriedOver {
+                queued,
+                covered: selection.covered,
+                unreadable: selection.unreadable,
+            })
         })
         .await
     }
@@ -102,23 +134,90 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
 struct Selection {
     waiting: Vec<ItemRecord>,
     covered: Vec<ItemRecord>,
+    unreadable: Vec<PathBuf>,
 }
 
-/// Finds the files that are waiting in an earlier account and nowhere settled.
+/// An earlier account's open database.
+struct Account {
+    path: PathBuf,
+    store: Store,
+    /// Whether it is known to be on this companion, and not just named like it.
+    same: bool,
+    readable: bool,
+}
+
+impl Account {
+    /// Returns what `read` finds. A damaged database counts as finding nothing, so
+    /// it can't hold up the other accounts. A busy one is an error, to try again.
+    fn read<R: Default>(
+        &mut self,
+        read: impl FnOnce(&Store) -> Result<R, StoreError>,
+    ) -> Result<R, StoreError> {
+        match unless_damaged(read(&self.store))? {
+            Some(found) => Ok(found),
+            None => {
+                self.readable = false;
+                Ok(R::default())
+            }
+        }
+    }
+
+    /// Whether this version was backed up or cancelled there.
+    fn settled(&mut self, item: &ItemRecord, hash: ContentHash) -> Result<bool, StoreError> {
+        let found =
+            self.read(|store| store.find_by_source(&item.source_kind, &item.source_id, hash))?;
+        Ok(found.is_some_and(|other| matches!(other.state, Verified | Cancelled)))
+    }
+
+    /// Whether another private copy of the file was backed up there.
+    fn has_verified_twin(
+        &mut self,
+        item: &ItemRecord,
+        hash: ContentHash,
+        copies: &Path,
+    ) -> Result<bool, StoreError> {
+        let mut twins = self.read(|store| store.live_files_with_hash(hash))?;
+        twins.retain(|twin| twin.state == Verified);
+        Ok(has_twin(item, &twins, copies))
+    }
+}
+
+fn unless_damaged<R>(result: Result<R, StoreError>) -> Result<Option<R>, StoreError> {
+    match result {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if matches!(error.kind(), ErrorKind::Transient | ErrorKind::StorageFull) => {
+            Err(error)
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// Finds the files that are waiting in `earlier.from` and nowhere settled.
 fn select(
     store: &Store,
-    earlier: &[PathBuf],
+    earlier: EarlierAccounts,
     copies: Option<&Path>,
 ) -> Result<Selection, StoreError> {
+    let mut selection = Selection::default();
     let mut accounts = Vec::new();
     let mut newest: HashMap<(String, Option<ContentHash>), ItemRecord> = HashMap::new();
-    for path in earlier {
-        let opened = Store::open(path).and_then(|old| Ok((old.waiting_files()?, old)));
-        let Ok((items, old)) = opened else {
-            tracing::warn!("Skipped an earlier account whose backup database can't be read");
+    let EarlierAccounts { from, mut evidence } = earlier;
+    evidence.retain(|path| !from.contains(path));
+    let paths = from.into_iter().map(|path| (path, true));
+    for (path, same) in paths.chain(evidence.into_iter().map(|path| (path, false))) {
+        let Some(old) = unless_damaged(Store::open(&path))? else {
+            selection.unreadable.push(path);
             continue;
         };
-        for item in items {
+        let mut account = Account {
+            path,
+            store: old,
+            same,
+            readable: true,
+        };
+        // Read them for every account, because that also finds damaged records.
+        let waiting = account.read(Store::waiting_files)?;
+        for item in waiting.into_iter().filter(|_| same) {
             // A chain of links can leave the same item behind more than once.
             let key = (item.source_id.clone(), item.local_sha256);
             match newest.get(&key) {
@@ -126,13 +225,12 @@ fn select(
                 _ => drop(newest.insert(key, item)),
             }
         }
-        accounts.push(old);
+        accounts.push(account);
     }
 
     // Failed items come last, because a copy that still moves makes them unnecessary.
     let mut items: Vec<_> = newest.into_values().collect();
     items.sort_by_key(|item| (item.state == Failed, item.created_at, item.id));
-    let mut selection = Selection::default();
     'items: for item in items {
         let Some(hash) = item.local_sha256 else {
             continue;
@@ -144,29 +242,34 @@ fn select(
         {
             continue;
         }
-        for old in &accounts {
-            // It moved to that account and was backed up or cancelled there.
-            if old
-                .find_by_source(&item.source_kind, &item.source_id, hash)?
-                .is_some_and(|other| matches!(other.state, Verified | Cancelled))
-            {
+        for account in &mut accounts {
+            if account.settled(&item, hash)? {
                 continue 'items;
             }
         }
         if let Some(copies) = copies {
-            let mut verified = store.live_files_with_hash(hash)?;
-            // As in a retry, one copy of a failed file is enough.
-            let moving = has_twin(&item, &verified, copies)
-                || (selection.waiting.iter()).any(|other| same_file(&item, other, copies));
-            for old in &accounts {
-                verified.extend(old.live_files_with_hash(hash)?);
+            let here = store.live_files_with_hash(hash)?;
+            let verified: Vec<_> = (here.iter())
+                .filter(|twin| twin.state == Verified)
+                .cloned()
+                .collect();
+            let mut covered = has_twin(&item, &verified, copies);
+            let mut settled = covered;
+            for account in &mut accounts {
+                if account.has_verified_twin(&item, hash, copies)? {
+                    settled = true;
+                    // Covered copies are deleted, so a name alone is not enough.
+                    covered |= account.same;
+                }
             }
-            verified.retain(|twin| twin.state == Verified && twin.source_id != item.source_id);
-            if has_twin(&item, &verified, copies) {
+            if covered {
                 selection.covered.push(item);
                 continue;
             }
-            if item.state == Failed && moving || private_copy_is_gone(&item, copies) {
+            // As in a retry, one copy of a failed file is enough.
+            let moving = has_twin(&item, &here, copies)
+                || (selection.waiting.iter()).any(|other| same_file(&item, other, copies));
+            if settled || item.state == Failed && moving || private_copy_is_gone(&item, copies) {
                 continue;
             }
         }
@@ -175,6 +278,8 @@ fn select(
     selection
         .waiting
         .sort_by_key(|item| (item.created_at, item.id));
+    let damaged = accounts.into_iter().filter(|account| !account.readable);
+    (selection.unreadable).extend(damaged.map(|account| account.path));
     Ok(selection)
 }
 
