@@ -14,7 +14,7 @@ use std::{
 };
 
 use opennas_core::{
-    Clock, ContentHash, ErrorKind, JitterRng,
+    Clock, ContentHash, JitterRng,
     state::BackupState::{Cancelled, Failed, Verified},
 };
 use opennas_protocol::Transport;
@@ -162,11 +162,20 @@ impl Account {
         }
     }
 
-    /// Whether this version was backed up or cancelled there.
+    /// Whether this request was backed up or cancelled there, itself or by a later
+    /// one for the same version. An older record doesn't count: the user may have
+    /// added the file again since, because its backup was deleted from the NAS.
     fn settled(&mut self, item: &ItemRecord, hash: ContentHash) -> Result<bool, StoreError> {
         let found =
             self.read(|store| store.find_by_source(&item.source_kind, &item.source_id, hash))?;
-        Ok(found.is_some_and(|other| matches!(other.state, Verified | Cancelled)))
+        Ok(found.is_some_and(|other| {
+            let settled_at = match other.state {
+                Verified => other.verified_at,
+                Cancelled => Some(other.updated_at),
+                _ => return false,
+            };
+            other.id == item.id || settled_at >= Some(item.created_at)
+        }))
     }
 
     /// Whether another private copy of the file was backed up there.
@@ -185,9 +194,7 @@ impl Account {
 fn unless_damaged<R>(result: Result<R, StoreError>) -> Result<Option<R>, StoreError> {
     match result {
         Ok(found) => Ok(Some(found)),
-        Err(error) if matches!(error.kind(), ErrorKind::Transient | ErrorKind::StorageFull) => {
-            Err(error)
-        }
+        Err(error) if error.is_temporary() => Err(error),
         Err(_) => Ok(None),
     }
 }

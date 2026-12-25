@@ -38,6 +38,11 @@ pub enum StoreError {
 }
 
 impl StoreError {
+    /// Whether the database may be fine and only can't be used right now.
+    pub fn is_temporary(&self) -> bool {
+        matches!(self.kind(), ErrorKind::Transient | ErrorKind::StorageFull)
+    }
+
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Conflict { .. }
