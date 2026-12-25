@@ -631,3 +631,24 @@ The third review of 3bad075 confirmed the round 2 fixes and found one more probl
 | `scripts/companion-test-env.sh test` | 16 passed, 0 failed, 0 ignored. |
 | `cargo clippy --locked --target aarch64-linux-android -p opennas-desktop --lib -- -D warnings` | Passed. |
 | `npm run check`, `npm run build` | Passed. |
+
+### Extra review of the relink fix (Opus)
+
+Rain approved one extra round for 3478e82. It approved the fix and listed four minor gaps. The changes below were made after it and had no separate review.
+
+**Reproduced with a failing test before the fix**
+- A file that was added again didn't move if the clock was ahead when its first backup was verified (0 instead of 1).
+- A waiting version didn't move if the new link had only a replaced record of it (0 instead of 1).
+- Found while testing: an edited file was uploaded again when its old version still waited under an earlier link (2 copies instead of 1).
+
+The grouping by file had no test, and copies of one request were looked up once per account and copy. Both have a test now. Undoing each part of the change made at least one test fail (5 of 5).
+
+| Check (at 92e0b06) | Result |
+| --- | --- |
+| `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo deny check` | Passed. |
+| `cargo test --locked` | 248 passed, 0 failed, 0 ignored. |
+| `cargo test --locked -p opennas-desktop` | 45 passed, 0 failed, 0 ignored. |
+| `scripts/webdav-test-env.sh test` | 49 passed, 0 failed, 0 ignored. |
+| `scripts/companion-test-env.sh test` | 16 passed, 0 failed, 0 ignored. |
+| `cargo clippy --locked --target aarch64-linux-android -p opennas-desktop --lib -- -D warnings` | Passed. |
+| `npm run check`, `npm run build` | Passed. |
