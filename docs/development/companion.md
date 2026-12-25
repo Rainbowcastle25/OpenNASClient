@@ -24,6 +24,31 @@ Back up `state` privately. It holds the instance ID, TLS leaf and key, admin pas
 
 The generated ECDSA P-256 certificate is valid for 825 days. To replace it, stop the container, move the old `tls` directory to a protected location, and start the container to create a new leaf. Trust the new certificate in the admin browser and re-pair devices to confirm the new fingerprint. The image is built locally. To update, build the image again from the updated checkout and recreate the container with the same mounts.
 
+## Share folders that are already on the NAS
+
+Devices see only what is mounted under `/data`. To make existing folders available, add each one as its own volume in `companion/compose.yaml`:
+
+```yaml
+    volumes:
+      - ./data:/data
+      - ./state:/state
+      - /volume1/Photos:/data/Photos:ro
+      - /volume1/Documents:/data/Documents:ro
+```
+
+- Keep `:ro`. The apps can then open and save copies of those files, and nothing done on a phone can change them. Backups still go to the writable `./data` folder.
+- The Compose `user` needs read access to each folder.
+- **Every linked device sees every mounted folder.** There are no per-person permissions, so leave out anything the whole household shouldn't see.
+
+## Away from home
+
+The companion is for the home network. Don't forward its port on the router. To reach it from elsewhere, use a VPN that connects the phone to the home network, such as WireGuard on the router, or Tailscale on an always-on machine that advertises the NAS's address as a [subnet route](https://tailscale.com/kb/1019/subnets).
+
+1. Link the device at home first. Linking works only from private network addresses.
+2. Away from home, turn on the VPN and open the app. The app keeps using the address it was linked with, so the VPN must reach that same address.
+
+This hasn't been tested on a real network yet.
+
 ## Loopback development check
 
 Build with Docker, or with rootless Podman using `--format=docker` to retain the image healthcheck.
