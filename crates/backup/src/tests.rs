@@ -2814,6 +2814,88 @@ async fn private_copies_move_once_and_are_only_given_up_after_a_verified_backup(
     assert!(imports.join("a/video.mp4").exists());
 }
 
+#[tokio::test]
+async fn two_failed_copies_of_one_file_move_as_one() {
+    for relink in [false, true] {
+        let f = Fixture::new().await;
+        let imports = f.source.path().join("imports");
+        let pick = async |copy: &str, name: &str, bytes: &[u8]| {
+            let root = imports.join(copy);
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join(name), bytes).unwrap();
+            f.engine.enqueue_file(&root, Path::new(name)).await.unwrap()
+        };
+        // The user picks the video again after it failed, and that fails too.
+        for copy in ["a", "b"] {
+            let id = pick(copy, "video.mp4", ORIGINAL).await;
+            let put = f.dav.calls(Operation::Put).len() + 1;
+            f.dav
+                .inject(Operation::Put, put, Fault::Error(ErrorKind::Forbidden));
+            f.run().await;
+            assert_eq!(f.engine.item(id).await.unwrap().state, Failed);
+            f.engine.clock.advance(Duration::minutes(1));
+        }
+        // Another file with the same name isn't a copy of it.
+        let put = f.dav.calls(Operation::Put).len() + 1;
+        f.dav
+            .inject(Operation::Put, put, Fault::Error(ErrorKind::Forbidden));
+        pick("c", "video.mp4", DIFFERENT).await;
+        f.run().await;
+
+        if relink {
+            let new = relinked(&f, &f.database.path().join("new.sqlite"));
+            new.start().await.unwrap();
+            let old = vec![f.database.path().join("state.sqlite")];
+            let carried = new.carry_over(old.clone(), Some(&imports)).await.unwrap();
+            assert_eq!(carried.queued, 2);
+            // The next connection comes before the upload, and then after it.
+            let again = new.carry_over(old.clone(), Some(&imports)).await.unwrap();
+            assert_eq!((again.queued, again.covered.len()), (0, 0));
+            finish(&new).await;
+            let after = new.carry_over(old, Some(&imports)).await.unwrap();
+            assert_eq!((after.queued, after.covered.len()), (0, 1));
+        } else {
+            assert_eq!(f.engine.retry_failed(Some(&imports)).await.unwrap(), 2);
+            f.run().await;
+        }
+        assert_eq!(stored(&f), [DIFFERENT, ORIGINAL], "relink: {relink}");
+    }
+}
+
+#[tokio::test]
+async fn a_waiting_copy_moves_before_a_failed_one() {
+    let f = Fixture::new().await;
+    let imports = f.source.path().join("imports");
+    let pick = async |copy: &str| {
+        let root = imports.join(copy);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("video.mp4"), ORIGINAL).unwrap();
+        f.engine
+            .enqueue_file(&root, Path::new("video.mp4"))
+            .await
+            .unwrap()
+    };
+    let failed = pick("a").await;
+    f.dav
+        .inject(Operation::Put, 1, Fault::Error(ErrorKind::Forbidden));
+    f.run().await;
+    f.engine.clock.advance(Duration::minutes(1));
+    let waiting = pick("b").await;
+    let old = vec![f.database.path().join("state.sqlite")];
+    // If the waiting copy can't move, the failed one must not be left behind for it.
+    for gone in [false, true] {
+        if gone {
+            fs::remove_dir_all(imports.join("b")).unwrap();
+        }
+        let new = relinked(&f, &f.database.path().join(format!("new-{gone}.sqlite")));
+        new.start().await.unwrap();
+        let carried = new.carry_over(old.clone(), Some(&imports)).await.unwrap();
+        assert_eq!(carried.queued, 1);
+        let moved = if gone { failed } else { waiting };
+        assert_eq!(new.item(moved).await.unwrap().state, Queued);
+    }
+}
+
 #[test]
 fn only_a_shared_certificate_proves_the_same_companion() {
     use opennas_core::ContentHash;

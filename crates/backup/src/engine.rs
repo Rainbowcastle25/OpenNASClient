@@ -1111,16 +1111,19 @@ fn copied_name<'a>(source_id: &'a str, copies: &Path) -> Option<&'a str> {
     (Path::new(root).parent() == Some(copies)).then_some(name)
 }
 
+/// Whether two items are private copies the app made of one file.
+pub(crate) fn same_file(first: &ItemRecord, second: &ItemRecord, copies: &Path) -> bool {
+    let name = copied_name(&first.source_id, copies);
+    name.is_some()
+        && name == copied_name(&second.source_id, copies)
+        && first.local_sha256 == second.local_sha256
+}
+
 /// Whether one of `others` is another private copy of the same file that covers `item`.
 pub(crate) fn has_twin(item: &ItemRecord, others: &[ItemRecord], copies: &Path) -> bool {
-    let Some(name) = copied_name(&item.source_id, copies) else {
-        return false;
-    };
-    others.iter().any(|other| {
-        other.local_sha256 == item.local_sha256
-            && other.stands_in_for(item)
-            && copied_name(&other.source_id, copies) == Some(name)
-    })
+    others
+        .iter()
+        .any(|other| other.stands_in_for(item) && same_file(item, other, copies))
 }
 
 /// A name no other source or version shares: the original stem plus a short
