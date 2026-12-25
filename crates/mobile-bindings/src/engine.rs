@@ -129,7 +129,7 @@ impl MobileEngine {
     pub async fn retry_failed(&self) -> Result<u64, FfiError> {
         let session = self.session()?;
         self.runtime
-            .dispatch(async move { Ok(session.engine.retry_failed().await? as u64) })
+            .dispatch(async move { Ok(session.engine.retry_failed(None).await? as u64) })
             .await
     }
 
