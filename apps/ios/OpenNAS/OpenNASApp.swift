@@ -20,7 +20,7 @@ struct OpenNASApp: App {
 
 @MainActor
 final class AppDelegate: NSObject, UIApplicationDelegate {
-    private static var verificationID: String { (Bundle.main.bundleIdentifier ?? "com.example.opennas") + ".verify" }
+    private static var verificationID: String { (Bundle.main.bundleIdentifier ?? "org.opennas.client") + ".verify" }
     private static var backgroundEventsCompletion: (() -> Void)?
 
     func application(

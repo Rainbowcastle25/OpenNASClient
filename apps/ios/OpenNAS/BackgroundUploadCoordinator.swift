@@ -41,7 +41,7 @@ final class BackgroundSessionDelegate: NSObject, URLSessionTaskDelegate, @unchec
     var didFinishEvents: (@Sendable () -> Void)?
     private let lock = NSLock()
     private var pending: [Int: SessionCompletion] = [:]
-    private let logger = Logger(subsystem: "com.example.opennas", category: "UploadJournal")
+    private let logger = Logger(subsystem: "org.opennas.client", category: "UploadJournal")
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let request = task.originalRequest
@@ -101,7 +101,7 @@ struct UploadReporterCache<Reporter> {
 
 @MainActor
 final class BackgroundUploadCoordinator {
-    static var sessionID: String { (Bundle.main.bundleIdentifier ?? "com.example.opennas") + ".webdav" }
+    static var sessionID: String { (Bundle.main.bundleIdentifier ?? "org.opennas.client") + ".webdav" }
     private let delegate = BackgroundSessionDelegate()
     private var drain = BackgroundEventDrain()
     private var finishingEvents: UInt?
