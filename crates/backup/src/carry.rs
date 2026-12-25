@@ -25,7 +25,7 @@ use time::OffsetDateTime;
 
 use crate::{
     BackupError, Engine,
-    engine::{has_twin, retry_names},
+    engine::{has_twin, retry_names, same_file},
     local::LocalSource,
 };
 
@@ -129,8 +129,11 @@ fn select(
         accounts.push(old);
     }
 
+    // Failed items come last, because a copy that still moves makes them unnecessary.
+    let mut items: Vec<_> = newest.into_values().collect();
+    items.sort_by_key(|item| (item.state == Failed, item.created_at, item.id));
     let mut selection = Selection::default();
-    'items: for item in newest.into_values() {
+    'items: for item in items {
         let Some(hash) = item.local_sha256 else {
             continue;
         };
@@ -151,24 +154,19 @@ fn select(
             }
         }
         if let Some(copies) = copies {
-            let mut twins = store.live_files_with_hash(hash)?;
+            let mut verified = store.live_files_with_hash(hash)?;
+            // As in a retry, one copy of a failed file is enough.
+            let moving = has_twin(&item, &verified, copies)
+                || (selection.waiting.iter()).any(|other| same_file(&item, other, copies));
             for old in &accounts {
-                twins.extend(old.live_files_with_hash(hash)?);
+                verified.extend(old.live_files_with_hash(hash)?);
             }
-            twins.retain(|twin| twin.source_id != item.source_id);
-            let verified: Vec<_> = twins
-                .iter()
-                .filter(|twin| twin.state == Verified)
-                .cloned()
-                .collect();
+            verified.retain(|twin| twin.state == Verified && twin.source_id != item.source_id);
             if has_twin(&item, &verified, copies) {
                 selection.covered.push(item);
                 continue;
             }
-            // As in a retry, one copy of a failed file is enough.
-            if item.state == Failed && has_twin(&item, &twins, copies)
-                || private_copy_is_gone(&item, copies)
-            {
+            if item.state == Failed && moving || private_copy_is_gone(&item, copies) {
                 continue;
             }
         }
