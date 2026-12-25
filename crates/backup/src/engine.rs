@@ -330,13 +330,8 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
                             .settle_rescan(&obligation, &existing, &patch)?
                             .then_some(existing.id));
                     }
-                    let original = existing.original_remote_path.as_ref().unwrap_or(&original);
-                    for index in existing.conflict_index..=MAX_CONFLICTS {
-                        patch.remote_path = conflict_path(original, index);
-                        if patch.remote_path.is_none() {
-                            break;
-                        }
-                        patch.conflict_index = Some(index);
+                    for name in retry_names(&existing) {
+                        name.apply(&mut patch);
                         match store.settle_rescan(&obligation, &existing, &patch) {
                             Ok(settled) => return Ok(settled.then_some(existing.id)),
                             Err(StoreError::RemotePathConflict) => {}
@@ -399,8 +394,11 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         let mut patch = TransitionPatch::new(self.clock.now());
         // The same bytes can carry a newer modification time.
         patch.refreshed_source = Some((size, mtime));
-        self.requeue_with_patch(&item, false, patch).await?;
-        Ok(())
+        match self.requeue_with_patch(&item, false, patch).await {
+            // A run the user started in the meantime queued it first.
+            Err(BackupError::Store(StoreError::Conflict { .. })) => Ok(()),
+            result => result.map(drop),
+        }
     }
 
     /// What adding a file led to, so the app can say so. A verified record is final,
@@ -439,9 +437,9 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         let live = self
             .db(move |store| store.live_files_with_hash(hash))
             .await?;
-        Ok(live
-            .iter()
-            .any(|other| copied_name(&other.source_id, copies) == Some(name)))
+        Ok(live.iter().any(|other| {
+            other.stands_in_for(item) && copied_name(&other.source_id, copies) == Some(name)
+        }))
     }
 
     /// Queues every failed item again with a fresh set of attempts. Call it only
@@ -876,16 +874,10 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             patch.last_error_kind = Some(ErrorKind::Conflict);
         }
         let first = item.conflict_index + u32::from(advance);
-        let settled = matches!(item.state, Failed | Cancelled);
-        // The last suffix already met a different file on the NAS.
-        let used_up = settled
-            && item.conflict_index >= MAX_CONFLICTS
-            && item.last_error_kind == Some(ErrorKind::Conflict);
-        let unique = match item.local_sha256 {
-            Some(hash) if settled => {
-                unique_path(&original, &item.source_kind, &item.source_id, hash)
-            }
-            _ => None,
+        let names = if matches!(item.state, Failed | Cancelled) {
+            retry_names(item)
+        } else {
+            suffixed_names(&original, first, false)
         };
         let expected = item.clone();
         let failure = if patch.last_error_kind == Some(ErrorKind::Integrity) {
@@ -895,19 +887,8 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         };
         let result = self
             .db(move |store| {
-                let names = (first..=MAX_CONFLICTS)
-                    .filter(|_| !used_up)
-                    .map(|index| (index, &original, false))
-                    .chain(unique.iter().flat_map(|path| {
-                        (0..=MAX_CONFLICTS).map(move |index| (index, path, true))
-                    }));
-                for (index, name, renamed) in names {
-                    let Some(path) = conflict_path(name, index) else {
-                        continue;
-                    };
-                    patch.remote_path = Some(path);
-                    patch.original_remote_path = renamed.then(|| name.clone());
-                    patch.conflict_index = Some(index);
+                for name in names {
+                    name.apply(&mut patch);
                     match store.transition_guarded(&expected, Queued, patch.clone()) {
                         Ok(record) => return Ok(Some(record.state)),
                         Err(StoreError::RemotePathConflict) => {}
@@ -986,6 +967,59 @@ pub(crate) fn temp_object(device_id: Uuid, path: &RemotePath) -> Option<OwnedRem
         .ok()?;
     let object = OwnedRemoteObject::temp(device_id, id);
     (object.path() == path).then_some(object)
+}
+
+/// A remote name to try for an item, with the facts to record if it is free.
+struct Name {
+    path: RemotePath,
+    index: u32,
+    /// Set when suffixes must count from a new original name.
+    original: Option<RemotePath>,
+}
+
+impl Name {
+    fn apply(self, patch: &mut TransitionPatch) {
+        patch.remote_path = Some(self.path);
+        patch.conflict_index = Some(self.index);
+        patch.original_remote_path = self.original;
+    }
+}
+
+fn suffixed_names(original: &RemotePath, first: u32, renamed: bool) -> Vec<Name> {
+    (first..=MAX_CONFLICTS)
+        .filter_map(|index| {
+            Some(Name {
+                path: conflict_path(original, index)?,
+                index,
+                original: renamed.then(|| original.clone()),
+            })
+        })
+        .collect()
+}
+
+/// Names for a failed or cancelled item: its own and the suffixes after it, then
+/// one no other source shares. An item that failed because it ran out of names
+/// goes straight to that one, since the free-looking names hold other files.
+fn retry_names(item: &ItemRecord) -> Vec<Name> {
+    let Some(original) = item
+        .original_remote_path
+        .as_ref()
+        .or(item.remote_path.as_ref())
+    else {
+        return Vec::new();
+    };
+    let mut names = if item.last_error_kind == Some(ErrorKind::Conflict) {
+        Vec::new()
+    } else {
+        suffixed_names(original, item.conflict_index, false)
+    };
+    if let Some(unique) = item
+        .local_sha256
+        .and_then(|hash| unique_path(original, &item.source_kind, &item.source_id, hash))
+    {
+        names.extend(suffixed_names(&unique, 0, true));
+    }
+    names
 }
 
 /// The file name of a source the app copied into its own directory under `copies`.
