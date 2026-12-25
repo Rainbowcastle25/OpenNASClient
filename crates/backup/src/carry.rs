@@ -166,16 +166,9 @@ impl Account {
     /// one for the same version. An older record doesn't count: the user may have
     /// added the file again since, because its backup was deleted from the NAS.
     fn settled(&mut self, item: &ItemRecord, hash: ContentHash) -> Result<bool, StoreError> {
-        let found =
-            self.read(|store| store.find_by_source(&item.source_kind, &item.source_id, hash))?;
-        Ok(found.is_some_and(|other| {
-            let settled_at = match other.state {
-                Verified => other.verified_at,
-                Cancelled => Some(other.updated_at),
-                _ => return false,
-            };
-            other.id == item.id || settled_at >= Some(item.created_at)
-        }))
+        let found = self
+            .read(|store| store.find_repeats(&item.source_kind, &item.first_source_id(), hash))?;
+        Ok(found.iter().any(|other| settles(other, item)))
     }
 
     /// Whether another private copy of the file was backed up there.
@@ -189,6 +182,28 @@ impl Account {
         twins.retain(|twin| twin.state == Verified);
         Ok(has_twin(item, &twins, copies))
     }
+}
+
+/// Whether `other`, a record of the same file version, was settled as this same
+/// request or after it was made.
+fn settles(other: &ItemRecord, item: &ItemRecord) -> bool {
+    let settled_at = match other.state {
+        Verified => other.verified_at,
+        Cancelled => Some(other.updated_at),
+        _ => return false,
+    };
+    other.id == item.id || settled_at >= Some(item.created_at)
+}
+
+/// Whether this account already has the file, so the request isn't needed here.
+fn is_here(store: &Store, item: &ItemRecord, hash: ContentHash) -> Result<bool, StoreError> {
+    let found = store.find_repeats(&item.source_kind, &item.first_source_id(), hash)?;
+    Ok(found.iter().any(|other| {
+        !matches!(other.state, Verified | Cancelled)
+            || settles(other, item)
+            // A source ID is unique, so this one has no room for another record.
+            || other.source_id == item.source_id
+    }))
 }
 
 fn unless_damaged<R>(result: Result<R, StoreError>) -> Result<Option<R>, StoreError> {
@@ -207,7 +222,7 @@ fn select(
 ) -> Result<Selection, StoreError> {
     let mut selection = Selection::default();
     let mut accounts = Vec::new();
-    let mut newest: HashMap<(String, Option<ContentHash>), ItemRecord> = HashMap::new();
+    let mut requests = Vec::new();
     let EarlierAccounts { from, mut evidence } = earlier;
     evidence.retain(|path| !from.contains(path));
     let paths = from.into_iter().map(|path| (path, true));
@@ -224,35 +239,37 @@ fn select(
         };
         // Read them for every account, because that also finds damaged records.
         let waiting = account.read(Store::waiting_files)?;
-        for item in waiting.into_iter().filter(|_| same) {
-            // A chain of links can leave the same item behind more than once.
-            let key = (item.source_id.clone(), item.local_sha256);
-            match newest.get(&key) {
-                Some(other) if other.updated_at >= item.updated_at => {}
-                _ => drop(newest.insert(key, item)),
-            }
-        }
+        requests.extend(waiting.into_iter().filter(|_| same));
         accounts.push(account);
     }
 
-    // Failed items come last, because a copy that still moves makes them unnecessary.
-    let mut items: Vec<_> = newest.into_values().collect();
-    items.sort_by_key(|item| (item.state == Failed, item.created_at, item.id));
-    'items: for item in items {
+    // A chain of links can leave one file waiting in several accounts. It moves once.
+    // Settled requests go first, so that none of them hides a newer one.
+    let mut newest: HashMap<(String, ContentHash), ItemRecord> = HashMap::new();
+    'requests: for item in requests {
         let Some(hash) = item.local_sha256 else {
             continue;
         };
-        if item.is_replaced_version()
-            || store
-                .find_by_source(&item.source_kind, &item.source_id, hash)?
-                .is_some()
-        {
-            continue;
-        }
         for account in &mut accounts {
             if account.settled(&item, hash)? {
-                continue 'items;
+                continue 'requests;
             }
+        }
+        let key = (item.first_source_id(), hash);
+        match newest.get(&key) {
+            Some(other) if other.updated_at >= item.updated_at => {}
+            _ => drop(newest.insert(key, item)),
+        }
+    }
+
+    // Failed items come last, because a copy that still moves makes them unnecessary.
+    let mut items: Vec<_> = (newest.into_iter())
+        .map(|((_, hash), item)| (hash, item))
+        .collect();
+    items.sort_by_key(|(_, item)| (item.state == Failed, item.created_at, item.id));
+    for (hash, item) in items {
+        if item.is_replaced_version() || is_here(store, &item, hash)? {
+            continue;
         }
         if let Some(copies) = copies {
             let here = store.live_files_with_hash(hash)?;

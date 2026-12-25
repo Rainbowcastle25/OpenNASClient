@@ -134,6 +134,15 @@ fn repeats(source_id: &str) -> u32 {
 }
 
 impl ItemRecord {
+    /// The source ID without its repeat number. Every record of one local file has
+    /// this in common, in any account.
+    pub fn first_source_id(&self) -> String {
+        match split_file_source(&self.source_id) {
+            Some((root, path)) if self.source_kind == "file" => format!("{root}\0{path}"),
+            _ => self.source_id.clone(),
+        }
+    }
+
     /// The source ID for backing this same file version up once more.
     pub fn next_source_id(&self) -> Option<String> {
         let (root, path) = split_file_source(&self.source_id)?;

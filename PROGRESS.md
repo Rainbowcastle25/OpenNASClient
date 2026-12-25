@@ -552,7 +552,7 @@ Not verified: a physical phone, a real NAS, a VPN, a signed iOS build, and how i
 
 ## 2026-12-25 Bug hunt findings 4 to 8, and backing up deleted files again (Opus)
 
-Follow-up on `release/mobile-ready` (5286c14), on `fix/bug-hunt-4-8`. ADR-0014 is proposed and not reviewed yet.
+Follow-up on `release/mobile-ready` (5286c14), on `fix/bug-hunt-4-8`. Three reviews followed, recorded below. ADR-0014 is accepted.
 
 **Reproduced with a failing test before the fix**
 - A run that couldn't reach the NAS reported nothing. The count was written against a stub that returned zero, like the app did. The same tests showed that an old version of an edited file was retried on every run.
@@ -578,7 +578,7 @@ Not verified: the Swift changes (never compiled, only compared with the generate
 
 ### Review round 1 fixes (Opus)
 
-The first review of fc38de5 asked for changes. ADR-0014 stays Proposed.
+The first review of fc38de5 asked for changes.
 
 **Reproduced with a failing test before the fix**
 - Two failed private copies of one file, plus another file with that name, moved as three items instead of two. A failed copy also stayed behind when its waiting twin had lost its private file.
