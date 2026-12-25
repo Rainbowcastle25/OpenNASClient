@@ -259,14 +259,13 @@ async fn carry_over(
             engine,
             Companion { id, pin },
             Profile::companion_pin,
-            |count| async move {
-                Some(
-                    crate::dialogs::confirm(
-                        app,
-                        "Files from an earlier link",
-                        unconfirmed_message(count),
-                    )
-                    .await,
+            |count| {
+                crate::dialogs::decide(
+                    app,
+                    "Files from an earlier link",
+                    unconfirmed_message(count),
+                    UPLOAD,
+                    KEEP,
                 )
             },
         )
@@ -282,9 +281,12 @@ async fn carry_over(
     carry_notice(&relinked)
 }
 
+const UPLOAD: &str = "Upload here";
+const KEEP: &str = "Keep on device";
+
 fn unconfirmed_message(count: usize) -> String {
     format!(
-        "{} added under an earlier link. That NAS had the same ID as this one but a different certificate, so OpenNAS can't tell for sure that they are the same.\n\nDid you replace the certificate, and should the files upload here? If you are not sure, answer no. They then stay on this device and don't upload.",
+        "{} added under an earlier link. That NAS had the same ID as this one but a different certificate, so OpenNAS can't tell for sure that they are the same.\n\nIf you replaced the certificate, upload them here. If you are not sure, keep them on this device. They then don't upload.\n\nUpload the files here?",
         waiting_files(count),
     )
 }
@@ -306,7 +308,7 @@ fn carry_notice(relinked: &relink::Relinked) -> Option<String> {
         ));
     }
     if relinked.damaged {
-        notice.push("An earlier link's backup list is damaged, so files still waiting in it can't be moved over. If you added files that never finished, add them again.".into());
+        notice.push("An earlier link's backup list is damaged, so files still waiting in it may not have moved over. If you added files that never finished, add them again.".into());
     }
     if relinked.failed {
         notice.push("OpenNAS could not check whether an earlier link left files waiting. It tries again the next time you connect.".into());
