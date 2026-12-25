@@ -45,7 +45,7 @@ Cancelled    -> Queued         (explicit user re-enable only; attempt reset)
 
 A user retry is one of these, and each needs any leftover temp object deleted first:
 
-- `Engine::retry_failed`, which the apps call when the user starts a backup run. It queues every `Failed` item, except those with a pending source rescan. Automatic and background passes never call it. On Android, where each pick of a file is its own private copy, it retries one copy and leaves the others while that one is in progress or once it is verified. A backup verified before a copy was picked never stands in for it, because the NAS file may have been deleted since.
+- `Engine::retry_failed`, which the apps call when the user starts a backup run. It queues every `Failed` item, except those with a pending source rescan. Automatic and background passes never call it. On Android, where each pick of a file is its own private copy, it retries one copy and leaves the others while that one is in progress or once it is verified. A backup verified before a copy was picked never stands in for it, because the NAS file may have been deleted since. The comparison uses the phone's clock, so a clock that ran fast during the older backup can defeat it. The user's original file is never touched either way.
 - Adding the same file version again. A picked file also re-enables a `Cancelled` item. A photo library scan doesn't, because it passes over every photo.
 
 Every other transition is invalid and returns `StateError::InvalidTransition { from, to }`. `Verified` is terminal for that item. If the source changes later, the engine creates a new item and new version, and never rewrites a `Verified` record.
