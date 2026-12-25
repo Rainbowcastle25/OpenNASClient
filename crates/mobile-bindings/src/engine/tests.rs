@@ -194,6 +194,23 @@ async fn browse_validates_folder_hrefs() {
 }
 
 #[tokio::test]
+async fn browse_reaches_everything_in_a_folder_of_thousands() {
+    let dav = FakeTransport::default();
+    for index in 0..3000 {
+        dav.seed_href(format!("/dav/test/Photos/IMG_{index}.JPG"), &b"x"[..]);
+    }
+    dav.seed_href("/dav/test/Photos/Zoo/lion.jpg".into(), &b"x"[..]);
+    let session = fake_session(dav).await;
+    let listing = session
+        .browse(Some("/dav/test/Photos".into()))
+        .await
+        .unwrap();
+    assert_eq!(listing.entries.len(), 3001);
+    assert_eq!(listing.entries[0].name, "Zoo");
+    assert!(!listing.truncated);
+}
+
+#[tokio::test]
 async fn download_saves_a_listed_file_and_refuses_reserved_paths() {
     let dav = FakeTransport::default();
     dav.seed_href("/dav/test/Family/note.txt".into(), &b"abc"[..]);

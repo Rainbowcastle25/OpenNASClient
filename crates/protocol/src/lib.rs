@@ -32,6 +32,10 @@ pub mod test_util {
     }
 }
 
+/// The most entries to ask a listing for. A folder with more shows its folders
+/// first and says it is incomplete.
+pub const MAX_LISTED_ENTRIES: usize = 50_000;
+
 /// An upload source or download body, polled a chunk at a time.
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, TransportError>> + Send>>;
 
@@ -41,6 +45,7 @@ pub struct ListOutcome {
     pub skipped_invalid: usize,
     /// Repeated exact hrefs whose metadata differs from the first entry.
     pub duplicates: usize,
+    /// Some children are missing, because of the caller's limit or the size of the response.
     pub truncated: bool,
 }
 
@@ -131,6 +136,7 @@ pub trait Transport: Send + Sync {
     ) -> impl Future<Output = Result<Option<RemoteEntry>, TransportError>> + Send;
 
     /// Return up to `limit` immediate children and count invalid hrefs in the response.
+    /// If there are more, `truncated` is set and folders are kept before files.
     fn list(
         &self,
         dir: &RemotePath,
