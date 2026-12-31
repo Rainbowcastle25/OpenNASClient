@@ -7,12 +7,12 @@ use std::{
 use futures_util::future::join_all;
 use opennas_core::{
     Clock, ContentHash, ErrorKind, JitterRng, PathSegment, RemotePath, RetryPolicy, ServerConfig,
-    TrustConfig, hash_reader,
+    StreamingHasher, TrustConfig, hash_reader,
     state::BackupState::{self, *},
 };
 use opennas_protocol::{OwnedRemoteObject, Transport};
 use opennas_storage::{
-    ItemRecord, NewItem, SanitizedErrorMessage, Store, StoreError, TransitionPatch,
+    ItemRecord, NewItem, Page, SanitizedErrorMessage, Store, StoreError, TransitionPatch,
 };
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Mutex;
@@ -26,6 +26,7 @@ use crate::{
 
 pub(crate) const MAX_CONFLICTS: u32 = 100;
 pub(crate) const MAX_ATTEMPTS: u32 = 8;
+const RETRY_PAGE: u32 = 500;
 pub(crate) const LIST_LIMIT: usize = 10_000;
 
 #[derive(Debug)]
@@ -36,6 +37,22 @@ pub struct PrehashedAsset {
     pub size: u64,
     pub mtime: OffsetDateTime,
     pub hash: ContentHash,
+}
+
+enum Cleanup {
+    Done,
+    Cancelled,
+    Failed(ErrorKind),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddedFile {
+    Queued,
+    /// Not queued yet, because the NAS couldn't clean up the last attempt.
+    /// The next run the user starts tries again.
+    Waiting,
+    AlreadyBackedUp,
+    MissingFromNas,
 }
 
 #[derive(Debug, Clone)]
@@ -285,58 +302,205 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         original: RemotePath,
         obligation: Option<ItemRecord>,
     ) -> Result<ItemId, BackupError> {
-        self.db(move |store| {
-            let mut patch = TransitionPatch::new(item.created_at);
-            patch.local_sha256 = Some(hash);
-            patch.original_remote_path = Some(original.clone());
-            patch.rescan_failures = obligation.as_ref().map(|record| record.rescan_failures);
-            let existing = store.find_by_source(&item.source_kind, &item.source_id, hash)?;
-            if let Some(existing) = existing {
-                let Some(obligation) = obligation else {
-                    if let Some(locator) = item.source_locator.as_deref()
-                        && existing.source_locator.as_deref() != Some(locator)
-                    {
-                        store.refresh_source_locator(existing.id, locator)?;
+        let facts = (item.source_size, item.source_mtime);
+        // Picking a file names it. A photo scan only passes over it.
+        let picked = item.source_kind == "file";
+        let added = obligation.is_none();
+        let id = self
+            .db(move |store| {
+                let mut patch = TransitionPatch::new(item.created_at);
+                patch.local_sha256 = Some(hash);
+                patch.original_remote_path = Some(original.clone());
+                patch.rescan_failures = obligation.as_ref().map(|record| record.rescan_failures);
+                let existing = store.find_by_source(&item.source_kind, &item.source_id, hash)?;
+                if let Some(existing) = existing {
+                    let Some(obligation) = obligation else {
+                        if let Some(locator) = item.source_locator.as_deref()
+                            && existing.source_locator.as_deref() != Some(locator)
+                        {
+                            store.refresh_source_locator(existing.id, locator)?;
+                        }
+                        return Ok(Some(existing.id));
+                    };
+                    patch.refreshed_source = Some((item.source_size, item.source_mtime));
+                    // The existing item keeps the name its conflict suffixes count from.
+                    patch.original_remote_path = None;
+                    if existing.state != Failed {
+                        return Ok(store
+                            .settle_rescan(&obligation, &existing, &patch)?
+                            .then_some(existing.id));
                     }
-                    return Ok(Some(existing.id));
-                };
-                patch.refreshed_source = Some((item.source_size, item.source_mtime));
-                if existing.state != Failed {
-                    return Ok(store
-                        .settle_rescan(&obligation, &existing, &patch)?
-                        .then_some(existing.id));
+                    for name in retry_names(&existing) {
+                        name.apply(&mut patch);
+                        match store.settle_rescan(&obligation, &existing, &patch) {
+                            Ok(settled) => return Ok(settled.then_some(existing.id)),
+                            Err(StoreError::RemotePathConflict) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    return Ok(None);
                 }
-                let original = existing.original_remote_path.as_ref().unwrap_or(&original);
-                for index in existing.conflict_index..=MAX_CONFLICTS {
-                    patch.remote_path = conflict_path(original, index);
+                // iOS gives the extra files of every edited photo the same name, so a
+                // folder can run out of suffixes. A name of its own always fits.
+                let unique = unique_path(&original, &item.source_kind, &item.source_id, hash);
+                let names = (0..=MAX_CONFLICTS)
+                    .map(|index| (index, original.clone()))
+                    .chain((0..=MAX_CONFLICTS).filter_map(|index| Some((index, unique.clone()?))));
+                for (index, original) in names {
+                    patch.remote_path = conflict_path(&original, index);
                     if patch.remote_path.is_none() {
-                        break;
+                        continue;
                     }
+                    patch.original_remote_path = Some(original);
                     patch.conflict_index = Some(index);
-                    match store.settle_rescan(&obligation, &existing, &patch) {
-                        Ok(settled) => return Ok(settled.then_some(existing.id)),
+                    match store.insert_planned(&item, &patch, obligation.as_ref()) {
+                        Ok(record) => return Ok(Some(record.id)),
                         Err(StoreError::RemotePathConflict) => {}
                         Err(error) => return Err(error),
                     }
                 }
-                return Ok(None);
+                Ok(None)
+            })
+            .await?
+            .ok_or(BackupError::ConflictLimit)?;
+        if added {
+            self.requeue_added(id, facts, picked).await?;
+        }
+        Ok(id)
+    }
+
+    /// Adding a source again retries a settled item. It never touches one in progress.
+    async fn requeue_added(
+        &self,
+        id: ItemId,
+        (size, mtime): (u64, OffsetDateTime),
+        picked: bool,
+    ) -> Result<(), BackupError> {
+        let item = self.item(id).await?;
+        let retry = match item.state {
+            Failed => true,
+            Cancelled => picked,
+            _ => false,
+        };
+        if !retry {
+            return Ok(());
+        }
+        match self.clean_item_temp(&item, &CancellationToken::new()).await {
+            Ok(true) => {}
+            // The scheduler is working on it, or the next run will.
+            Ok(false) | Err(BackupError::Store(StoreError::Conflict { .. })) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        let mut patch = TransitionPatch::new(self.clock.now());
+        // The same bytes can carry a newer modification time.
+        patch.refreshed_source = Some((size, mtime));
+        match self.requeue_with_patch(&item, false, patch).await {
+            // A run the user started in the meantime queued it first.
+            Err(BackupError::Store(StoreError::Conflict { .. })) => Ok(()),
+            result => result.map(drop),
+        }
+    }
+
+    /// What adding a file led to, so the app can say so. A verified record is final,
+    /// so this only reports a NAS copy that has since been deleted or replaced.
+    pub async fn added_file(&self, id: ItemId) -> Result<AddedFile, BackupError> {
+        let item = self.item(id).await?;
+        match item.state {
+            Verified => {}
+            Failed | Cancelled => return Ok(AddedFile::Waiting),
+            _ => return Ok(AddedFile::Queued),
+        }
+        // An unreachable NAS says nothing about the copy.
+        Ok(match self.transport.stat(required_path(&item)?).await {
+            Ok(None) => AddedFile::MissingFromNas,
+            Ok(Some(entry))
+                if entry.is_dir || entry.len.is_some_and(|len| len != item.source_size) =>
+            {
+                AddedFile::MissingFromNas
             }
-            for index in 0..=MAX_CONFLICTS {
-                patch.remote_path = conflict_path(&original, index);
-                if patch.remote_path.is_none() {
-                    break;
+            _ => AddedFile::AlreadyBackedUp,
+        })
+    }
+
+    /// Whether another app-made copy of the same file is already queued or backed up.
+    async fn has_live_copy(
+        &self,
+        item: &ItemRecord,
+        copies: Option<&Path>,
+    ) -> Result<bool, BackupError> {
+        let (Some(copies), Some(hash)) = (copies, item.local_sha256) else {
+            return Ok(false);
+        };
+        let Some(name) = copied_name(&item.source_id, copies) else {
+            return Ok(false);
+        };
+        let live = self
+            .db(move |store| store.live_files_with_hash(hash))
+            .await?;
+        Ok(live.iter().any(|other| {
+            other.stands_in_for(item) && copied_name(&other.source_id, copies) == Some(name)
+        }))
+    }
+
+    /// Queues every failed item again with a fresh set of attempts. Call it only
+    /// when the user asks for a run. Returns how many were queued.
+    ///
+    /// Android copies every picked file into its own directory under `copies`, so
+    /// one file picked twice looks like two sources. Only one of them is retried.
+    pub async fn retry_failed(&self, copies: Option<&Path>) -> Result<usize, BackupError> {
+        let recovered = self.lifecycle.lock().await;
+        require_recovery(*recovered)?;
+        self.ensure_lease().await?;
+        let mut failed = Vec::new();
+        loop {
+            let page = Page {
+                limit: RETRY_PAGE,
+                offset: failed.len() as u32,
+            };
+            let items = self
+                .db(move |store| store.list_by_state(Failed, page))
+                .await?;
+            let last = items.len() < RETRY_PAGE as usize;
+            failed.extend(items);
+            if last {
+                break;
+            }
+        }
+        let mut queued = 0;
+        let mut reachable = true;
+        for item in failed {
+            // A changed source already has its own rescan.
+            if item.needs_rescan || self.has_live_copy(&item, copies).await? {
+                continue;
+            }
+            if item.temp_path.is_some() {
+                if !reachable {
+                    continue;
                 }
-                patch.conflict_index = Some(index);
-                match store.insert_planned(&item, &patch, obligation.as_ref()) {
-                    Ok(record) => return Ok(Some(record.id)),
-                    Err(StoreError::RemotePathConflict) => {}
+                match self
+                    .try_clean_item_temp(&item, &CancellationToken::new())
+                    .await
+                {
+                    Ok(Cleanup::Done) => {}
+                    Ok(Cleanup::Failed(kind)) => {
+                        // An offline NAS would otherwise cost one timeout per item.
+                        reachable = !(kind == ErrorKind::Transient || kind.pauses_queue());
+                        continue;
+                    }
+                    Ok(Cleanup::Cancelled)
+                    | Err(BackupError::Store(StoreError::Conflict { .. })) => continue,
                     Err(error) => return Err(error),
                 }
             }
-            Ok(None)
-        })
-        .await?
-        .ok_or(BackupError::ConflictLimit)
+            match self.requeue(&item, false).await {
+                Ok(_) => queued += 1,
+                Err(
+                    BackupError::ConflictLimit | BackupError::Store(StoreError::Conflict { .. }),
+                ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(queued)
     }
 
     async fn rescan_sources(&self) -> Result<(), BackupError> {
@@ -495,9 +659,11 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
     }
 
     pub(crate) async fn clean_after_failure(&self, item: &ItemRecord) -> Result<(), BackupError> {
-        self.clean_item_temp(item, &CancellationToken::new())
-            .await?;
-        Ok(())
+        match self.clean_item_temp(item, &CancellationToken::new()).await {
+            // The user queued the item again in the meantime.
+            Err(BackupError::Store(StoreError::Conflict { .. })) => Ok(()),
+            result => result.map(drop),
+        }
     }
 
     async fn cleanup_due_item_temps(&self, cancel: &CancellationToken) -> Result<(), BackupError> {
@@ -506,7 +672,11 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             if cancel.is_cancelled() {
                 break;
             }
-            self.clean_item_temp(&item, cancel).await?;
+            match self.clean_item_temp(&item, cancel).await {
+                // The user queued the item again in the meantime.
+                Err(BackupError::Store(StoreError::Conflict { .. })) => {}
+                result => drop(result?),
+            }
         }
         Ok(())
     }
@@ -534,15 +704,25 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         item: &ItemRecord,
         cancel: &CancellationToken,
     ) -> Result<bool, BackupError> {
+        let outcome = self.try_clean_item_temp(item, cancel).await?;
+        Ok(matches!(outcome, Cleanup::Done))
+    }
+
+    async fn try_clean_item_temp(
+        &self,
+        item: &ItemRecord,
+        cancel: &CancellationToken,
+    ) -> Result<Cleanup, BackupError> {
         let Some(path) = item.temp_path.as_ref() else {
-            return Ok(true);
+            return Ok(Cleanup::Done);
         };
         self.ensure_lease().await?;
         let cleanup = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Ok(false),
+            () = cancel.cancelled() => return Ok(Cleanup::Cancelled),
             cleanup = self.clean_temp(path, item.temp_etag.as_deref()) => cleanup,
         };
+        let failure = cleanup.as_ref().err().map(BackupError::kind);
         let now = self.clock.now();
         let retry_at = cleanup.err().map(|error| {
             tracing::warn!(item_id = %item.id, kind = ?error.kind(), "Scheduled the upload temp for another cleanup attempt");
@@ -551,7 +731,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         let snapshot = item.clone();
         self.db(move |store| store.record_temp_cleanup(&snapshot, now, retry_at))
             .await?;
-        Ok(retry_at.is_none())
+        Ok(failure.map_or(Cleanup::Done, Cleanup::Failed))
     }
 
     fn retry_delay(&self, attempt: u32) -> Duration {
@@ -694,6 +874,11 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             patch.last_error_kind = Some(ErrorKind::Conflict);
         }
         let first = item.conflict_index + u32::from(advance);
+        let names = if matches!(item.state, Failed | Cancelled) {
+            retry_names(item)
+        } else {
+            suffixed_names(&original, first, false)
+        };
         let expected = item.clone();
         let failure = if patch.last_error_kind == Some(ErrorKind::Integrity) {
             patch.clone()
@@ -702,12 +887,8 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         };
         let result = self
             .db(move |store| {
-                for index in first..=MAX_CONFLICTS {
-                    let Some(path) = conflict_path(&original, index) else {
-                        break;
-                    };
-                    patch.remote_path = Some(path);
-                    patch.conflict_index = Some(index);
+                for name in names {
+                    name.apply(&mut patch);
                     match store.transition_guarded(&expected, Queued, patch.clone()) {
                         Ok(record) => return Ok(Some(record.state)),
                         Err(StoreError::RemotePathConflict) => {}
@@ -720,7 +901,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         if let Some(state) = result {
             return Ok(state);
         }
-        if item.state == Failed {
+        if matches!(item.state, Failed | Cancelled) {
             return Err(BackupError::ConflictLimit);
         }
         self.change(item, Failed, failure).await?;
@@ -786,6 +967,94 @@ pub(crate) fn temp_object(device_id: Uuid, path: &RemotePath) -> Option<OwnedRem
         .ok()?;
     let object = OwnedRemoteObject::temp(device_id, id);
     (object.path() == path).then_some(object)
+}
+
+/// A remote name to try for an item, with the facts to record if it is free.
+struct Name {
+    path: RemotePath,
+    index: u32,
+    /// Set when suffixes must count from a new original name.
+    original: Option<RemotePath>,
+}
+
+impl Name {
+    fn apply(self, patch: &mut TransitionPatch) {
+        patch.remote_path = Some(self.path);
+        patch.conflict_index = Some(self.index);
+        patch.original_remote_path = self.original;
+    }
+}
+
+fn suffixed_names(original: &RemotePath, first: u32, renamed: bool) -> Vec<Name> {
+    (first..=MAX_CONFLICTS)
+        .filter_map(|index| {
+            Some(Name {
+                path: conflict_path(original, index)?,
+                index,
+                original: renamed.then(|| original.clone()),
+            })
+        })
+        .collect()
+}
+
+/// Names for a failed or cancelled item: its own and the suffixes after it, then
+/// one no other source shares. An item that failed because it ran out of names
+/// goes straight to that one, since the free-looking names hold other files.
+fn retry_names(item: &ItemRecord) -> Vec<Name> {
+    let Some(original) = item
+        .original_remote_path
+        .as_ref()
+        .or(item.remote_path.as_ref())
+    else {
+        return Vec::new();
+    };
+    let mut names = if item.last_error_kind == Some(ErrorKind::Conflict) {
+        Vec::new()
+    } else {
+        suffixed_names(original, item.conflict_index, false)
+    };
+    if let Some(unique) = item
+        .local_sha256
+        .and_then(|hash| unique_path(original, &item.source_kind, &item.source_id, hash))
+    {
+        names.extend(suffixed_names(&unique, 0, true));
+    }
+    names
+}
+
+/// The file name of a source the app copied into its own directory under `copies`.
+fn copied_name<'a>(source_id: &'a str, copies: &Path) -> Option<&'a str> {
+    let (root, name) = source_id.split_once('\0')?;
+    (Path::new(root).parent() == Some(copies)).then_some(name)
+}
+
+/// A name no other source or version shares: the original stem plus a short
+/// digest of the source and its content.
+fn unique_path(
+    original: &RemotePath,
+    source_kind: &str,
+    source_id: &str,
+    hash: ContentHash,
+) -> Option<RemotePath> {
+    let mut digest = StreamingHasher::new();
+    for part in [source_kind, source_id, &hash.to_string()] {
+        digest.update(part.as_bytes());
+        digest.update(b"\0");
+    }
+    let digest = digest.finalize().0.to_string();
+    let tag = &digest[..16];
+    let name = original.file_name().as_str();
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.len() <= 16 => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    // Leave room for a conflict suffix as well.
+    let stem = &stem[..stem.floor_char_boundary(200)];
+    let segment = PathSegment::parse(&format!("{stem}-{tag}{ext}")).ok()?;
+    match original.parent() {
+        Some(parent) => parent.join(&segment).ok(),
+        None => RemotePath::parse(segment.as_str()).ok(),
+    }
 }
 
 pub(crate) fn conflict_path(original: &RemotePath, index: u32) -> Option<RemotePath> {

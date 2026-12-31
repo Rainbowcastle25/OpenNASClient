@@ -114,6 +114,8 @@ fn relative_segments(path: &Path) -> Result<Vec<PathSegment>, BackupError> {
     Ok(parts)
 }
 
+/// Opens a directory the user or the app selected, refusing symlinks on the way.
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn open_root(path: &Path) -> io::Result<Dir> {
     if !path.is_absolute() {
         return Err(ErrorKind::InvalidInput.into());
@@ -133,6 +135,27 @@ pub(crate) fn open_root(path: &Path) -> io::Result<Dir> {
         dir = open_directory(&dir, name, false)?;
     }
     Ok(dir)
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn open_root(path: &Path) -> io::Result<Dir> {
+    open_container_root(path)
+}
+
+/// Opens a directory inside the app's own container. The iOS sandbox denies
+/// opening the directories above the container, so this can't walk down from
+/// `/`. Only the app can write inside it. The last component can't be a symlink.
+#[cfg(any(target_os = "ios", all(test, target_os = "linux")))]
+fn open_container_root(path: &Path) -> io::Result<Dir> {
+    let (true, Some(parent), Some(name)) = (path.is_absolute(), path.parent(), path.file_name())
+    else {
+        return Err(ErrorKind::InvalidInput.into());
+    };
+    open_directory(
+        &Dir::open_ambient_dir(parent, ambient_authority())?,
+        name,
+        false,
+    )
 }
 
 pub(crate) fn parent_and_name(
@@ -178,4 +201,38 @@ pub(crate) fn open_regular(dir: &Dir, name: &Path) -> io::Result<cap_std::fs::Fi
         return Err(ErrorKind::InvalidInput.into());
     }
     Ok(file)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+
+    #[test]
+    fn container_root_needs_no_access_above_its_parent_and_refuses_a_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        // Like the iOS sandbox: the outer directory can be passed through but not read.
+        let outer = temp.path().join("outer");
+        let folder = outer.join("container").join("opened");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("inside"), b"x").unwrap();
+        symlink(&folder, outer.join("container").join("link")).unwrap();
+        fs::set_permissions(&outer, fs::Permissions::from_mode(0o111)).unwrap();
+
+        let opened = open_container_root(&folder);
+        let linked = open_container_root(&outer.join("container").join("link"));
+        fs::set_permissions(&outer, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            opened
+                .unwrap()
+                .symlink_metadata("inside")
+                .unwrap()
+                .is_file()
+        );
+        assert_eq!(linked.unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert!(open_container_root(Path::new("relative")).is_err());
+        assert!(open_container_root(Path::new("/")).is_err());
+    }
 }

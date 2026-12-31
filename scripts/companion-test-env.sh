@@ -41,6 +41,13 @@ build() {
 down() {
     if "$engine" container inspect "$name" >/dev/null 2>&1; then
         "$engine" stop "$name"
+        # --rm finishes in the background, and the name stays taken until it does.
+        for _ in {1..150}; do
+            "$engine" container inspect "$name" >/dev/null 2>&1 || return 0
+            sleep 0.2
+        done
+        printf 'The previous companion fixture is still being removed\n' >&2
+        return 1
     fi
 }
 
@@ -82,6 +89,11 @@ start() {
             --mount type=tmpfs,dst=/state,tmpfs-size=4m,tmpfs-mode=0750,U,nosuid,nodev,noexec
         )
     fi
+    # An existing folder shared read-only, as docs/development/companion.md recommends.
+    mkdir -p "$test_dir/existing"
+    printf 'A file that was already on the NAS\n' > "$test_dir/existing/note.txt"
+    chmod -R a+rX "$test_dir/existing"
+    mounts+=(--volume "$test_dir/existing:/data/Existing:ro")
     down
     started_at="$(date -u +%FT%T.%NZ)"
     # Require both the Rust listener and Apache's real, verified TLS handshake.
@@ -123,7 +135,7 @@ test_suite() {
     export OPENNAS_TEST_COMPANION_ADMIN_PASSWORD=opennas-gate-p-test-password
 
     up
-    run_tests --test gate_p_pairing --test gate_p_large_upload --test webdav_transport
+    run_tests --test gate_p_pairing --test gate_p_phone --test gate_p_large_upload --test webdav_transport
     build "$expiry_image" --target test-ttl
     start "$expiry_image"
     run_tests --test gate_p_expiry

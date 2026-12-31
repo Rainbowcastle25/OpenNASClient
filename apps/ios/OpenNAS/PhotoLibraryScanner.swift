@@ -45,6 +45,9 @@ struct PhotoLibraryScanner {
                 try await enqueue(resource, digest)
             } catch FfiError.Operation(kind: .invalidInput, message: _) {
                 unreadable += 1
+            } catch FfiError.Operation(kind: .conflict, message: _) {
+                // One photo without a free name must not end the scan for the rest.
+                unreadable += 1
             }
         }
         return unreadable

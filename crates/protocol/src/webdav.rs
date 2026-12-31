@@ -1,12 +1,16 @@
-use std::{collections::HashMap, fmt, time::Duration};
+use std::{collections::HashMap, fmt, pin::pin, time::Duration};
 
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use opennas_core::{Credentials, ErrorKind, RemotePath, ServerConfig};
 use percent_encoding::percent_decode_str;
 use reqwest::{
     Body, Client, Method, RequestBuilder, Response, StatusCode,
     header::{self, HeaderMap, HeaderName},
     redirect, retry,
+};
+use tokio::{
+    sync::watch,
+    time::{sleep, timeout},
 };
 use url::Url;
 
@@ -20,9 +24,26 @@ use crate::{
 
 const PROP_QUERY: &str = r#"<propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/><getetag/><getlastmodified/></prop></propfind>"#;
 
+/// How long a request may make no progress.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    /// Without a byte moving in either direction.
+    idle: Duration,
+    /// From the last uploaded byte to the response. The NAS may still be writing to disk.
+    response: Duration,
+}
+
+const LIMITS: Limits = Limits {
+    idle: Duration::from_secs(60),
+    response: Duration::from_secs(300),
+};
+
 #[derive(Clone)]
 pub struct WebDavTransport {
     client: Client,
+    /// Has no read timeout, because reqwest would apply it to the whole upload.
+    upload_client: Client,
+    limits: Limits,
     base: Url,
     credentials: Credentials,
 }
@@ -36,33 +57,79 @@ impl fmt::Debug for WebDavTransport {
 }
 
 impl WebDavTransport {
-    pub fn new(mut config: ServerConfig, credentials: Credentials) -> Result<Self, TransportError> {
+    pub fn new(config: ServerConfig, credentials: Credentials) -> Result<Self, TransportError> {
+        Self::with_limits(config, credentials, LIMITS)
+    }
+
+    fn with_limits(
+        mut config: ServerConfig,
+        credentials: Credentials,
+        limits: Limits,
+    ) -> Result<Self, TransportError> {
         config.validate().map_err(|_| {
             TransportError::new(ErrorKind::InvalidInput, "Invalid WebDAV server URL")
         })?;
-        let client = Client::builder()
-            .use_preconfigured_tls(tls::client_config(config.trust)?)
-            .https_only(true)
-            .no_proxy()
-            .redirect(redirect::Policy::none())
-            .retry(retry::never())
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(60))
+        let tls = tls::client_config(config.trust)?;
+        let builder = || {
+            Client::builder()
+                .use_preconfigured_tls(tls.clone())
+                .https_only(true)
+                .no_proxy()
+                .redirect(redirect::Policy::none())
+                .retry(retry::never())
+                .connect_timeout(Duration::from_secs(10))
+        };
+        let client = builder()
+            .read_timeout(limits.idle)
             .build()
             .map_err(TransportError::request)?;
+        let upload_client = builder().build().map_err(TransportError::request)?;
 
         Ok(Self {
             client,
+            upload_client,
+            limits,
             base: config.base_url,
             credentials,
         })
     }
 
     fn request(&self, method: Method, url: Url) -> RequestBuilder {
-        self.client.request(method, url).basic_auth(
+        self.authorize(self.client.request(method, url))
+    }
+
+    fn authorize(&self, request: RequestBuilder) -> RequestBuilder {
+        request.basic_auth(
             &self.credentials.username,
             Some(self.credentials.password.expose()),
         )
+    }
+
+    /// Sends an upload for as long as its body keeps moving, then waits a
+    /// bounded time for the answer.
+    async fn send_upload(
+        &self,
+        request: RequestBuilder,
+        body: ByteStream,
+    ) -> Result<Response, TransportError> {
+        // The sender lives in the body, so the channel closes when the client
+        // has taken the last chunk or given up on the rest.
+        let (moved, mut progress) = watch::channel(());
+        let body = body.inspect(move |_| {
+            moved.send_replace(());
+        });
+        let mut response = pin!(send(request.body(Body::wrap_stream(body))));
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut response => return result,
+                moved = progress.changed() => if moved.is_err() { break },
+                () = sleep(self.limits.idle) => return Err(TransportError::upload_stalled()),
+            }
+        }
+        timeout(self.limits.response, response)
+            .await
+            .unwrap_or_else(|_| Err(TransportError::upload_stalled()))
     }
 
     fn extension(&self, method: &[u8], url: Url) -> Result<RequestBuilder, TransportError> {
@@ -274,13 +341,14 @@ impl Transport for WebDavTransport {
         len: u64,
         PutCondition::IfNoneMatch: PutCondition,
     ) -> Result<PutOutcome, TransportError> {
-        let response = send(
-            self.request(Method::PUT, path.to_url(&self.base))
-                .header(header::CONTENT_LENGTH, len)
-                .header(header::IF_NONE_MATCH, "*")
-                .body(Body::wrap_stream(body)),
-        )
-        .await?;
+        let request = self
+            .authorize(
+                self.upload_client
+                    .request(Method::PUT, path.to_url(&self.base)),
+            )
+            .header(header::CONTENT_LENGTH, len)
+            .header(header::IF_NONE_MATCH, "*");
+        let response = self.send_upload(request, body).await?;
         match response.status() {
             StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => Ok(PutOutcome {
                 etag: header_text(response.headers(), header::ETAG).and_then(parse_etag),
@@ -472,6 +540,10 @@ fn parse_listing(
     outcome.entries.truncate(limit);
     Ok(outcome)
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod upload_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

@@ -1,0 +1,124 @@
+# Archives the iPhone and iPad app, signs it and uploads it to TestFlight with the
+# App Store Connect API key in the protected `ios-beta` environment. This is the
+# same pipeline and the same four secrets as Enzign Archive. Signing is
+# cloud-managed: Xcode creates the distribution certificate and App Store profile
+# through the API key, so no .p12 or profile is stored. See docs/release/testflight.md.
+name: iOS release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  testflight:
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-26
+    timeout-minutes: 60
+    environment: ios-beta
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - name: Check the signing secrets
+        env:
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          for name in ASC_PRIVATE_KEY ASC_KEY_ID ASC_ISSUER_ID APPLE_TEAM_ID; do
+            [ -n "${!name}" ] || { echo "::error::$name is not set in the ios-beta environment"; exit 1; }
+          done
+
+      # No caches: a signing job should only run code from this commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - run: brew install xcodegen
+
+      - name: Archive (Release, unsigned)
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          # TestFlight needs a higher build number for every upload; run numbers only grow.
+          # A v1.2.3 tag sets the version; otherwise the project's MARKETING_VERSION stays.
+          version=''
+          if [ "$REF_TYPE" = tag ]; then
+            version="${REF_NAME#v}"
+            [[ "$version" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || { echo "::error::tag $REF_NAME is not v1, v1.2 or v1.2.3"; exit 1; }
+          fi
+          scripts/archive-ios.sh "$RUN_NUMBER" "$version"
+
+      - name: Sign and upload to TestFlight
+        env:
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -o pipefail
+          # The key exists only for this step, after every build step has run.
+          key="$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$ASC_PRIVATE_KEY" > "$key")
+          grep -q 'BEGIN PRIVATE KEY' "$key" || { echo "::error::ASC_PRIVATE_KEY is not the .p8 file's text"; exit 1; }
+          options="$RUNNER_TEMP/ExportOptions.plist"
+          cat > "$options" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>$APPLE_TEAM_ID</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>uploadSymbols</key><true/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict>
+          </plist>
+          EOF
+          log=target/ios-release/export.log
+          xcodebuild -exportArchive \
+            -archivePath target/ios-release/OpenNAS.xcarchive \
+            -exportOptionsPlist "$options" \
+            -exportPath target/ios-release/export \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$key" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            | tee "$log" | grep -E '(error|EXPORT|Upload|upload)' || true
+          # xcodebuild prints its arguments. GitHub masks secrets in job logs but not in artifacts.
+          LC_ALL=C sed -i '' -e "s/$ASC_KEY_ID/[key id]/g" -e "s/$ASC_ISSUER_ID/[issuer id]/g" -e "s/$APPLE_TEAM_ID/[team id]/g" "$log" || { rm -f "$log"; exit 1; }
+          grep -q 'EXPORT SUCCEEDED' "$log" || {
+            if grep -qiE 'cloud.?managed|certificate|not authorized|permission|role' "$log"; then
+              echo "::error::Cloud signing failed. The App Store Connect API key needs the Admin role."
+            fi
+            exit 1
+          }
+          echo "Uploaded build $GITHUB_RUN_NUMBER. It appears in TestFlight after Apple processes it." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the API key
+        if: always()
+        run: rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP/ExportOptions.plist"
+
+      - name: Keep logs for debugging
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-release-logs
+          path: |
+            target/ios-release/archive.log
+            target/ios-release/export.log
+          retention-days: 3
+          if-no-files-found: ignore

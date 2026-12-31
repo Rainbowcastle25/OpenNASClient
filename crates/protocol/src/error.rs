@@ -55,6 +55,13 @@ impl TransportError {
         Self::new(ErrorKind::Permanent, "Could not read the upload source")
     }
 
+    pub(crate) fn upload_stalled() -> Self {
+        Self::new(
+            ErrorKind::Transient,
+            "The NAS stopped responding during the upload",
+        )
+    }
+
     pub(crate) fn invalid_href() -> Self {
         Self::new(ErrorKind::InvalidInput, "Invalid WebDAV resource href")
     }

@@ -16,6 +16,8 @@ enum SharedConfiguration {
 
 struct NASDestination: Codable, Equatable, Sendable {
     let endpoint: URL
+    /// SHA-256 of the companion certificate from its pairing link. Nil means iOS checks the certificate.
+    let pinnedSHA256: String?
     private static let deviceLabel = "iOS"
 
     init(_ address: String) throws {
@@ -29,19 +31,26 @@ struct NASDestination: Codable, Equatable, Sendable {
         if !parts.percentEncodedPath.hasSuffix("/") { parts.percentEncodedPath += "/" }
         guard let url = parts.url else { throw AppIssue.invalidServer }
         endpoint = url
+        pinnedSHA256 = nil
     }
 
-    init(validatedAddress: String) throws {
+    init(validatedAddress: String, pinnedSHA256: String? = nil) throws {
         guard let url = URL(string: validatedAddress) else { throw AppIssue.invalidServer }
         endpoint = url
+        self.pinnedSHA256 = pinnedSHA256
     }
 
     var config: FfiServerConfig {
-        Self.config(endpoint.absoluteString)
+        Self.config(endpoint.absoluteString, pinnedSHA256: pinnedSHA256)
     }
 
-    static func config(_ address: String) -> FfiServerConfig {
-        FfiServerConfig(baseUrl: address, trust: .systemRoots, deviceLabel: deviceLabel)
+    /// iOS runs background uploads itself and can't check a pin, so a linked NAS gets none (ADR-0013).
+    var allowsBackgroundUploads: Bool { pinnedSHA256 == nil }
+
+    static func config(_ address: String, pinnedSHA256: String? = nil) -> FfiServerConfig {
+        // Rust rejects a damaged pin. Never fall back to system trust.
+        let trust: FfiTrustConfig = pinnedSHA256.map { .pinnedLeafSha256(sha256Hex: $0) } ?? .systemRoots
+        return FfiServerConfig(baseUrl: address, trust: trust, deviceLabel: deviceLabel)
     }
 }
 
@@ -49,11 +58,13 @@ struct NASAccount: Codable, Equatable, Sendable {
     let id: String
     let destination: NASDestination
 
-    init(address: String, username: String) throws {
-        let config = NASDestination.config(address.trimmingCharacters(in: .whitespacesAndNewlines))
+    init(address: String, username: String, pinnedSHA256: String? = nil) throws {
+        let config = NASDestination.config(
+            address.trimmingCharacters(in: .whitespacesAndNewlines), pinnedSHA256: pinnedSHA256
+        )
         let profile = try identifyNasAccount(config: config, username: username)
         id = profile.id
-        destination = try NASDestination(validatedAddress: profile.baseUrl)
+        destination = try NASDestination(validatedAddress: profile.baseUrl, pinnedSHA256: pinnedSHA256)
     }
 
     static func isValidID(_ id: String) -> Bool {

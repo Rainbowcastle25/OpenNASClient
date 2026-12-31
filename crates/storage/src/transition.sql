@@ -24,12 +24,16 @@ UPDATE items SET
     cleanup_failures = CASE WHEN :to = 'queued' THEN 0 ELSE cleanup_failures END,
     local_sha256 = coalesce(local_sha256, :local_sha256),
     remote_path = CASE WHEN :to = 'queued' THEN coalesce(:remote_path, remote_path) ELSE remote_path END,
-    original_remote_path = CASE WHEN :to = 'queued' THEN coalesce(original_remote_path, :original_remote_path, :remote_path) ELSE original_remote_path END,
+    original_remote_path = CASE
+        -- A retried item can run out of suffixes and get a name of its own.
+        WHEN :to = 'queued' AND :from IN ('failed', 'cancelled') AND :original_remote_path IS NOT NULL
+            THEN :original_remote_path
+        WHEN :to = 'queued' THEN coalesce(original_remote_path, :original_remote_path, :remote_path) ELSE original_remote_path END,
     conflict_index = CASE WHEN :to = 'queued' THEN coalesce(:conflict_index, conflict_index) ELSE conflict_index END,
     executor = CASE :to WHEN 'queued' THEN NULL WHEN 'transferring' THEN :executor ELSE executor END,
     attempt = CASE
         WHEN :charge_integrity_attempt THEN attempt + 1
-        WHEN :to = 'queued' AND :from = 'failed' THEN 0
+        WHEN :to = 'queued' AND :from IN ('failed', 'cancelled') THEN 0
         WHEN :to = 'queued' AND (
             (:from = 'verifying' AND quarantine_intent_path IS NULL AND :last_error_kind IS NOT 'conflict') OR (
                 :from = 'interrupted' AND last_error_kind NOT IN ('auth_required', 'storage_full', 'conflict', 'cancelled')

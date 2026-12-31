@@ -62,6 +62,8 @@ pub enum Fault {
     LoseMoveResponse,
     BlockMoveResponse(Arc<Gate>),
     BlockStatResponse(Arc<Gate>),
+    /// End the download early while still announcing the full length.
+    TruncateBody,
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +141,12 @@ impl FakeTransport {
             parent = dir;
         }
         state.objects.insert(href, Object::File(bytes.into()));
+    }
+
+    /// Someone deleted the object on the NAS.
+    pub fn remove(&self, path: &RemotePath) {
+        let href = self.href(path);
+        self.state.lock().unwrap().objects.remove(&href);
     }
 
     pub fn bytes(&self, path: &RemotePath) -> Option<Bytes> {
@@ -356,13 +364,16 @@ impl Transport for FakeTransport {
         entry: &RemoteEntry,
     ) -> Result<(RemoteEntry, ByteStream), TransportError> {
         let href = entry.raw_href();
-        self.operation(Operation::Get, href, None).await?;
+        let fault = self.operation(Operation::Get, href, None).await?;
         let state = self.state.lock().unwrap();
         let Some(Object::File(bytes)) = state.objects.get(href) else {
             return Err(error(ErrorKind::Permanent, Some(404)));
         };
         let entry = self.entry(href, &Object::File(bytes.clone()))?;
-        let body = bytes.clone();
+        let mut body = bytes.clone();
+        if matches!(fault, Some(Fault::TruncateBody)) {
+            body.truncate(body.len() / 2);
+        }
         let chunks = stream::iter(
             (0..body.len())
                 .step_by(3)
