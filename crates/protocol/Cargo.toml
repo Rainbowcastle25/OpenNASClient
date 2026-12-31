@@ -17,7 +17,7 @@ httpdate.workspace = true
 mime = "0.3"
 opennas-core = { path = "../core" }
 percent-encoding.workspace = true
-quick-xml.workspace = true
+quick-xml = { workspace = true, features = ["async-tokio"] }
 reqwest = { workspace = true, features = ["json"] }
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
@@ -27,7 +27,8 @@ serde_json = "1.0.157"
 subtle.workspace = true
 thiserror.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true

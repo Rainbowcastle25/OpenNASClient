@@ -10,16 +10,18 @@ use opennas_core::{
     StreamingHasher, TrustConfig, hash_reader,
     state::BackupState::{self, *},
 };
-use opennas_protocol::{OwnedRemoteObject, Transport};
+use opennas_protocol::{MAX_LISTED_ENTRIES, OwnedRemoteObject, Transport};
 use opennas_storage::{
     ItemRecord, NewItem, Page, SanitizedErrorMessage, Store, StoreError, TransitionPatch,
+    split_file_source,
 };
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::{
-    BackupError, CancellationToken, ItemId, RecoveryReport, RunSummary, StatusSnapshot, blocking,
+    BackupError, CancellationToken, ItemId, RecoveryReport, RunSummary, StatusSnapshot, Unfinished,
+    blocking,
     local::{CHUNK_SIZE, LocalSource, SourceFacts},
     transfer::Destination,
 };
@@ -27,7 +29,6 @@ use crate::{
 pub(crate) const MAX_CONFLICTS: u32 = 100;
 pub(crate) const MAX_ATTEMPTS: u32 = 8;
 const RETRY_PAGE: u32 = 500;
-pub(crate) const LIST_LIMIT: usize = 10_000;
 
 #[derive(Debug)]
 pub struct PrehashedAsset {
@@ -52,7 +53,10 @@ pub enum AddedFile {
     /// The next run the user starts tries again.
     Waiting,
     AlreadyBackedUp,
-    MissingFromNas,
+    /// The NAS now has something else under that name.
+    ReplacedOnNas,
+    /// Backed up before, but the NAS couldn't say whether it still has the copy.
+    Unchecked,
 }
 
 #[derive(Debug, Clone)]
@@ -306,55 +310,36 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         // Picking a file names it. A photo scan only passes over it.
         let picked = item.source_kind == "file";
         let added = obligation.is_none();
+        let (planned, name) = (item.clone(), original.clone());
         let id = self
             .db(move |store| {
+                let existing =
+                    store.find_latest_by_source(&item.source_kind, &item.source_id, hash)?;
+                let Some(existing) = existing else {
+                    return insert_new(store, &item, hash, &original, obligation.as_ref());
+                };
+                let Some(obligation) = obligation else {
+                    if let Some(locator) = item.source_locator.as_deref()
+                        && existing.source_locator.as_deref() != Some(locator)
+                    {
+                        store.refresh_source_locator(existing.id, locator)?;
+                    }
+                    return Ok(Some(existing.id));
+                };
                 let mut patch = TransitionPatch::new(item.created_at);
                 patch.local_sha256 = Some(hash);
-                patch.original_remote_path = Some(original.clone());
-                patch.rescan_failures = obligation.as_ref().map(|record| record.rescan_failures);
-                let existing = store.find_by_source(&item.source_kind, &item.source_id, hash)?;
-                if let Some(existing) = existing {
-                    let Some(obligation) = obligation else {
-                        if let Some(locator) = item.source_locator.as_deref()
-                            && existing.source_locator.as_deref() != Some(locator)
-                        {
-                            store.refresh_source_locator(existing.id, locator)?;
-                        }
-                        return Ok(Some(existing.id));
-                    };
-                    patch.refreshed_source = Some((item.source_size, item.source_mtime));
-                    // The existing item keeps the name its conflict suffixes count from.
-                    patch.original_remote_path = None;
-                    if existing.state != Failed {
-                        return Ok(store
-                            .settle_rescan(&obligation, &existing, &patch)?
-                            .then_some(existing.id));
-                    }
-                    for name in retry_names(&existing) {
-                        name.apply(&mut patch);
-                        match store.settle_rescan(&obligation, &existing, &patch) {
-                            Ok(settled) => return Ok(settled.then_some(existing.id)),
-                            Err(StoreError::RemotePathConflict) => {}
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    return Ok(None);
+                patch.rescan_failures = Some(obligation.rescan_failures);
+                patch.refreshed_source = Some((item.source_size, item.source_mtime));
+                // The existing item keeps the name its conflict suffixes count from.
+                if existing.state != Failed {
+                    return Ok(store
+                        .settle_rescan(&obligation, &existing, &patch)?
+                        .then_some(existing.id));
                 }
-                // iOS gives the extra files of every edited photo the same name, so a
-                // folder can run out of suffixes. A name of its own always fits.
-                let unique = unique_path(&original, &item.source_kind, &item.source_id, hash);
-                let names = (0..=MAX_CONFLICTS)
-                    .map(|index| (index, original.clone()))
-                    .chain((0..=MAX_CONFLICTS).filter_map(|index| Some((index, unique.clone()?))));
-                for (index, original) in names {
-                    patch.remote_path = conflict_path(&original, index);
-                    if patch.remote_path.is_none() {
-                        continue;
-                    }
-                    patch.original_remote_path = Some(original);
-                    patch.conflict_index = Some(index);
-                    match store.insert_planned(&item, &patch, obligation.as_ref()) {
-                        Ok(record) => return Ok(Some(record.id)),
+                for name in retry_names(&existing) {
+                    name.apply(&mut patch);
+                    match store.settle_rescan(&obligation, &existing, &patch) {
+                        Ok(settled) => return Ok(settled.then_some(existing.id)),
                         Err(StoreError::RemotePathConflict) => {}
                         Err(error) => return Err(error),
                     }
@@ -363,10 +348,46 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             })
             .await?
             .ok_or(BackupError::ConflictLimit)?;
-        if added {
-            self.requeue_added(id, facts, picked).await?;
+        if !added {
+            return Ok(id);
         }
+        if picked && self.is_gone_from_nas(id).await? {
+            return self.add_again(id, planned, hash, name).await;
+        }
+        self.requeue_added(id, facts, picked).await?;
         Ok(id)
+    }
+
+    /// Whether a verified backup is no longer on the NAS. Only a clear "not found"
+    /// counts. An error of any kind says nothing about the file.
+    async fn is_gone_from_nas(&self, id: ItemId) -> Result<bool, BackupError> {
+        let item = self.item(id).await?;
+        Ok(item.state == Verified
+            && matches!(self.transport.stat(required_path(&item)?).await, Ok(None)))
+    }
+
+    /// Queues a file whose verified backup was deleted from the NAS. The verified
+    /// record is final, so this makes a new one.
+    async fn add_again(
+        &self,
+        verified: ItemId,
+        mut item: NewItem,
+        hash: ContentHash,
+        original: RemotePath,
+    ) -> Result<ItemId, BackupError> {
+        self.db(move |store| {
+            let latest = store
+                .find_latest_by_source(&item.source_kind, &item.source_id, hash)?
+                .ok_or(StoreError::Corrupt)?;
+            // The user added it twice at once, and the other call came first.
+            if latest.id != verified {
+                return Ok(Some(latest.id));
+            }
+            item.source_id = latest.next_source_id().ok_or(StoreError::Corrupt)?;
+            insert_new(store, &item, hash, &original, None)
+        })
+        .await?
+        .ok_or(BackupError::ConflictLimit)
     }
 
     /// Adding a source again retries a settled item. It never touches one in progress.
@@ -401,8 +422,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         }
     }
 
-    /// What adding a file led to, so the app can say so. A verified record is final,
-    /// so this only reports a NAS copy that has since been deleted or replaced.
+    /// What adding a file led to, so the app can say so.
     pub async fn added_file(&self, id: ItemId) -> Result<AddedFile, BackupError> {
         let item = self.item(id).await?;
         match item.state {
@@ -410,15 +430,15 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             Failed | Cancelled => return Ok(AddedFile::Waiting),
             _ => return Ok(AddedFile::Queued),
         }
-        // An unreachable NAS says nothing about the copy.
         Ok(match self.transport.stat(required_path(&item)?).await {
-            Ok(None) => AddedFile::MissingFromNas,
             Ok(Some(entry))
                 if entry.is_dir || entry.len.is_some_and(|len| len != item.source_size) =>
             {
-                AddedFile::MissingFromNas
+                AddedFile::ReplacedOnNas
             }
-            _ => AddedFile::AlreadyBackedUp,
+            Ok(Some(_)) => AddedFile::AlreadyBackedUp,
+            // Adding a missing file queues it, so here the NAS changed its answer.
+            Ok(None) | Err(_) => AddedFile::Unchecked,
         })
     }
 
@@ -431,15 +451,10 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         let (Some(copies), Some(hash)) = (copies, item.local_sha256) else {
             return Ok(false);
         };
-        let Some(name) = copied_name(&item.source_id, copies) else {
-            return Ok(false);
-        };
         let live = self
             .db(move |store| store.live_files_with_hash(hash))
             .await?;
-        Ok(live.iter().any(|other| {
-            other.stands_in_for(item) && copied_name(&other.source_id, copies) == Some(name)
-        }))
+        Ok(has_twin(item, &live, copies))
     }
 
     /// Queues every failed item again with a fresh set of attempts. Call it only
@@ -469,8 +484,11 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
         let mut queued = 0;
         let mut reachable = true;
         for item in failed {
-            // A changed source already has its own rescan.
-            if item.needs_rescan || self.has_live_copy(&item, copies).await? {
+            // A changed source has its own rescan, before or after its newer version.
+            if item.needs_rescan
+                || item.is_replaced_version()
+                || self.has_live_copy(&item, copies).await?
+            {
                 continue;
             }
             if item.temp_path.is_some() {
@@ -535,6 +553,43 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             Ok(StatusSnapshot {
                 counts_by_state: store.counts_by_state()?,
                 paused_reason: store.paused_reason()?,
+            })
+        })
+        .await
+    }
+
+    /// Counts the files without a verified backup, so a run that left some behind
+    /// can say so. `copies` is where the app keeps its private copies, as in
+    /// [`Self::retry_failed`]: a copy that another one stands in for isn't counted.
+    pub async fn unfinished(&self, copies: Option<&Path>) -> Result<Unfinished, BackupError> {
+        self.ensure_lease().await?;
+        let copies = copies.map(Path::to_owned);
+        self.db(move |store| {
+            let counts = store.counts_by_state()?;
+            let count = |state| counts.get(&state).copied().unwrap_or(0);
+            let twins = if copies.is_some() && count(Failed) > 0 {
+                store.live_twins_of_failed()?
+            } else {
+                Vec::new()
+            };
+            let failed = store
+                .failed_items()?
+                .iter()
+                .filter(|item| {
+                    !item.is_replaced_version()
+                        && !copies
+                            .as_deref()
+                            .is_some_and(|copies| has_twin(item, &twins, copies))
+                })
+                .count() as u64;
+            let waiting: u64 = BackupState::ALL
+                .into_iter()
+                .filter(|state| !matches!(state, Verified | Failed | Cancelled))
+                .map(count)
+                .sum();
+            Ok(Unfinished {
+                total: waiting + failed,
+                alerts: store.count_stopped()? + failed,
             })
         })
         .await
@@ -632,7 +687,7 @@ impl<T: Transport, C: Clock, J: JitterRng> Engine<T, C, J> {
             return Ok(0);
         }
         let mut removed = 0;
-        for entry in self.transport.list(&dir, LIST_LIMIT).await?.entries {
+        for entry in self.transport.list(&dir, MAX_LISTED_ENTRIES).await?.entries {
             if entry.is_dir
                 || entry.path.parent().as_ref() != Some(&dir)
                 || temp_object(self.device_id, &entry.path).is_none()
@@ -970,7 +1025,7 @@ pub(crate) fn temp_object(device_id: Uuid, path: &RemotePath) -> Option<OwnedRem
 }
 
 /// A remote name to try for an item, with the facts to record if it is free.
-struct Name {
+pub(crate) struct Name {
     path: RemotePath,
     index: u32,
     /// Set when suffixes must count from a new original name.
@@ -978,11 +1033,39 @@ struct Name {
 }
 
 impl Name {
-    fn apply(self, patch: &mut TransitionPatch) {
+    pub(crate) fn apply(self, patch: &mut TransitionPatch) {
         patch.remote_path = Some(self.path);
         patch.conflict_index = Some(self.index);
         patch.original_remote_path = self.original;
     }
+}
+
+/// Records a new source version under the first free name.
+fn insert_new(
+    store: &mut Store,
+    item: &NewItem,
+    hash: ContentHash,
+    original: &RemotePath,
+    obligation: Option<&ItemRecord>,
+) -> Result<Option<ItemId>, StoreError> {
+    let mut patch = TransitionPatch::new(item.created_at);
+    patch.local_sha256 = Some(hash);
+    patch.rescan_failures = obligation.map(|record| record.rescan_failures);
+    // iOS gives the extra files of every edited photo the same name, so a
+    // folder can run out of suffixes. A name of its own always fits.
+    let mut names = suffixed_names(original, 0, true);
+    if let Some(unique) = unique_path(original, &item.source_kind, &item.source_id, hash) {
+        names.extend(suffixed_names(&unique, 0, true));
+    }
+    for name in names {
+        name.apply(&mut patch);
+        match store.insert_planned(item, &patch, obligation) {
+            Ok(record) => return Ok(Some(record.id)),
+            Err(StoreError::RemotePathConflict) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
 }
 
 fn suffixed_names(original: &RemotePath, first: u32, renamed: bool) -> Vec<Name> {
@@ -1000,7 +1083,7 @@ fn suffixed_names(original: &RemotePath, first: u32, renamed: bool) -> Vec<Name>
 /// Names for a failed or cancelled item: its own and the suffixes after it, then
 /// one no other source shares. An item that failed because it ran out of names
 /// goes straight to that one, since the free-looking names hold other files.
-fn retry_names(item: &ItemRecord) -> Vec<Name> {
+pub(crate) fn retry_names(item: &ItemRecord) -> Vec<Name> {
     let Some(original) = item
         .original_remote_path
         .as_ref()
@@ -1024,8 +1107,23 @@ fn retry_names(item: &ItemRecord) -> Vec<Name> {
 
 /// The file name of a source the app copied into its own directory under `copies`.
 fn copied_name<'a>(source_id: &'a str, copies: &Path) -> Option<&'a str> {
-    let (root, name) = source_id.split_once('\0')?;
+    let (root, name) = split_file_source(source_id)?;
     (Path::new(root).parent() == Some(copies)).then_some(name)
+}
+
+/// Whether two items are private copies the app made of one file.
+pub(crate) fn same_file(first: &ItemRecord, second: &ItemRecord, copies: &Path) -> bool {
+    let name = copied_name(&first.source_id, copies);
+    name.is_some()
+        && name == copied_name(&second.source_id, copies)
+        && first.local_sha256 == second.local_sha256
+}
+
+/// Whether one of `others` is another private copy of the same file that covers `item`.
+pub(crate) fn has_twin(item: &ItemRecord, others: &[ItemRecord], copies: &Path) -> bool {
+    others
+        .iter()
+        .any(|other| other.stands_in_for(item) && same_file(item, other, copies))
 }
 
 /// A name no other source or version shares: the original stem plus a short

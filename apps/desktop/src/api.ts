@@ -19,6 +19,7 @@ export interface Listing {
 export interface Connection {
   host: string;
   pinned: boolean;
+  notice: string | null;
 }
 
 export interface PairingCompatibility {
@@ -44,13 +45,20 @@ export interface Status {
   counts: [string, number][];
   verified: number;
   pausedReason: string | null;
+  alerts: number;
+}
+
+export interface RunResult {
+  stopped: boolean;
+  notBackedUp: number;
 }
 
 export interface Added {
   queued: number;
   waiting: number;
   alreadyBackedUp: number;
-  missingFromNas: number;
+  replacedOnNas: number;
+  unchecked: number;
 }
 
 export interface VerifiedFile {
@@ -71,7 +79,7 @@ export const api = {
   status: () => invoke<Status>('backup_status'),
   verified: (offset: number) => invoke<VerifiedFile[]>('verified_files', { offset }),
   chooseFiles: () => invoke<Added>('choose_backup_files'),
-  run: (resume: boolean) => invoke<boolean>('run_backup', { resume }),
+  run: (resume: boolean) => invoke<RunResult>('run_backup', { resume }),
   pause: () => invoke<void>('pause_backup'),
   save: (href: string) => invoke<string | null>('save_remote_file', { href }),
   open: (href: string) => invoke<void>('open_remote_file', { href }),

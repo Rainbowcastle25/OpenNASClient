@@ -175,8 +175,10 @@ async fn cancel_run_settles_claim_and_the_next_run_gets_a_fresh_token() {
         session.status().await.unwrap().counts_by_state["interrupted"],
         1
     );
+    assert_eq!(session.status().await.unwrap().not_backed_up, 1);
     assert_eq!(session.run(&runtime, false).await.unwrap().verified, 1);
     assert_eq!(session.status().await.unwrap().backed_up, 1);
+    assert_eq!(session.status().await.unwrap().not_backed_up, 0);
 }
 
 #[tokio::test]
@@ -189,6 +191,23 @@ async fn browse_validates_folder_hrefs() {
             .is_err()
     );
     assert!(session.browse(Some("/dav/outside/".into())).await.is_err());
+}
+
+#[tokio::test]
+async fn browse_reaches_everything_in_a_folder_of_thousands() {
+    let dav = FakeTransport::default();
+    for index in 0..3000 {
+        dav.seed_href(format!("/dav/test/Photos/IMG_{index}.JPG"), &b"x"[..]);
+    }
+    dav.seed_href("/dav/test/Photos/Zoo/lion.jpg".into(), &b"x"[..]);
+    let session = fake_session(dav).await;
+    let listing = session
+        .browse(Some("/dav/test/Photos".into()))
+        .await
+        .unwrap();
+    assert_eq!(listing.entries.len(), 3001);
+    assert_eq!(listing.entries[0].name, "Zoo");
+    assert!(!listing.truncated);
 }
 
 #[tokio::test]

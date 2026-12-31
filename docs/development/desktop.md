@@ -31,7 +31,7 @@ The Android GitHub Actions workflow uses Temurin 21 and NDK `30.0.16248370` on U
 
 To test the native document reader, start an Android emulator and run `./gradlew :tauri-plugin-opennas-android:connectedDebugAndroidTest` from `src-tauri/gen/android`. Set `ANDROID_SERIAL` if multiple devices are connected. The tests exercise descriptor offsets, bounded pipes, and readback errors on Android.
 
-Android uses the system picker for imports and exports. The Rust host asks the native plugin to stream the selected document into app-private storage before queuing it. It removes copies once the engine marks them verified. When a session opens, the host removes stale restore staging and discards unused import directories after checking the records for every NAS account.
+Android uses the system picker for imports and exports. The Rust host asks the native plugin to stream the selected document into app-private storage before queuing it. It removes copies once the engine marks them verified. When a session opens, the host queues files that an earlier link to the same companion left waiting (ADR-0014). It then removes stale restore staging and discards unused import directories after checking the records for every NAS account.
 
 Restore verifies and stages a file in app-private storage before opening Android's save dialog. The native plugin truncates, writes, and closes the selected destination, then reads it back and compares its bytes with the verified source before reporting success. If export fails, the app reports the error and leaves the selected document in place because the picker returns the same result for creation and replacement. The Android capability has an empty permission list. The webview and IPC use the existing HTTPS scheme and CSP.
 

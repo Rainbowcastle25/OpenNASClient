@@ -549,3 +549,106 @@ Design: ADR-0013. The usual reviewer model was unavailable, so with the owner's 
 | Signed Play bundle built from e9d8c34 | `scripts/play_verify.py`: `org.opennas.client` 0.2.0 (2000), four ABIs, 16 KB alignment. `jarsigner`: verified, signer matches the upload key. SHA-256 `acb69f02265281c112f4cfe3b8ce23a0ce0a70da0163a8bfa0a59b69a89d42d7`. Kept outside the repo in `~/.local/share/opennas/android/releases/opennas-0.2.0.aab`. |
 
 Not verified: a physical phone, a real NAS, a VPN, a signed iOS build, and how iOS names the extra files of edited photos.
+
+## 2026-12-25 Bug hunt findings 4 to 8, and backing up deleted files again (Opus)
+
+Follow-up on `release/mobile-ready` (5286c14), on `fix/bug-hunt-4-8`. Three reviews followed, recorded below. ADR-0014 is accepted.
+
+**Reproduced with a failing test before the fix**
+- A run that couldn't reach the NAS reported nothing. The count was written against a stub that returned zero, like the app did. The same tests showed that an old version of an edited file was retried on every run.
+- A folder of 12,001 entries came back empty, and a caller's limit dropped the subfolder.
+- Files waiting under a revoked link stayed behind (0 of 4 moved, against a stub).
+- 30 wrong passwords from one address locked out the owner's browser (429), and so did a restart in the middle. 30 bad claims blocked a valid link (429).
+- A new certificate wasn't valid a day earlier, and a certificate from the future was reported as an invalid pairing response.
+- Adding a file that was deleted from the NAS queued nothing.
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo deny check` | Passed. |
+| `cargo test --locked` | 241 passed, 0 failed, 0 ignored. |
+| `cargo test --locked -p opennas-desktop` | 25 passed, 0 failed, 0 ignored. |
+| `scripts/webdav-test-env.sh test` | 49 passed, 0 failed, 0 ignored. Includes folders of 12,001 and 50,001 entries on Apache. |
+| `scripts/companion-test-env.sh test` | 16 passed, 0 failed, 0 ignored. A first run failed one test, because the new relink test pushed parallel tests over the companion's limit of five unclaimed links. It now runs in the separate `gate_p_phone` binary. |
+| `npm run check`, `npm run build` | 0 errors, 0 warnings. |
+| `cargo clippy --target aarch64-linux-android -p opennas-desktop --lib -- -D warnings` | Passed. |
+| Sign-in through Apache in the companion container, one source address | Strangers got five 401s, then 429, also with the right password. The owner's browser still signed in. The certificate started one day before the container. |
+| Desktop and Android screens in headless Chromium with a mocked host, 1100x760 and 390x844 | Failed-run message, alert count, big folder with Show more, search and the relink notice worked. No exceptions, no sideways scrolling. |
+
+Not verified: the Swift changes (never compiled, only compared with the generated UniFFI interface), any phone or emulator, the native question about a changed certificate, and a real NAS.
+
+### Review round 1 fixes (Opus)
+
+The first review of fc38de5 asked for changes.
+
+**Reproduced with a failing test before the fix**
+- Two failed private copies of one file, plus another file with that name, moved as three items instead of two. A failed copy also stayed behind when its waiting twin had lost its private file.
+- After a certificate replacement, a file that a later link had verified or cancelled was asked about and moved again. All four variants failed: verified and cancelled, each with that later account unconfirmed and declined.
+- A dismissed question was followed by a second one.
+
+The new test for an oversized answer to a single-object lookup fails when the check is switched off.
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo deny check` | Passed. |
+| `cargo test --locked` | 247 passed, 0 failed, 0 ignored. |
+| `cargo test --locked -p opennas-desktop` | 33 passed, 0 failed, 0 ignored. |
+| `scripts/webdav-test-env.sh test` | 49 passed, 0 failed, 0 ignored, after fixing a test. The first run stopped at the big-folder test, which reused a connection just as Apache closed it after 5 idle seconds. The test now opens a new connection for each folder. The `gate_b_faults` binary then passed 14 of 14 runs from fresh containers under the same load. |
+| `scripts/companion-test-env.sh test` | 16 passed, 0 failed, 0 ignored. |
+| `npm run check`, `npm run build` | 0 errors, 0 warnings. |
+| `cargo clippy --target aarch64-linux-android -p opennas-desktop --lib -- -D warnings` | Passed. |
+
+Not verified: the three-button question on a phone, on Linux or on Windows, and the Swift wording change (not compiled).
+
+### Review round 2 fixes (Opus)
+
+The second review of 6d08557 confirmed the round 1 fixes and found two more problems in the relinking.
+
+**Reproduced with a failing test before the fix**
+- A file whose backup was deleted from the NAS, or that was cancelled, and that the user added again under the next link didn't move to the link after that (0 of 1 moved, both variants).
+- An earlier database that another process kept locked was left out without an error, so the files it had settled no longer counted.
+
+| Check (at 95b050c) | Result |
+| --- | --- |
+| `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo deny check` | Passed. |
+| `cargo test --locked` | 247 passed, 0 failed, 0 ignored. |
+| `cargo test --locked -p opennas-desktop` | 36 passed, 0 failed, 0 ignored. |
+| `scripts/webdav-test-env.sh test` | 49 passed, 0 failed, 0 ignored. |
+| `scripts/companion-test-env.sh test` | 16 passed, 0 failed, 0 ignored. |
+| `cargo clippy --locked --target aarch64-linux-android -p opennas-desktop --lib -- -D warnings` | Passed. |
+
+### Review round 3 fix (Opus)
+
+The third review of 3bad075 confirmed the round 2 fixes and found one more problem. The extra round below reviewed the fix.
+
+**Reproduced with failing tests before the fix:** a file that was backed up, deleted from the NAS, added again and still waiting was not recognised when the same file was also added under a later link. It moved as a second file (2 instead of 1), or came back after the later backup was deleted on purpose (1 instead of 0). Three tests cover the reviewer's five cases.
+
+| Check (at 3478e82) | Result |
+| --- | --- |
+| `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo deny check` | Passed. |
+| `cargo test --locked` | 247 passed, 0 failed, 0 ignored. |
+| `cargo test --locked -p opennas-desktop` | 40 passed, 0 failed, 0 ignored. |
+| `scripts/webdav-test-env.sh test` | 49 passed, 0 failed, 0 ignored. |
+| `scripts/companion-test-env.sh test` | 16 passed, 0 failed, 0 ignored. |
+| `cargo clippy --locked --target aarch64-linux-android -p opennas-desktop --lib -- -D warnings` | Passed. |
+| `npm run check`, `npm run build` | Passed. |
+
+### Extra review of the relink fix (Opus)
+
+Rain approved one extra round for 3478e82. It approved the fix and listed four minor gaps. The changes below were made after it and had no separate review.
+
+**Reproduced with a failing test before the fix**
+- A file that was added again didn't move if the clock was ahead when its first backup was verified (0 instead of 1).
+- A waiting version didn't move if the new link had only a replaced record of it (0 instead of 1).
+- Found while testing: an edited file was uploaded again when its old version still waited under an earlier link (2 copies instead of 1).
+
+The grouping by file had no test, and copies of one request were looked up once per account and copy. Both have a test now. Undoing each part of the change made at least one test fail (5 of 5).
+
+| Check (at 92e0b06) | Result |
+| --- | --- |
+| `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo deny check` | Passed. |
+| `cargo test --locked` | 248 passed, 0 failed, 0 ignored. |
+| `cargo test --locked -p opennas-desktop` | 45 passed, 0 failed, 0 ignored. |
+| `scripts/webdav-test-env.sh test` | 49 passed, 0 failed, 0 ignored. |
+| `scripts/companion-test-env.sh test` | 16 passed, 0 failed, 0 ignored. |
+| `cargo clippy --locked --target aarch64-linux-android -p opennas-desktop --lib -- -D warnings` | Passed. |
+| `npm run check`, `npm run build` | Passed. |

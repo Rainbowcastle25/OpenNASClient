@@ -115,7 +115,46 @@ pub struct ItemRecord {
     pub updated_at: OffsetDateTime,
 }
 
+/// A local file's source ID is its root and its relative path, separated by a
+/// NUL, which no path contains. A verified record is final, so when a file is
+/// deleted from the NAS and the user adds it again, the new record gets a further
+/// NUL and a number. Each version of a source keeps its own unique ID that way.
+pub fn split_file_source(source_id: &str) -> Option<(&str, &str)> {
+    let (root, rest) = source_id.split_once('\0')?;
+    Some((root, rest.split_once('\0').map_or(rest, |(path, _)| path)))
+}
+
+/// How often this source version was added after an earlier backup went missing.
+fn repeats(source_id: &str) -> u32 {
+    source_id
+        .splitn(3, '\0')
+        .nth(2)
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0)
+}
+
 impl ItemRecord {
+    /// The source ID without its repeat number. Every record of one local file has
+    /// this in common, in any account.
+    pub fn first_source_id(&self) -> String {
+        match split_file_source(&self.source_id) {
+            Some((root, path)) if self.source_kind == "file" => format!("{root}\0{path}"),
+            _ => self.source_id.clone(),
+        }
+    }
+
+    /// The source ID for backing this same file version up once more.
+    pub fn next_source_id(&self) -> Option<String> {
+        let (root, path) = split_file_source(&self.source_id)?;
+        let next = repeats(&self.source_id).checked_add(1)?;
+        Some(format!("{root}\0{path}\0{next}"))
+    }
+
+    /// Its repeat number. Within one account, a higher one was added later.
+    pub fn repeats(&self) -> u32 {
+        repeats(&self.source_id)
+    }
+
     /// Whether this item covers another copy of the same content: it is still on
     /// its way, or it was verified on the NAS after the other one was added. An
     /// older backup may have been deleted from the NAS since.
@@ -125,6 +164,16 @@ impl ItemRecord {
             BackupState::Verified => self.verified_at >= Some(other.created_at),
             _ => true,
         }
+    }
+
+    /// Whether the file changed on the device after this version was recorded, and
+    /// the rescan has since handed it over to a newer version. This one can never
+    /// upload again, because its bytes are gone.
+    pub fn is_replaced_version(&self) -> bool {
+        self.state == BackupState::Failed
+            && self.last_error_kind == Some(ErrorKind::SourceChanged)
+            && !self.needs_rescan
+            && self.source_kind == "file"
     }
 
     pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {

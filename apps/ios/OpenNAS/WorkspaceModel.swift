@@ -21,6 +21,15 @@ struct BackupStatus {
     var backedUp: UInt64 { count(.verified) }
     func count(_ state: State) -> UInt64 { snapshot.countsByState[state.rawValue, default: 0] }
 
+    /// Set when an error stopped some items, so a failed backup never looks finished.
+    var failureMessage: String? {
+        switch snapshot.notBackedUp {
+        case 0: return nil
+        case 1: return "1 item was not backed up."
+        default: return "\(snapshot.notBackedUp.formatted()) items were not backed up."
+        }
+    }
+
     var pauseMessage: String? {
         switch snapshot.pausedReason {
         case .authRequired: return "Update NAS credentials to resume."

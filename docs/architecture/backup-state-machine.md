@@ -18,6 +18,8 @@ The state machine is the contract for every backup item, meaning one local resou
 
 UI rule: only `Verified` may be shown as "Backed up". `Uploaded` and `Verifying` are shown as "Verifying".
 
+After a run, the app says how many files have no verified backup (`Engine::unfinished`). `Failed` and `Interrupted` items, and uploads whose verification hit an error, also count as alerts. Two kinds of `Failed` item don't count, because something newer covers them: a version the user has since edited, and an Android private copy that another copy of the same file stands in for.
+
 ## Valid transitions
 
 ```text
@@ -45,10 +47,17 @@ Cancelled    -> Queued         (explicit user re-enable only; attempt reset)
 
 A user retry is one of these, and each needs any leftover temp object deleted first:
 
-- `Engine::retry_failed`, which the apps call when the user starts a backup run. It queues every `Failed` item, except those with a pending source rescan. Automatic and background passes never call it. On Android, where each pick of a file is its own private copy, it retries one copy and leaves the others while that one is in progress or once it is verified. A backup verified before a copy was picked never stands in for it, because the NAS file may have been deleted since. The comparison uses the phone's clock, so a clock that ran fast during the older backup can defeat it. The user's original file is never touched either way.
+- `Engine::retry_failed`, which the apps call when the user starts a backup run. It queues every `Failed` item, except those with a pending source rescan and old versions a rescan has already replaced. Automatic and background passes never call it. On Android, where each pick of a file is its own private copy, it retries one copy and leaves the others while that one is in progress or once it is verified. A backup verified before a copy was picked never stands in for it, because the NAS file may have been deleted since. The comparison uses the phone's clock, so a clock that ran fast during the older backup can defeat it. The user's original file is never touched either way.
 - Adding the same file version again. A picked file also re-enables a `Cancelled` item. A photo library scan doesn't, because it passes over every photo.
 
-Every other transition is invalid and returns `StateError::InvalidTransition { from, to }`. `Verified` is terminal for that item. If the source changes later, the engine creates a new item and new version, and never rewrites a `Verified` record.
+Adding a file whose backup is `Verified` asks the NAS whether the copy is still there:
+
+- The NAS says "not found": someone deleted it, and the user wants it back. The engine records a **new item** for the same file version and queues it. The old item stays `Verified`. It also keeps its remote path, so the new copy gets a conflict suffix such as `photo (2).jpg`.
+- The copy is there, something else has its name, or the NAS can't be reached or refuses to answer: nothing is queued. The app says which of these it was.
+
+Only this explicit step does that. A rescan of a changed file, a photo library scan, `retry_failed` and a backup run never look for deleted backups, so a file someone deleted on purpose stays deleted.
+
+Every other transition is invalid and returns `StateError::InvalidTransition { from, to }`. `Verified` is terminal for that item. If the source changes later, or its backup was deleted and the user adds the file again, the engine creates a new item and never rewrites a `Verified` record.
 
 The transition table is exhaustive and tested. Every `(from, to)` pair among the 9×9 = 81 is asserted valid or invalid.
 
@@ -72,6 +81,10 @@ The engine records final-write intent before a MOVE. If the outcome is unknown, 
 - Before a quarantine MOVE, the engine persists the intended destination and increments the integrity attempt. Retrying a lost response uses the same intent and charge. When the source is absent, the engine checks the intended quarantine path to settle the previous MOVE without issuing another.
 - The retained quarantine path and expected local SHA-256 survive requeue, failure and verification. A later quarantine can supersede the retained path after its bytes match the expected hash. An item restore from quarantine also verifies the streamed bytes before publishing. The restore leaves the `Verified` count unchanged.
 - If the write validator is missing or the quarantine MOVE gets 412, the object stays in place. The item records `orphaned_corrupt_path` and charges an integrity attempt if the mismatch has yet to be charged. It re-plans with a suffix while the attempt budget allows. The final charged attempt ends in `Failed(Integrity)`. Unowned verification candidates never qualify for quarantine.
+
+## Moving to a new link
+
+Linking a device to its companion again creates a new account and database. `Engine::carry_over` queues the files that earlier accounts on that same companion still had waiting: every local-file item that isn't `Verified` or `Cancelled`. It is a new `Discovered -> Queued` item in the new database with the same item ID, hash and remote path, and a fresh set of attempts. The old database's items keep their states. An item that is already in the new database is skipped. So is one that was verified or cancelled under any earlier account that names this companion, even one the user hasn't confirmed or has declined: such an account can stop a move but never cause one. A verified or cancelled record stops only the item with its ID, or one for the same file version created before the record was settled, so a file the user added again later still moves. A version that was replaced under an earlier account because the file changed doesn't move either. All of these checks treat every record of one file version as the same file, however often it was added again. Of several failed private copies of one file only one moves, after any copy that is still waiting. Repeating or interrupting this never uploads a file twice. [ADR-0014](../decisions/0014-carry-waiting-files-to-a-new-link.md) says which accounts count as the same companion.
 
 ## Retry policy (deterministic)
 

@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod carry;
 mod download;
 mod engine;
 mod external;
@@ -23,6 +24,7 @@ use opennas_storage::StoreError;
 pub use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub use carry::{CarriedOver, EarlierAccounts, SameCompanion, Waiting, same_companion};
 pub use download::{download_entry, is_internal};
 pub use engine::{AddedFile, Engine, EngineConfig, PrehashedAsset};
 pub use external::{ExternalReporter, TransferPlan};
@@ -54,6 +56,15 @@ impl StatusSnapshot {
             .copied()
             .unwrap_or(0)
     }
+}
+
+/// Files that have no verified backup yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unfinished {
+    /// Every one of them, including files still waiting for their first try.
+    pub total: u64,
+    /// The ones an error stopped.
+    pub alerts: u64,
 }
 
 #[derive(Debug, thiserror::Error)]

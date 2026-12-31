@@ -30,6 +30,7 @@ rustix = { version = "1", features = ["fs"] }
 test-util = []
 
 [dev-dependencies]
+rusqlite.workspace = true
 opennas-core = { path = "../core", features = ["test-util"] }
 tempfile = "3"
 

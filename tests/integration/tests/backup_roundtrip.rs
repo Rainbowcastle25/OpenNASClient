@@ -2,7 +2,9 @@
 
 use std::{env, fs, path::Path};
 
-use opennas_backup::{CancellationToken, Engine, EngineConfig, RestoreRequest, RestoreSelection};
+use opennas_backup::{
+    AddedFile, CancellationToken, Engine, EngineConfig, RestoreRequest, RestoreSelection,
+};
 use opennas_core::{
     Credentials, ErrorKind, Secret, ServerConfig, SystemClock, TrustConfig, ZeroJitter,
     state::BackupState,
@@ -113,6 +115,43 @@ async fn uploads_verifies_and_restores_five_mib_of_deterministic_bytes() {
         fs::read(dest.path().join(target.to_local_relative().unwrap())).unwrap(),
         content
     );
+}
+
+#[tokio::test]
+async fn adding_a_file_that_left_the_nas_backs_it_up_again_without_touching_the_old_record() {
+    let f = Fixture::new(None);
+    let engine = f.engine("backup.db").await;
+    Fixture::write_photo(f.source.path(), b"wanted back");
+    let add = async || {
+        engine
+            .enqueue_file(f.source.path(), Path::new(PHOTO))
+            .await
+            .unwrap()
+    };
+    let run = async || {
+        engine
+            .run_until_idle(CancellationToken::new())
+            .await
+            .unwrap()
+    };
+    let first = add().await;
+    assert_eq!(run().await.verified, 1);
+    assert_eq!(add().await, first);
+    assert_eq!(run().await.uploaded, 0);
+
+    // Apache now answers 404 for the path the record names.
+    let record = f.store("backup.db").get(first).unwrap().unwrap();
+    let path = record.remote_path.clone().unwrap();
+    let elsewhere = path.with_conflict_suffix(99).unwrap();
+    f.transport
+        .move_no_overwrite(&path, &elsewhere)
+        .await
+        .unwrap();
+    let second = add().await;
+    assert_ne!(second, first);
+    assert_eq!(engine.added_file(second).await.unwrap(), AddedFile::Queued);
+    assert_eq!(run().await.verified, 1);
+    assert_eq!(f.store("backup.db").get(first).unwrap().unwrap(), record);
 }
 
 #[tokio::test]

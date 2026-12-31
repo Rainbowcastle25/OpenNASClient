@@ -6,7 +6,7 @@ use std::{
 };
 
 use opennas_core::{ContentHash, PathSegment, state::BackupState};
-use opennas_storage::{ItemRecord, Page, Store, StoreError};
+use opennas_storage::{ItemRecord, Page, Store, StoreError, split_file_source};
 use uuid::{Uuid, Version};
 
 pub const DIRECTORY: &str = "imports";
@@ -84,6 +84,15 @@ fn sweep_superseded(root: &Path, records: &Store) -> Result<(), StoreError> {
             return Ok(());
         }
         offset += PAGE_SIZE;
+    }
+}
+
+/// Removes private copies an earlier link left behind, once another copy of the
+/// same file is verified on that NAS. One that can't be removed now is found
+/// again at the next connection.
+pub fn remove_covered(root: &Path, covered: &[ItemRecord]) {
+    for record in covered {
+        let _ = delete_verified_copy(root, record);
     }
 }
 
@@ -212,8 +221,7 @@ fn import_source<'a>(root: &Path, record: &'a ItemRecord) -> Option<(&'a Path, &
     if record.source_kind != "file" {
         return None;
     }
-    // A local engine source ID is the absolute source root and relative path, separated by NUL.
-    let (directory, name) = record.source_id.split_once('\0')?;
+    let (directory, name) = split_file_source(&record.source_id)?;
     let directory = Path::new(directory);
     (is_import_directory(root, directory)
         && sanitize_name(name).is_ok_and(|segment| segment.as_str() == name))
@@ -382,6 +390,26 @@ mod tests {
         assert!(!superseded.exists());
         assert!(needed.exists());
         assert!(picked_later.exists());
+    }
+
+    #[test]
+    fn covered_copies_are_removed_but_files_outside_the_import_folder_never_are() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(DIRECTORY);
+        let mut store = Store::open(temp.path().join("earlier.sqlite3")).unwrap();
+        store.acquire_engine_lease(Uuid::new_v4()).unwrap();
+        let imported = root.join(Uuid::new_v4().to_string());
+        let picked = temp.path().join(Uuid::new_v4().to_string());
+        let copy = private_copy(&imported, "video.mp4");
+        let original = private_copy(&picked, "original.mp4");
+        let covered = [
+            plan(&mut store, &imported, "video.mp4"),
+            plan(&mut store, &picked, "original.mp4"),
+        ];
+        remove_covered(&root, &covered);
+        assert!(!copy.exists());
+        assert!(!imported.exists());
+        assert!(original.exists());
     }
 
     #[test]
